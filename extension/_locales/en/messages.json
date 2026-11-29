@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "OpenRef Capture",
+    "description": "Extension name. Keep it as is in every language."
+  },
+  "extDescription": {
+    "message": "Save the paper on the current page to OpenCarrel, the reference manager on your Mac, with its PDF. Requires the OpenCarrel app.",
+    "description": "Extension description shown in the Chrome Web Store and chrome://extensions. At most 132 characters."
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "OpenRef Capture",
+    "description": "拡張の名前。どの言語でも変えない。"
+  },
+  "extDescription": {
+    "message": "今のページの論文を、Mac の文献管理アプリ OpenCarrel に PDF ごと登録します。OpenCarrel のアプリが必要です。",
+    "description": "Chrome ウェブストアと chrome://extensions に出る説明。132 字まで。"
+  }
+}
