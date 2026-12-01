@@ -42,7 +42,7 @@ impl ExistingLibrary {
     /// pre-migration schemas and does not call Db::open. For a nonexistent DB,
     /// callers use Default rather than creating a DB merely to preview it.
     pub fn read(conn: &Connection) -> Result<Self> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.unchecked_transaction()?; // 読むだけのトランザクション（snapshot を揃えるだけ・書かない = IMMEDIATE で他の書き手を止めない）
         let items = {
             let mut stmt = tx.prepare("SELECT key, csl, deleted_at IS NOT NULL FROM items")?;
             let rows = stmt.query_map([], |r| {
@@ -185,6 +185,13 @@ pub struct ImportPlan {
     pub adapter_version: String,
     pub input_model_sha256: String,
     pub managed_storage: Option<PathBuf>,
+    /// 置き場 `OpenCarrel/Library/`（`opencarrel_root` があり見えるとき）= コピーの書き先（`All Papers/<頭文字>/<名前> [<key>].pdf`・linked）。
+    /// 無ければ今までどおり `managed_storage`。実行のときに見直す（見えなくなっていれば storage/ へ降格して報告に書く）
+    #[serde(default)]
+    pub library_dir: Option<PathBuf>,
+    /// `library_dir` の画面の形（アカウント名を出さない = `carrel_root::display_path`）
+    #[serde(default)]
+    pub library_display: Option<String>,
     pub attachment_mode: AttachmentMode,
     pub items: Vec<PlannedItem>,
     pub counts: PlanCounts,
@@ -560,6 +567,8 @@ pub fn preview_controlled(
         adapter_version: input.adapter_version.clone(),
         input_model_sha256: super::files::digest(&serde_json::to_vec(input)?),
         managed_storage: None,
+        library_dir: None,
+        library_display: None,
         attachment_mode: mode,
         items,
         counts,

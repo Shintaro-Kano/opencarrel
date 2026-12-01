@@ -10,6 +10,15 @@ export function hideRootParents(msg: string, root: string): string {
   return msg.split(root).join(name);
 }
 
+/** 画面に出す本の場所 = 本棚のフォルダ名 + 本棚の中のパス（画面の文のパスはフォルダ名まで = 本棚の親（Drive はアカウント名を含む）を出さない）。
+    root の外のパス（来ないはず）はファイル名だけ */
+export function bookPlace(root: string, path: string): string {
+  const r = root.replace(/\/+$/, "");
+  const name = r.slice(r.lastIndexOf("/") + 1) || r;
+  if (r && path.startsWith(r + "/")) return `${name}/${path.slice(r.length + 1)}`;
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
 export type ShelfSortKey = "title" | "mtime" | "size";
 
 export interface ShelfBook {
@@ -20,6 +29,8 @@ export interface ShelfBook {
   mtime: number;
   /** 親フォルダ名（検索・検索結果の所属の表示） */
   folder: string;
+  /** 未ダウンロード（クラウドの同期フォルダの本・走査の stat の値 = SF_DATALESS） */
+  dataless?: boolean;
 }
 
 export interface ShelfFolder {
@@ -41,6 +52,10 @@ export interface ShelfRoot {
   collapse_single: boolean;
   issue_titles: boolean;
   aliases: Record<string, string>;
+  /** この Mac に全部置く */
+  keep_local?: boolean;
+  /** OpenCarrel/Shelf/ の直下のフォルダ（開いた事が無くても出る・履歴から外す物ではない） */
+  auto?: boolean;
 }
 
 /** タブの本棚。dir = root 相対（null = すべての本）。wiki と同じく前面も含めて常にここが正。永続するのは root と dir だけ */

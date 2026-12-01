@@ -25,6 +25,10 @@ pub struct ShelfRoot {
     pub collapse_single: bool,
     pub issue_titles: bool,
     pub aliases: HashMap<String, String>,
+    /// この Mac に全部置く
+    pub keep_local: bool,
+    /// `OpenCarrel/Shelf/` の直下のフォルダ（開いた事が無くても出る・履歴から外す物ではない）
+    pub auto: bool,
 }
 
 /// 引数 `root`（文字列）
@@ -36,9 +40,12 @@ pub fn root_arg(a: &Value) -> Result<String> {
     }
 }
 
-/// 履歴（新しい順）。exists = フォルダが今もある（無いフォルダは GUI で灰色）
+/// 履歴（新しい順）+ `OpenCarrel/Shelf/` の直下のフォルダで履歴に無い物（名前順・last_used = 0）。exists = フォルダが今もある（無いフォルダは GUI で灰色）
 pub fn status(ctx: &Ctx, _a: &Value) -> Result<Value> {
-    let shelves: Vec<ShelfRoot> = workspaces::order(&ctx.workspaces)
+    let auto = ctx.auto_roots();
+    let mut rows: Vec<(String, i64)> = workspaces::order(&ctx.workspaces);
+    rows.extend(auto.iter().filter(|r| !ctx.workspaces.contains_key(*r)).map(|r| (r.clone(), 0)));
+    let shelves: Vec<ShelfRoot> = rows
         .into_iter()
         .map(|(root, last_used)| {
             let o = ctx.opts(&root);
@@ -49,6 +56,8 @@ pub fn status(ctx: &Ctx, _a: &Value) -> Result<Value> {
                 collapse_single: o.collapse_single,
                 issue_titles: o.issue_titles,
                 aliases: o.aliases,
+                keep_local: o.keep_local,
+                auto: auto.contains(&root),
                 root,
                 last_used,
             }
@@ -128,10 +137,15 @@ fn apply_opts(o: &mut serde_json::Map<String, Value>, a: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 表示の設定を書く。root は履歴にある物だけ（鍵を足さない・last_used を変えない）。戻り値 = 書いた後の設定
+/// 表示の設定を書く。root は履歴にある物か `OpenCarrel/Shelf/` の直下の棚（履歴の鍵を足さない・last_used を変えない。
+/// 自動の一覧の棚で項目が無ければ作る = last_used 0）。戻り値 = 書いた後の設定
 pub fn set_opts(db: &Db, a: &Value) -> Result<Value> {
     let root = root_arg(a)?;
+    let auto = Ctx::from_db(db).is_ok_and(|c| !c.workspaces.contains_key(&root) && c.is_auto(&root));
     let o: Opts = with_workspaces(db, |m| {
+        if auto && !m.contains_key(&root) {
+            m.insert(root.clone(), json!({"last_used": 0, "collapse_single": false}));
+        }
         let e = m.get_mut(&root).and_then(Value::as_object_mut).ok_or_else(|| super::unknown(&root))?;
         apply_opts(e, a)?;
         Ok(Opts::of(m.get(&root)))
@@ -143,6 +157,27 @@ pub fn set_opts(db: &Db, a: &Value) -> Result<Value> {
         "issue_titles": o.issue_titles,
         "aliases": o.aliases,
     }))
+}
+
+/// 「この Mac に全部置く」を書く（GUI 専用 = 登録表には出さない・この Mac の設定）。root は履歴にある物か自動の一覧の物（ctx.known）。
+/// 自動の一覧の棚で履歴の項目が無ければ作る（last_used = 0 = 開いた事は無い）。切 = 項目を消す（既定）
+pub fn set_keep_local(db: &Db, ctx: &Ctx, root: &str, on: bool) -> Result<()> {
+    ctx.known(root)?;
+    with_workspaces(db, |m| {
+        if !m.contains_key(root) {
+            if !on {
+                return Ok(());
+            }
+            m.insert(root.to_string(), json!({"last_used": 0, "collapse_single": false}));
+        }
+        let e = m.get_mut(root).and_then(Value::as_object_mut).ok_or_else(|| super::unknown(root))?;
+        if on {
+            e.insert("keep_local".into(), json!(true));
+        } else {
+            e.remove("keep_local");
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -163,7 +198,7 @@ mod tests {
         let v = status(&ctx, &json!({})).unwrap();
         let rows = v["shelves"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], json!({"root": gone, "name": "gone", "last_used": 500, "exists": false, "collapse_single": false, "issue_titles": false, "aliases": {}}));
+        assert_eq!(rows[0], json!({"root": gone, "name": "gone", "last_used": 500, "exists": false, "collapse_single": false, "issue_titles": false, "aliases": {}, "keep_local": false, "auto": false}));
         assert_eq!(rows[1]["name"], "教科書棚");
         assert_eq!(rows[1]["exists"], true);
         assert_eq!(rows[1]["aliases"], json!({"a": "A"}));
@@ -186,7 +221,8 @@ mod tests {
         let b = t["books"][0].as_object().unwrap();
         let mut keys: Vec<&str> = b.keys().map(String::as_str).collect();
         keys.sort();
-        assert_eq!(keys, ["folder", "id", "mtime", "path", "size", "title"]);
+        assert_eq!(keys, ["dataless", "folder", "id", "mtime", "path", "size", "title"]);
+        assert_eq!(t["books"][0]["dataless"], false, "手元のファイルは未ダウンロードではない");
         assert_eq!(t["children"][0]["name"], "解剖学");
 
         for d in ["解剖学", "/解剖学/", " 解剖学"] {
@@ -280,5 +316,133 @@ mod tests {
         let names: Vec<&str> = t["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["雑誌 A"], "alias・解剖学/a.pdf は畳まれた");
         assert_eq!(t["children"][0]["books"][0]["title"], "art", "original → 記事フォルダ名");
+    }
+
+    /// 偽の OpenCarrel/Shelf/ を作る（下に 2 つの棚・隠し・_ 始まり・symlink・ファイル）。戻り値 = (Ctx, Shelf/ の canonical)
+    fn with_shelf_dir(f: &super::super::tests::Fix) -> (Ctx, std::path::PathBuf) {
+        let oc = f.base.join("home/OpenCarrel");
+        let sd = oc.join("Shelf");
+        for d in ["教科書", "雑誌", ".hidden", "_tmp"] {
+            std::fs::create_dir_all(sd.join(d)).unwrap();
+            std::fs::write(sd.join(d).join("x.pdf"), "%PDF-1.4").unwrap();
+        }
+        std::fs::write(sd.join("note.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&f.root, sd.join("link")).unwrap();
+        let ctx = Ctx { opencarrel: Some(oc), ..f.ctx.clone() };
+        (ctx, std::fs::canonicalize(sd).unwrap())
+    }
+
+    /// Shelf/ の自動の一覧: 直下のフォルダだけ（隠し・_ 始まり・symlink・ファイルは出ない）・履歴と重複しない・known が通る・未設定 / 見えないなら今と同じ
+    #[test]
+    fn status_lists_shelf_dir_folders() {
+        let f = fix("auto");
+        let (mut ctx, sd) = with_shelf_dir(&f);
+        let a = sd.join("教科書").to_string_lossy().into_owned();
+        let b = sd.join("雑誌").to_string_lossy().into_owned();
+        assert_eq!(ctx.auto_roots(), vec![a.clone(), b.clone()]);
+        let roots = |ctx: &Ctx| -> Vec<(String, bool)> {
+            status(ctx, &json!({})).unwrap()["shelves"].as_array().unwrap().iter().map(|r| (r["root"].as_str().unwrap().to_string(), r["auto"].as_bool().unwrap())).collect()
+        };
+        assert_eq!(roots(&ctx), vec![(f.root.clone(), false), (a.clone(), true), (b.clone(), true)]);
+        assert!(ctx.known(&a).is_ok() && ctx.known(&b).is_ok());
+        for bad in [sd.join(".hidden"), sd.join("_tmp"), sd.join("link"), sd.join("note.txt"), sd.join("教科書/sub"), sd.clone()] {
+            assert!(ctx.known(&bad.to_string_lossy()).is_err(), "{bad:?}");
+        }
+        // 走査もできる（履歴に無くても）
+        assert_eq!(list(&ctx, &json!({"root": a})).unwrap()["tree"]["totalBooks"], 1);
+        // 開いた（履歴に入った）棚は 1 行だけ・auto のまま
+        touch(&mut ctx.workspaces, &a, 900);
+        assert_eq!(roots(&ctx), vec![(a.clone(), true), (f.root.clone(), false), (b.clone(), true)]);
+        // フォルダを消すと消える（開いた事の無い棚）
+        std::fs::remove_dir_all(sd.join("雑誌")).unwrap();
+        assert_eq!(roots(&ctx), vec![(a.clone(), true), (f.root.clone(), false)]);
+        assert!(ctx.known(&b).is_err());
+        // 未設定・見えない = 今と同じ
+        for oc in [None, Some(f.base.join("nope")), Some(std::path::PathBuf::from("rel/OpenCarrel"))] {
+            let c = Ctx { opencarrel: oc, ..ctx.clone() };
+            assert_eq!(roots(&c), vec![(a.clone(), false), (f.root.clone(), false)]);
+        }
+    }
+
+    /// 自動の棚の判定は auto_roots の綴りと完全一致だけ: 末尾 `/`（lstat が symlink を辿る）・`/./`・`//`・NFD・symlink の別の綴りは
+    /// known を通らず、set_opts も履歴に別の鍵を書かない
+    #[test]
+    fn auto_shelf_needs_the_exact_spelling() {
+        use unicode_normalization::UnicodeNormalization;
+        let f = fix("autospell");
+        let (ctx, sd) = with_shelf_dir(&f);
+        let s = sd.to_string_lossy().into_owned();
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting(super::super::OPENCARREL_ROOT, &ctx.opencarrel.as_ref().unwrap().to_string_lossy()).unwrap();
+        std::fs::create_dir_all(sd.join("ガイド")).unwrap();
+        std::fs::write(sd.join("ガイド/x.pdf"), "%PDF-1.4").unwrap();
+        let nfd: String = format!("{s}/ガイド").nfd().collect();
+        assert_ne!(nfd, format!("{s}/ガイド"));
+        assert!(ctx.known(&format!("{s}/ガイド")).is_ok());
+        for bad in [format!("{s}/link/"), format!("{s}/link"), format!("{s}/教科書/"), format!("{s}/./教科書"), format!("{s}//教科書"), nfd] {
+            assert!(ctx.known(&bad).is_err(), "{bad:?} が通った");
+            assert!(set_opts(&db, &json!({"root": bad, "collapse_single": true})).is_err(), "{bad:?} を set_opts が書いた");
+            assert!(set_keep_local(&db, &ctx, &bad, true).is_err(), "{bad:?} を keep_local で書いた");
+        }
+        assert!(db.setting(KEY).unwrap().is_none(), "履歴に別の鍵が書かれた: {:?}", db.setting(KEY).unwrap());
+        assert!(ctx.known(&format!("{s}/教科書")).is_ok());
+    }
+
+    /// 自動の一覧の棚は履歴の上限 10 に数えない・押し出さない・押し出されない
+    #[test]
+    fn auto_shelves_do_not_push_out_history() {
+        let f = fix("autocap");
+        let (ctx, sd) = with_shelf_dir(&f);
+        let auto = ctx.auto_roots();
+        let mut m = super::super::Map::new();
+        for i in 0..super::super::MAX {
+            super::super::touch_with(&mut m, &format!("/h{i}"), 10 + i as i64, &auto);
+        }
+        let a = sd.join("教科書").to_string_lossy().into_owned();
+        assert!(super::super::touch_with(&mut m, &a, 100, &auto).is_empty(), "開いても押し出さない");
+        assert_eq!(m.len(), super::super::MAX + 1);
+        assert_eq!(m[&a]["last_used"], 100);
+        let ev = super::super::touch_with(&mut m, "/new", 200, &auto);
+        assert_eq!(ev, vec!["/h0".to_string()], "押し出すのは履歴だけ");
+        assert!(m.contains_key(&a), "自動の棚は押し出されない");
+    }
+
+    /// set_opts: 自動の一覧の棚（履歴に無い）にも書ける = 項目を作る（last_used 0）
+    #[test]
+    fn set_opts_on_auto_shelf() {
+        let f = fix("autoopts");
+        let (ctx, sd) = with_shelf_dir(&f);
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting(super::super::OPENCARREL_ROOT, &ctx.opencarrel.as_ref().unwrap().to_string_lossy()).unwrap();
+        let a = sd.join("雑誌").to_string_lossy().into_owned();
+        set_opts(&db, &json!({"root": a, "collapse_single": true})).unwrap();
+        assert_eq!(raw(&db, &a), json!({"last_used": 0, "collapse_single": true}));
+        assert!(set_opts(&db, &json!({"root": sd.join(".hidden").to_string_lossy(), "collapse_single": true})).is_err());
+    }
+
+    /// keep_local: 書く / 消す・自動の一覧の棚は項目を作る・知らない root は書かない・status に出る
+    #[test]
+    fn set_keep_local_writes_the_flag() {
+        let f = fix("keep");
+        let (ctx, sd) = with_shelf_dir(&f);
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting(KEY, &workspaces::serialize(&ctx.workspaces)).unwrap();
+        set_keep_local(&db, &ctx, &f.root, true).unwrap();
+        assert_eq!(raw(&db, &f.root)["keep_local"], true);
+        set_keep_local(&db, &ctx, &f.root, false).unwrap();
+        assert!(raw(&db, &f.root).get("keep_local").is_none());
+        let a = sd.join("教科書").to_string_lossy().into_owned();
+        set_keep_local(&db, &ctx, &a, false).unwrap();
+        assert!(raw(&db, &a).is_null(), "切は項目を作らない");
+        set_keep_local(&db, &ctx, &a, true).unwrap();
+        assert_eq!(raw(&db, &a), json!({"last_used": 0, "collapse_single": false, "keep_local": true}));
+        let before = db.setting(KEY).unwrap();
+        assert!(set_keep_local(&db, &ctx, "/nope", true).is_err());
+        assert_eq!(db.setting(KEY).unwrap(), before);
+        let c = Ctx { workspaces: workspaces::parse_for(KEY, before.as_deref()).unwrap(), ..ctx.clone() };
+        let rows = status(&c, &json!({})).unwrap();
+        let row = rows["shelves"].as_array().unwrap().iter().find(|r| r["root"] == a).unwrap().clone();
+        assert_eq!((row["keep_local"].clone(), row["auto"].clone()), (json!(true), json!(true)));
+        assert_eq!(rows["shelves"].as_array().unwrap().iter().filter(|r| r["root"] == a).count(), 1);
     }
 }

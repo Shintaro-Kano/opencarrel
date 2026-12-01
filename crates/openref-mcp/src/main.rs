@@ -539,11 +539,11 @@ const SCHEMA_NOTES: &str = "\
 - ゴミ箱 = `items.deleted_at IS NOT NULL`。一覧や件数はふつう `deleted_at IS NULL` で絞る。`collections.deleted_at` は使っていない（フォルダの削除は行ごと即時）。
 - フォルダ = `collections`（`parent_id` で木・`key` は不変の 8 桁）と `collection_items`。ラベル = `tags`（name は大小無視で一意）と `item_tags`。**id は削除後に再利用される**ので、call ではフォルダを key かパス（'親/子'）、ラベルを名前で指す（数値 id は受けない）。
 - `tags.sort_order` は使っていない（migration v3 の名残・値は作成経路で違い意味が無い = ORDER BY に使わない）。ラベルの並びは `name COLLATE NOCASE`（app・call と同じ）。
-- 添付 = `attachments`（1 item に 0..n・kind = 'pdf'）。`path` は絶対パスで、ホストのツールでそのまま読める。mode = 'managed' は `<app_dir>/storage/<添付の key>/<ファイル名>`、mode = 'linked' は Google Drive の Paperpile フォルダなど外部のファイル（Drive のオンライン専用ファイルは読むときに取得を待つことがある）。`doi_check` = 自動取得した PDF の同一性照合（'match' / 'unknown' / NULL）。
+- 添付 = `attachments`（1 item に 0..n・kind = 'pdf'）。`path` は絶対パスで、ホストのツールでそのまま読める。mode = 'managed' は `<app_dir>/storage/<添付の key>/<ファイル名>`、mode = 'linked' は Google Drive の Paperpile フォルダなど外部のファイル（Drive のオンライン専用ファイルは読むときに取得を待つことがある）。置き場（settings の `opencarrel_root`）の `Library/All Papers/` に書いた PDF も 'linked' で、名前の末尾が ` [添付の key]`（例 `… - Title [AB12CD34].pdf`）= この添付は完全に削除（purge_item）でファイルも消える（置き場の外の 'linked' は消さない）。`doi_check` = 自動取得した PDF の同一性照合（'match' / 'unknown' / NULL）。
 - 本文 = `fulltext`（attachment_id・`text`。頁の区切りは \\f・status = ok / partial（内蔵抽出が文字化けしたまま入れた・検索には一部使える。pdftotext を入れて `openref fulltext index` で取り直す）/ empty（スキャン PDF）/ error）。本文の grep は sql で `fulltext.text` を `instr` / `LIKE` で読める。全文検索の索引は `items_fts`（書誌）と `fulltext_fts`（本文）。和文は 1 字ずつの phrase（`胆道` → `\"胆 道\"` を cjk 列に）なので、MATCH を手で書くより `call(list_items, {query})` が確実。
 - 注釈 = `annotations`（attachment_id 経由で item へ。quote・prefix・suffix・page が位置の手がかり・rects と sort_key は未使用 = 常に NULL）。ノート = `notes`（item 単位の markdown）。author は user が書いたものが 'user'、エージェントは 'claude:<model>'（例 'claude:opus-5.5'）を付ける。
 - 「前回以降」は `items.date_added` / `date_modified`・`notes.date_modified`・`annotations.date_added` で引ける（UTC の 'YYYY-MM-DD HH:MM:SS'）。
-- `retraction_flags` = 撤回の印。`journal_keys` = 誌名の同一性のキー。`settings` の主なキー: `pdf_write_mode`（drive = 添付を Drive の Paperpile フォルダへ書く / managed = storage/）・`cite_style` `cite_locale` `cite_doi_always`（引用の既定）・`ui_*`（app の表示状態）・`update_check`（\"0\" = 起動時の新版確認を止める）`update_checked_at`（最後に確認した unix 秒）`update_latest`（取れた最新の版番号）`update_error`（直近の確認の失敗理由 `<unix 秒>: <理由>`・取れたら消える）。
+- `retraction_flags` = 撤回の印。`journal_keys` = 誌名の同一性のキー。`settings` の主なキー: `pdf_write_mode`（drive = 添付を Drive の Paperpile フォルダへ書く / managed = storage/）・`opencarrel_root`（置き場 `OpenCarrel/` フォルダの絶対パス・この Mac の設定・あれば新しい PDF は `<root>/Library/All Papers/` へ = pdf_write_mode に依らない・変えるのは GUI だけ）・`device_id`（この Mac の乱数の ID・蔵書の印に使う）・`cite_style` `cite_locale` `cite_doi_always`（引用の既定）・`ui_*`（app の表示状態）・`update_check`（\"0\" = 起動時の新版確認を止める）`update_checked_at`（最後に確認した unix 秒）`update_latest`（取れた最新の版番号）`update_error`（直近の確認の失敗理由 `<unix 秒>: <理由>`・取れたら消える）。
 - `import_sources` / `import_runs` / `import_objects` / `import_results` / `import_files` はライブラリ移行の由来・履歴・対応表・結果・コピー台帳。元レコードは引用用 CSL や全文索引とは別のローカル資料。削除済み対象の対応も残すので、履歴を削除して再作成・復元する操作はしない。
 - `PRAGMA data_version` は他の接続の書込で増える（app はこれを 2 秒ごとに見て一覧を読み直す = call の書込はすぐ画面に出る）。
 - sql の PRAGMA は値なしの読み（`PRAGMA user_version` 等）と表の情報（table_info・table_xinfo・table_list・index_list・index_info・index_xinfo・foreign_key_list・integrity_check・quick_check）だけ。表の情報は `SELECT * FROM pragma_table_info('items')` の形でも読める（JOIN・WHERE に使える）。
@@ -610,6 +610,16 @@ fn schema_text(db: &Db, allow: &Allow) -> String {
     out.push_str(&format!("- DB: `{path}`（migration = `PRAGMA user_version` {}）\n", q("PRAGMA user_version")));
     out.push_str(&format!("- app_dir: `{app_dir}`（storage/ = managed の添付・styles/ = 引用スタイル・backup/ = スナップショット）\n"));
     out.push_str(&format!("- pdf_write_mode: {}\n", db.pdf_write_mode().unwrap_or_else(|e| format!("?（{e}）"))));
+    // 置き場（opencarrel_root）。変える口は GUI だけ = ここは読むだけ
+    out.push_str(&format!(
+        "- opencarrel_root: {}（設定あり = 新しい PDF は `<root>/Library/All Papers/` へ・pdf_write_mode に依らない。変えるのは GUI の 設定 › Library だけ）\n",
+        match openref_core::carrel_root::write_target(db) {
+            Ok(openref_core::carrel_root::Target::Unset) => "(未設定)".to_string(),
+            Ok(openref_core::carrel_root::Target::Library(l)) => format!("`{}`", l.parent().unwrap_or(&l).display()),
+            Ok(openref_core::carrel_root::Target::Unreachable { root, reason }) => format!("`{}`（使えない: {reason}）", root.display()),
+            Err(e) => format!("?（{e}）"),
+        }
+    ));
     out.push_str(&format!(
         "- 件数: items {}（うちゴミ箱 {}）・添付 {}・注釈 {}・ノート {}・フォルダ {}・ラベル {}\n",
         q("SELECT count(*) FROM items WHERE deleted_at IS NULL"),

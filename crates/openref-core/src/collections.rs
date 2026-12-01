@@ -143,28 +143,32 @@ pub(crate) fn path_of(conn: &rusqlite::Connection, id: i64) -> Result<String> {
 /// （ensure_collection_path と違って既存を返さない = モーダルで「同名あり」を出すため）
 pub fn create_collection(db: &Db, name: &str, parent: Option<i64>) -> Result<i64> {
     let name = validate_name(name)?;
+    // 親・兄弟の同名の確認と INSERT を同じ IMMEDIATE の中で（同名の兄弟を作らない）
+    let tx = db.write_tx()?;
     if let Some(p) = parent {
         parent_of(db, p)?; // 親が無い・見えないなら NotFound
     }
     if sibling_taken(&db.conn, name, parent, None)? {
         return Err(CoreError::BadInput(format!("同じ階層にフォルダ「{name}」が既にあります")));
     }
-    insert_child(&db.conn, parent, name)
+    let id = insert_child(&tx, parent, name)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Rename folder。自分と同名（大小だけ違う改名を含む）は可、兄弟と同名は拒否
 pub fn rename_collection(db: &Db, id: i64, name: &str) -> Result<()> {
     let name = validate_name(name)?;
+    let tx = db.write_tx()?; // 兄弟の同名の確認と UPDATE を同じ IMMEDIATE の中で
     let parent = parent_of(db, id)?;
     if sibling_taken(&db.conn, name, parent, Some(id))? {
         return Err(CoreError::BadInput(format!("同じ階層にフォルダ「{name}」が既にあります")));
     }
-    let n = db
-        .conn
-        .execute("UPDATE collections SET name = ?1 WHERE id = ?2", rusqlite::params![name, id])?;
+    let n = tx.execute("UPDATE collections SET name = ?1 WHERE id = ?2", rusqlite::params![name, id])?;
     if n == 0 {
         return Err(CoreError::NotFound(format!("collection {id}")));
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -174,13 +178,14 @@ pub fn rename_collection(db: &Db, id: i64, name: &str) -> Result<()> {
 /// CTE に `deleted_at IS NULL` を付けない（soft-delete 済みの子が残ると FK 違反）。UNION = 万一の循環でも止まる。
 /// 戻り値 = 消したフォルダ数（自分 + 子孫。toast 用）。存在しない id は NotFound（`tags::delete_tag` と同じ）
 pub fn delete_collection(db: &Db, id: i64) -> Result<usize> {
+    let tx = db.write_tx()?; // 存在の確認と DELETE を同じ IMMEDIATE の中で
     let exists: bool =
-        db.conn
+        tx
             .query_row("SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)", [id], |r| r.get(0))?;
     if !exists {
         return Err(CoreError::NotFound(format!("collection {id}")));
     }
-    let n = db.conn.execute(
+    let n = tx.execute(
         "WITH RECURSIVE sub(id) AS (
            SELECT ?1
            UNION
@@ -189,6 +194,7 @@ pub fn delete_collection(db: &Db, id: i64) -> Result<usize> {
          DELETE FROM collections WHERE id IN (SELECT id FROM sub)",
         [id],
     )?;
+    tx.commit()?;
     Ok(n)
 }
 

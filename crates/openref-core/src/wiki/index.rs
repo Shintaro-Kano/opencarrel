@@ -789,7 +789,7 @@ impl Index {
             args.push(t.to_string().into());
             cond.push_str(&format!(" AND EXISTS (SELECT 1 FROM tags t WHERE t.path = p.path AND t.tag = ?{} COLLATE NOCASE)", args.len()));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.conn.unchecked_transaction()?; // 読むだけのトランザクション（Note の索引 = 別のファイル・書かない）
         let total: i64 =
             tx.query_row(&format!("SELECT count(*) FROM pages p WHERE {cond}"), rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
         // usize::MAX（inbox の chat-log = 全件）は i64 に収まらない → i64::MAX

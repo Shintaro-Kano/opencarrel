@@ -171,6 +171,18 @@ pub(crate) struct ManagedAttachment {
     pub path: PathBuf,
 }
 
+/// 設定の値を写しから読む（無い・表が無い = None）
+pub(crate) fn read_setting(path: &Path, key: &str) -> Result<Option<String>> {
+    Ok(with_snapshot(path, |conn| {
+        let has: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='settings' AND type='table')", [], |r| r.get(0))?;
+        if !has {
+            return Ok(None);
+        }
+        Ok(conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get::<_, String>(0)).optional()?)
+    })?
+    .flatten())
+}
+
 pub(crate) fn read_import(
     path: &Path,
     input: &super::ImportInput,
@@ -192,7 +204,7 @@ pub(crate) fn read_import(
         if !has_objects{return Ok((library,Vec::new(),super::provenance::CrossExport::default()));}
         let format:Option<String>=conn.query_row("SELECT format FROM import_sources WHERE id=?1",[&input.source.id],|r|r.get(0)).optional()?;
         if format.as_deref().is_some_and(|f|f!=input.source.format){return Err(CoreError::BadInput("選択した移行元の形式が一致しません".into()));}
-        let mut stmt=conn.prepare("SELECT o.scope,o.object_id,o.target_key,i.key,a.path FROM import_objects o JOIN attachments a ON a.key=o.target_key JOIN items i ON i.id=a.item_id WHERE o.source_id=?1 AND o.kind='attachment' AND o.scope IN ('',?2) AND a.mode='managed'")?;
+        let mut stmt=conn.prepare("SELECT o.scope,o.object_id,o.target_key,i.key,a.path FROM import_objects o JOIN attachments a ON a.key=o.target_key JOIN items i ON i.id=a.item_id WHERE o.source_id=?1 AND o.kind='attachment' AND o.scope IN ('',?2) AND a.mode IN ('managed','linked')")?;
         let rows=stmt.query_map(rusqlite::params![input.source.id,input.input_sha256],|r|Ok(ManagedAttachment{scope:r.get(0)?,object_id:r.get(1)?,target_key:r.get(2)?,item_key:r.get(3)?,path:PathBuf::from(r.get::<_,String>(4)?)}))?.collect::<std::result::Result<Vec<_>,_>>()?;
         Ok((library,rows,super::provenance::CrossExport::read(conn,input)?))
     }).map(Option::unwrap_or_default)

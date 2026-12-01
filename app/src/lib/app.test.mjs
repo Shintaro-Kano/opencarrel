@@ -66,6 +66,12 @@ let chatOn = false;
 let shelfKids = []; // 本棚の木のサブフォルダ（パンくずの場面 = フォルダ名はデータ）
 let qaGate = null; // Promise = quick_add の応答を止める（登録中）
 let qaFail = null; // quick_add が投げる文（null = 登録できる）
+// 置き場（OpenCarrel フォルダ）の窓の節: 起動時は蔵書のある利用者の形（first_run = false = 案内は出ない。ほかの節を覆わない）
+let carrelSt = { root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: null, first_run: false };
+let carrelMark = "mine";
+const carrelChosen = [];
+let carrelLater = 0;
+let carrelCleared = 0;
 let migJob = { id: "J1", phase: "running", progress: { phase: "copy", completed: 3, total: 10, bytes: 0 }, config: null, plan: null, report: null, error: null };
 // 場面の応答だけを上書き（ほかは test-invoke.mjs の既定 = 本物と同じ形の空。表に無い command は投げ、最後の inv.done() で落ちる）
 const inv = fakeInvoke(calls, {
@@ -97,6 +103,28 @@ const inv = fakeInvoke(calls, {
       : { enabled: true, root: null, workspaces: [], error: "ワークスペースのフォルダが未設定です（OpenCarrel の NOTE でフォルダを選ぶ）" },
   wiki_pick_root: () => pickRoot(),
   migration_status: () => migJob,
+  carrel_status: () => carrelSt,
+  carrel_candidates: () => [
+    { path: "/Users/u/OpenCarrel", display: "~/OpenCarrel", kind: "default", exists: false },
+    { path: "/Users/u/Library/CloudStorage/Dropbox/OpenCarrel", display: "Dropbox/OpenCarrel", kind: "cloud", exists: true },
+  ],
+  carrel_choose: (a) => {
+    carrelChosen.push(a.path);
+    carrelSt = { ...carrelSt, display: "Dropbox/OpenCarrel", reachable: true, mark: carrelMark, first_run: false };
+    return { display: "Dropbox/OpenCarrel", mark: carrelMark };
+  },
+  // 本物と同じ: 置き場を選ぶ前の保存先に戻す（未設定だけ managed を書く）・戻り値 = 外した後の保存先
+  carrel_clear: () => {
+    carrelCleared++;
+    const mode = carrelSt.pdf_write_mode ?? "managed";
+    carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, pdf_write_mode: mode };
+    return mode;
+  },
+  carrel_later: () => {
+    carrelLater++;
+    carrelSt = { ...carrelSt, pdf_write_mode: "managed", first_run: false };
+    return null;
+  },
   // PDF の取込（ドロップの節）= 止めておける・頼まれたパスを返す
   import_pdf: async (a) => {
     await importGate;
@@ -2246,7 +2274,7 @@ tests++;
 // 一般の英単語（login・write・user 等）は単独では通さない（理由: 誤って通る語が増える）。データの要素（道具の名前と引数と結果・変更のパス・本棚の名前）は字を集めない
 {
   const ALLOW = new Set(["LIBRARY", "NOTE", "SHELF", "LABELS", "OpenCarrel", "Library", "Note", "Shelf", "DOI", "PMID", "PMCID", "PDF", "MeSH", "Claude", "Code", "CLI",
-    "Anthropic", "Enter", "Finder", "Fable", "Opus", "Sonnet", "Haiku", "KB", "MB", "GB"]);
+    "Anthropic", "Enter", "Finder", "Mac", "Fable", "Opus", "Sonnet", "Haiku", "KB", "MB", "GB"]);
   const PHRASES = ["claude auth login", "claude auth logout", "claude を", "claude コマンド", "openref-mcp", "wiki_write", "wiki_move", "CLAUDE.md",
     "~/.claude/projects/", "Shift+Enter", "user@example.com"];
   // データの要素（利用者 / 試験のデータ = 訳さない）: 道具の名前・本棚 / フォルダ / 本の名前とパス
@@ -2702,6 +2730,74 @@ tests++;
   }
   await S.closeTab(listTab);
   await settle();
+  tests++;
+}
+
+// 置き場（OpenCarrel フォルダ）: 新しい利用者の起動で最初の 1 回の案内（「後で」= carrel_later・覆いの押しでは閉じない）→ 2 度目は出ない。
+// Settings › Library › 置き場…（Rust の "carrel-open"）で開く・候補を押すと carrel_choose(path)・別の Mac の印なら警告を出して窓を残す
+{
+  assert.ok(calls.some((c) => c.name === "carrel_status"), "起動時に置き場の様子を読まない");
+  assert.equal(S.app.modal, null, "first_run でないのに起動で案内が開いた");
+  await S.maybeOpenCarrelFirstRun();
+  await settle();
+  assert.equal(S.app.modal, null, "first_run でないのに案内が開いた");
+  carrelSt = { ...carrelSt, first_run: true };
+  await S.maybeOpenCarrelFirstRun();
+  await settle();
+  assert.equal(S.app.modal, "carrel", "first_run なのに案内が開かない");
+  assert.ok(S.app.carrelFirstRun);
+  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000), "候補 2 つ + ほかのフォルダ が出ない");
+  assert.ok(await waitFor(() => document.activeElement === $(".cr-modal .cr-cand"), 2000), "開いたら最初の候補へ焦点を入れる");
+  const n = carrelLater;
+  [...document.querySelectorAll(".cr-modal .modal-foot button")].find((b) => b.textContent.trim() === "後で").click();
+  await settle();
+  assert.deepEqual([S.app.modal, carrelLater], [null, n + 1], "「後で」が carrel_later を呼んで閉じない");
+  // メニューから開く = 初回ではない（「後で」でなく「閉じる」）・候補を押す → choose・mine なら閉じる
+  emit("carrel-open");
+  await settle();
+  assert.equal(S.app.modal, "carrel");
+  assert.equal(S.app.carrelFirstRun, false);
+  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000));
+  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => S.app.modal === null, 2000), "選んだら閉じない");
+  assert.deepEqual(carrelChosen, ["/Users/u/Library/CloudStorage/Dropbox/OpenCarrel"]);
+  // 別の Mac の印 = 警告を出して窓を残す（拒まない）
+  carrelMark = "other_mac";
+  emit("carrel-open");
+  await settle();
+  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000));
+  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => /別の Mac が作りました/.test($(".cr-modal")?.textContent ?? ""), 2000), "別の Mac の印の警告が出ない");
+  assert.equal(S.app.modal, "carrel", "警告のときは窓を残す");
+  assert.match($(".cr-modal .cr-now")?.textContent ?? "", /Dropbox\/OpenCarrel/, "今の置き場が出ない");
+  // 置き場の設定を外す = 確かめてから（取り消せば呼ばない）
+  const btn = (txt) => [...document.querySelectorAll(".cr-modal button")].find((b) => b.textContent.trim() === txt);
+  btn("置き場の設定を外す").click();
+  await settle();
+  assert.match($(".cr-confirm")?.textContent ?? "", /既にある PDF は動きません/, "確かめの文が出ない");
+  btn("キャンセル").click();
+  await settle();
+  assert.equal($(".cr-confirm"), null);
+  assert.equal(carrelCleared, 0, "確かめずに外した");
+  btn("置き場の設定を外す").click();
+  await settle();
+  btn("外す").click();
+  assert.ok(await waitFor(() => carrelCleared === 1 && /Mac 内/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "外すが carrel_clear を呼ばない / 表示が戻らない");
+  // drive の利用者（Paperpile と併用）が選んで外す = 確かめの文は元の保存先（Google Drive）・外した後の表示も Google Drive
+  carrelSt = { ...carrelSt, pdf_write_mode: "drive" };
+  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => /Dropbox\/OpenCarrel/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "選び直せない");
+  btn("置き場の設定を外す").click();
+  await settle();
+  const driveConfirm = $(".cr-confirm")?.textContent ?? "";
+  assert.match(driveConfirm, /元の保存先（Google Drive）に保存します/, "drive のときの確かめの文が出ない");
+  assert.doesNotMatch(driveConfirm, /Mac 内/, "drive のときに Mac 内と言った");
+  btn("外す").click();
+  assert.ok(await waitFor(() => carrelCleared === 2 && /Google Drive/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "drive で外した後の表示が Google Drive でない");
+  carrelSt = { ...carrelSt, pdf_write_mode: null };
+  [...document.querySelectorAll(".cr-modal .modal-foot button")].find((b) => b.textContent.trim() === "閉じる").click();
+  await settle();
+  assert.equal(S.app.modal, null);
   tests++;
 }
 

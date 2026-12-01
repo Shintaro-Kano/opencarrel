@@ -1,14 +1,14 @@
 <script lang="ts">
   /* 本棚のサイドバー（SHELF）: セグメント・見出し（ShelfHead = 本棚の選択・足す / 外す）・すべての本 + フォルダの木・温めの進捗の 1 行。LABELS・ゴミ箱・＋・… は描かない（本棚に無い物を見せない）。
      本棚を離れる = ここが消える = 温めを止める（読み手のタブも本棚を離れた扱い） */
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { t, tn } from "../i18n.svelte";
   import { frontShelf } from "../state.svelte";
   import ModeSegment from "../ModeSegment.svelte";
   import ShelfHead from "./ShelfHead.svelte";
   import ShelfMenu from "./ShelfMenu.svelte";
   import ShelfNode from "./ShelfNode.svelte";
-  import { dropCovers, gotoDir, loadTree, sh, shelfIndex, startWarm, stopWarm } from "./shelf.svelte";
+  import { dropCovers, gotoDir, loadTree, pullLine, sh, shelfIndex, startWarm, stopWarm } from "./shelf.svelte";
 
   const s = $derived(frontShelf());
   const ix = $derived(shelfIndex(s?.root));
@@ -23,7 +23,7 @@
   $effect(() => {
     const root = s?.root;
     if (!root || !ix) return;
-    startWarm(root);
+    untrack(() => startWarm(root)); // 温めの列は木だけで決める（取り寄せの知らせ = sh.pulled が変わるたびにやり直さない）
     return stopWarm;
   });
 
@@ -52,6 +52,9 @@
     {#if ix.unreadable > 0}
       <p class="sh-side-note" title={t("権限がない等で開けなかったフォルダは飛ばしています")}>{t("読めなかったフォルダ")} {ix.unreadable}</p>
     {/if}
+  {/if}
+  {#if s && sh.pullShelf[s.root] && sh.pullShelf[s.root].state !== "done" && pullLine(sh.pullShelf[s.root])}
+    <p class="sh-side-note" role="status">{pullLine(sh.pullShelf[s.root])}</p>
   {/if}
   {#if sh.warm?.slow}
     <p class="sh-side-note" role="status">{t("表紙を作成中")} {sh.warm.done} / {tn(sh.warm.total, "冊")}</p>

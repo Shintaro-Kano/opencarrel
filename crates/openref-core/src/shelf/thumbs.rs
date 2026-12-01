@@ -34,25 +34,37 @@ pub fn thumb_path(cache: &Path, id: &str, mtime: i64) -> PathBuf {
     cache.join(format!("{id}-{mtime}.png"))
 }
 
-/// 無ければ作る。成功したら PNG のパスを返す。mtime が変わった古い表紙は掃除する
+/// 未ダウンロードの本の表紙は作らない（作れば本が丸ごと落ちる = QuickLook で 109 MB が 18 秒・実測）。この文で断る（画面は代わりの表紙）
+pub const NOT_LOCAL: &str = "この Mac に無い本の表紙は作りません（手元に揃ってから作ります）";
+
+/// 無ければ作る。成功したら PNG のパスを返す。mtime が変わった古い表紙は掃除する。
+/// 既にある表紙は本が未ダウンロードでもそのまま返す（読まずに出せる）・無くて本が未ダウンロード（SF_DATALESS）なら作らずに NOT_LOCAL で断る
 pub fn ensure_thumb(cache: &Path, pdf: &Path, id: &str, mtime: i64) -> Result<PathBuf> {
     ensure_using(cache, pdf, id, mtime, &inproc_thumb, Path::new(QLMANAGE), Path::new(SIPS))
 }
 
 /// ensure_thumb の本体（経路を受ける = 試験は偽のプロセス内の経路と偽の qlmanage / sips で「順番」と「出力先は cache の下だけ」を見る）
 fn ensure_using(cache: &Path, pdf: &Path, id: &str, mtime: i64, inproc: Inproc, ql: &Path, sips: &Path) -> Result<PathBuf> {
-    ensure_with(cache, id, mtime, |tmp| make_png(inproc, ql, sips, pdf, tmp))
+    let cloud = || std::fs::metadata(pdf).is_ok_and(|m| super::hydrate::dataless(&m));
+    ensure_with(cache, id, mtime, cloud, |tmp| make_png(inproc, ql, sips, pdf, tmp))
 }
 
 /// ensure_thumb の本体（make = 一時フォルダへ PNG を作って返す・Err = 作れなかった理由 = 試験は差し替える）
-fn ensure_with(cache: &Path, id: &str, mtime: i64, make: impl FnOnce(&Path) -> std::result::Result<PathBuf, String>) -> Result<PathBuf> {
+/// cloud = 本が未ダウンロードか（鍵の前と、鍵を取った後の作る直前の 2 回問う = 前の表紙作りを待つ間に OS が本を手放しても読まない。試験は差し替える）
+fn ensure_with(cache: &Path, id: &str, mtime: i64, cloud: impl Fn() -> bool, make: impl FnOnce(&Path) -> std::result::Result<PathBuf, String>) -> Result<PathBuf> {
     let dest = thumb_path(cache, id, mtime);
     if dest.exists() {
         return Ok(dest);
     }
+    if cloud() {
+        return Err(CoreError::BadInput(NOT_LOCAL.into()));
+    }
     let _guard = GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if dest.exists() {
         return Ok(dest); // 鍵を待つ間に他のスレッドが作った
+    }
+    if cloud() {
+        return Err(CoreError::BadInput(NOT_LOCAL.into())); // 鍵を待つ間に OS が本を手放した
     }
     std::fs::create_dir_all(cache)?;
     // 旧 mtime の表紙を消す
@@ -321,17 +333,48 @@ mod tests {
     fn makes_once_and_replaces_stale() {
         let d = tmp("once");
         let cache = d.0.join("shelf-thumbs");
-        let p = ensure_with(&cache, "aaaa", 10, fake_png).unwrap();
+        let p = ensure_with(&cache, "aaaa", 10, || false, fake_png).unwrap();
         assert_eq!(p, cache.join("aaaa-10.png"));
         assert_eq!(std::fs::read(&p).unwrap(), b"png");
-        let again = ensure_with(&cache, "aaaa", 10, |_| panic!("2 回目は作らない")).unwrap();
+        let again = ensure_with(&cache, "aaaa", 10, || false, |_| panic!("2 回目は作らない")).unwrap();
         assert_eq!(again, p);
         std::fs::write(cache.join("bbbb-1.png"), b"other").unwrap();
-        let p2 = ensure_with(&cache, "aaaa", 11, fake_png).unwrap();
+        let p2 = ensure_with(&cache, "aaaa", 11, || false, fake_png).unwrap();
         assert!(!p.exists() && p2.exists());
         assert!(cache.join("bbbb-1.png").exists());
         let names: Vec<String> = std::fs::read_dir(&cache).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(!names.iter().any(|n| n.starts_with(".tmp")), "{names:?}");
+    }
+
+    /// 未ダウンロードの本: 表紙が無ければ作らずに断る（読まない = make を呼ばない・置き場に何も作らない）・既にある表紙はそのまま返す・
+    /// 手元に揃ったら作る。本物の判定（ensure_thumb）は手元のファイルを未ダウンロードと見ない
+    #[test]
+    fn cloud_book_is_not_read_for_a_cover() {
+        let d = tmp("cloud");
+        let cache = d.0.join("shelf-thumbs");
+        let e = ensure_with(&cache, "aaaa", 10, || true, |_| panic!("未ダウンロードの本を読んだ")).unwrap_err();
+        assert!(matches!(e, CoreError::BadInput(ref m) if m == NOT_LOCAL), "{e:?}");
+        assert!(!cache.join("aaaa-10.png").exists());
+        assert!(!cache.exists() || std::fs::read_dir(&cache).unwrap().next().is_none(), "置き場に何か作った");
+        // 揃った = 作る → 以後は未ダウンロードに戻っても（OS が手放した）既にある表紙を返す
+        let p = ensure_with(&cache, "aaaa", 10, || false, fake_png).unwrap();
+        assert_eq!(ensure_with(&cache, "aaaa", 10, || true, |_| panic!("作り直した")).unwrap(), p);
+        // 本物の判定: 手元のファイル = 未ダウンロードではない（作る側へ進む = 偽の qlmanage が無ければ失敗の文）
+        let pdf = d.0.join("a.pdf");
+        std::fs::write(&pdf, "%PDF-1.4").unwrap();
+        let e = ensure_using(&cache, &pdf, "bbbb", 1, &|_, _| Err("偽".into()), Path::new("/nonexistent/ql"), Path::new("/nonexistent/sips")).unwrap_err();
+        assert!(!e.to_string().contains(NOT_LOCAL), "{e}");
+    }
+
+    /// 鍵を待つ間に未ダウンロードになった本（OS が手放した）も、作る直前に問い直して読まない
+    #[test]
+    fn cloud_is_asked_again_under_the_lock() {
+        let d = tmp("cloud2");
+        let cache = d.0.join("shelf-thumbs");
+        let n = std::cell::Cell::new(0);
+        let e = ensure_with(&cache, "aaaa", 10, || { n.set(n.get() + 1); n.get() > 1 }, |_| panic!("手放された本を読んだ")).unwrap_err();
+        assert!(matches!(e, CoreError::BadInput(ref m) if m == NOT_LOCAL), "{e:?}");
+        assert_eq!(n.get(), 2);
     }
 
     /// 作れなければ Err（文は握りつぶさない）・一時フォルダは残らない
@@ -339,7 +382,7 @@ mod tests {
     fn failure_is_reported() {
         let d = tmp("fail");
         let cache = d.0.join("c");
-        let e = ensure_with(&cache, "aaaa", 1, |_| Err("理由の文".into())).unwrap_err().to_string();
+        let e = ensure_with(&cache, "aaaa", 1, || false, |_| Err("理由の文".into())).unwrap_err().to_string();
         assert!(e.contains("表紙を作れません") && e.contains("理由の文"), "{e}");
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }

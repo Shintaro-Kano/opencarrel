@@ -2,14 +2,16 @@
 // root ごとの走査結果の写し・履歴・表紙の順番待ち・読書位置を持つ。正はディスクのフォルダ = ここは何も書かない（書くのは settings の ui_shelf_* だけ）
 import { tick } from "svelte";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
-import { t } from "../i18n.svelte";
+import { t, tn } from "../i18n.svelte";
 import { app, clearChecks, frontShelf, openShelfBookTab, openTab, setView, shelfHome, toast, type Tab } from "../state.svelte";
-import { shelfIpc } from "./ipc";
+import { shelfIpc, type ShelfPullEvent, type ShelfPullProgress } from "./ipc";
 import {
   breadcrumbOf,
   collectBooks,
   dirOf,
+  fmtSize,
   forgetPos,
   hideRootParents,
   indexDirs,
@@ -60,6 +62,12 @@ class ShelfStore {
   recent = $state.raw<ShelfRecent[]>([]);
   /** グリッドの右ペインの本（開いた・右クリックした本） */
   info = $state.raw<ShelfBookTab | null>(null);
+  /** 取り寄せ: 開いた本の進み具合（id → 手元の量 / 大きさ・取り寄せている間だけ） */
+  pullBook = $state.raw<Record<string, { local: number; size: number }>>({});
+  /** 取り寄せ: 棚ごとの進み具合（この Mac に全部置く） */
+  pullShelf = $state.raw<Record<string, ShelfPullProgress>>({});
+  /** 走査の後に手元に揃った本（id → 揃った時刻 ms）= 未ダウンロードの印を消す（それより後の走査が来たら走査が正） */
+  pulled = $state.raw<Record<string, number>>({});
 }
 export const sh = new ShelfStore();
 
@@ -97,8 +105,84 @@ async function reloadShelves() {
   }
 }
 
+/** 閉じた本（id）・切にした棚（root）。止めた後に届いた「取り寄せ中」で状態を戻さない（Rust も止めた後は出さない = 二重の守り） */
+const closedBooks = new Set<string>();
+const stoppedShelves = new Set<string>();
+
+/** 読み手を閉じた: 取り寄せを止めて、その本の進み具合を消す */
+export function pullClosed(root: string, id: string) {
+  closedBooks.add(id);
+  const { [id]: _, ...rest } = sh.pullBook;
+  sh.pullBook = rest;
+  shelfIpc.pullClose(root, id).catch(() => {});
+}
+
+/** 読み手が取り寄せを頼み直す（前面に戻った・開き直した） */
+export function pullReopened(id: string) {
+  closedBooks.delete(id);
+}
+
+/** 取り寄せの知らせ（event "shelf-pull"）を状態へ */
+export function onPull(e: ShelfPullEvent) {
+  if (e.kind === "book") {
+    if (e.state === "pulling" && closedBooks.has(e.id)) return;
+    const { [e.id]: _, ...rest } = sh.pullBook;
+    sh.pullBook = e.state === "pulling" ? { ...rest, [e.id]: { local: e.local, size: e.size } } : rest;
+    if (e.state === "done") sh.pulled = { ...sh.pulled, [e.id]: Date.now() };
+    return;
+  }
+  const { kind: _, ...p } = e;
+  if (stoppedShelves.has(p.root) && (p.state === "pulling" || p.state === "waiting")) return;
+  const prev = sh.pullShelf[p.root];
+  sh.pullShelf = { ...sh.pullShelf, [p.root]: p };
+  if (p.state === "low_space" && prev?.state !== "low_space")
+    toast(`⚠ ${p.free === null ? t("空き容量を確かめられないので、この Mac への取り寄せを止めました") : t("空き容量が少ないので、この Mac への取り寄せを止めました")}: ${shelfName(p.root)}`);
+  // 手元に揃った冊数が増えた = 直前の本の印を消す
+  if (p.book && prev && p.done > prev.done) sh.pulled = { ...sh.pulled, [p.book]: Date.now() };
+}
+
+/** 棚の取り寄せの 1 行（メニューとサイドバー）。止めた・無い = "" */
+export function pullLine(p: ShelfPullProgress | undefined): string {
+  if (!p) return "";
+  if (p.state === "pulling" || p.state === "waiting")
+    return [`${t("この Mac へ取り寄せ中")} ${p.done} / ${tn(p.total, "冊")}`, `${t("残り")} ${fmtSize(p.left)}`, p.state === "waiting" ? t("開いた本の後") : ""].filter(Boolean).join(" · ");
+  if (p.state === "done") return [`${t("すべてこの Mac にあります")} ${tn(p.total, "冊")}`, p.failed ? `${t("読めない本")} ${p.failed}` : ""].filter(Boolean).join(" · ");
+  if (p.state === "low_space" && p.free === null) return [t("空き容量を確かめられないので止めました"), `${p.done} / ${tn(p.total, "冊")}`].join(" · ");
+  if (p.state === "low_space") return [t("空き容量が少ないので止めました"), `${t("空き")} ${fmtSize(p.free ?? 0)}`, `${p.done} / ${tn(p.total, "冊")}`].join(" · ");
+  return "";
+}
+
+/** 未ダウンロードの印を出すか（走査の値 − その後に揃った本） */
+export const isDataless = (b: ShelfBook) => !!b.dataless && !sh.pulled[b.id];
+
+let pullListening = false;
+/** 起動時に 1 回: 知らせを聞き、今の進み具合を読む（起動時に続けている棚の分） */
+async function startPull() {
+  if (pullListening) return;
+  pullListening = true;
+  await listen<ShelfPullEvent>("shelf-pull", (e) => onPull(e.payload));
+  const st = await shelfIpc.pullStatus();
+  for (const p of st?.shelves ?? []) if (!sh.pullShelf[p.root]) sh.pullShelf = { ...sh.pullShelf, [p.root]: p };
+}
+
+/** この Mac に全部置く（入 = 棚の未ダウンロードの本を裏で 1 冊ずつ・切 = 止める）。この Mac の設定 */
+export async function setKeepLocal(root: string, on: boolean) {
+  sh.menu = null;
+  try {
+    if (on) stoppedShelves.delete(root);
+    else stoppedShelves.add(root);
+    const p = await shelfIpc.keepLocal(root, on);
+    const { [root]: _, ...rest } = sh.pullShelf;
+    sh.pullShelf = p ? { ...rest, [root]: p } : rest;
+    await loadShelves();
+  } catch (e) {
+    failAt(root)(e);
+  }
+}
+
 /** 起動時: 履歴と ui_shelf_*（タブの復元の前 = 新しいタブの並び）。読めなければ空のまま（SHELF はフォルダの選択へ進む） */
 export async function loadShelf() {
+  void startPull().catch((e) => console.warn("shelf pull", e));
   try {
     sh.shelves = (await shelfIpc.status())?.shelves ?? [];
     const [sort, recent, savedPos] = await Promise.all([api.getUiPref("ui_shelf_sort"), api.getUiPref("ui_shelf_recent"), api.getUiPref("ui_shelf_pos")]);
@@ -144,7 +228,14 @@ export function loadTree(root: string): Promise<void> {
       .tree(root)
       .then(
         (r) => {
-          sh.trees = { ...sh.trees, [root]: makeIndex(r) };
+          const ix = makeIndex(r);
+          sh.trees = { ...sh.trees, [root]: ix };
+          // 走査の dataless を正に戻す（揃った後に OS が手放した本の印を、前の取り寄せの記録で消したままにしない）
+          // 揃った記録を消す = 走査も手元と言う本・揃った後の走査で未ダウンロードと言う本（OS が手放した = 印を戻す）。
+          // 揃う前の走査（Rust の表の古い結果）が未ダウンロードと言う本は記録を残す（開いて揃えた本に印を戻さない）
+          const at = r.scanned_at ?? Date.now();
+          const drop = new Set(ix.allBooks.filter((b) => sh.pulled[b.id] && (!b.dataless || at > sh.pulled[b.id])).map((b) => b.id));
+          if (drop.size) sh.pulled = Object.fromEntries(Object.entries(sh.pulled).filter(([id]) => !drop.has(id)));
         },
         (e) => {
           sh.trees = { ...sh.trees, [root]: { error: String(e) } };
@@ -431,7 +522,9 @@ export function startWarm(root: string) {
   stopWarm();
   const ix = shelfIndex(root);
   if (!ix || warmed.has(root) || !ix.thumbsDir || !ix.allBooks.length) return;
-  warmJobs = ix.allBooks.map((b) => ({ root, id: b.id }));
+  // 未ダウンロードの本は温めない（表紙を作ると本が丸ごと落ちる = core も断る）。揃ったら表紙のカードが作る
+  warmJobs = ix.allBooks.filter((b) => !isDataless(b)).map((b) => ({ root, id: b.id }));
+  if (!warmJobs.length) return;
   warmAt = 0;
   sh.warm = { done: 0, total: warmJobs.length, slow: false };
   void pump();

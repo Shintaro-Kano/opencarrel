@@ -6,7 +6,7 @@
   import { onDestroy, untrack } from "svelte";
   import { t } from "../i18n.svelte";
   import { app, frontShelf } from "../state.svelte";
-  import { forgetShelf, pickShelf, revealBook, setCollapse, sh, switchShelf } from "./shelf.svelte";
+  import { forgetShelf, pickShelf, pullLine, revealBook, setCollapse, setKeepLocal, sh, switchShelf } from "./shelf.svelte";
 
   const s = $derived(frontShelf());
   const cur = $derived(s ? sh.shelves.find((x) => x.root === s.root) : undefined);
@@ -65,12 +65,21 @@
       <button class="lmenu-item" role="menuitemcheckbox" aria-checked={cur.collapse_single} onclick={() => void setCollapse(root, !cur.collapse_single)}>
         <span><span class="lmenu-check">{cur.collapse_single ? "✓" : ""}</span>{t("PDF が 1 つだけのフォルダを 1 冊として表示")}</span>
       </button>
+      <button class="lmenu-item" role="menuitemcheckbox" aria-checked={!!cur.keep_local} onclick={() => void setKeepLocal(root, !cur.keep_local)}>
+        <span><span class="lmenu-check">{cur.keep_local ? "✓" : ""}</span>{t("この Mac に全部置く")}</span>
+      </button>
+      {#if cur.keep_local && pullLine(sh.pullShelf[root])}
+        <div class="sh-menu-note" role="status">{pullLine(sh.pullShelf[root])}</div>
+      {/if}
+      <div class="sh-menu-note">{t("クラウドの本を手元に読み込みます（Mac が空きのために手放したら次の起動で読み直します）。確実に残すには、Finder でフォルダを「オフラインで使用可能にする」など、クラウドのアプリの設定を使ってください")}</div>
       <button class="lmenu-item" onclick={() => revealBook(root)}>
         <span><span class="lmenu-check"></span>{t("Finder で表示")}</span>
       </button>
-      <button class="lmenu-item lmenu-danger" title={t("読書位置の記録も消えます・フォルダには触れません")} onclick={() => void forgetShelf(root)}>
-        <span><span class="lmenu-check"></span>{t("この本棚を履歴から外す")}</span>
-      </button>
+      {#if !cur.auto}
+        <button class="lmenu-item lmenu-danger" title={t("読書位置の記録も消えます・フォルダには触れません")} onclick={() => void forgetShelf(root)}>
+          <span><span class="lmenu-check"></span>{t("この本棚を履歴から外す")}</span>
+        </button>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -78,6 +87,7 @@
 <style>
   .lmenu.sh-menu { width: 330px; max-height: calc(100vh - 80px); overflow-y: auto; }
   .sh-menu-label { padding: 2px 8px 2px 30px; font-size: 11px; color: var(--dim); }
+  .sh-menu-note { padding: 0 10px 4px 30px; font-size: 11px; line-height: 1.45; color: var(--dim); }
   .sh-menu-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .lmenu-item.sh-menu-gone { color: var(--dim); opacity: 0.55; cursor: default; }
   .lmenu-item.sh-menu-gone:hover { background: transparent; }

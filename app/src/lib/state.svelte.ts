@@ -11,6 +11,7 @@ import {
   type StyleEntry,
   type TagRow,
   type ViewCounts,
+  carrelApi,
 } from "./api";
 import { formatBibliographyMany } from "./cite";
 import { shelfIpc } from "./shelf/ipc";
@@ -169,7 +170,10 @@ export const app = $state({
     | "renameFolder"
     | "deleteFolder"
     | "manageFolders"
-    | "migration",
+    | "migration"
+    | "carrel",
+  /** 置き場の窓（modal === "carrel"）を新しい利用者の最初の 1 回として開いたか（「後で」を出す・覆いの押しで閉じない） */
+  carrelFirstRun: false,
   /** フォルダのモーダルの対象（Rename / Delete = id、New folder = parentId（null = root）） */
   folderTarget: { id: null as number | null, parentId: null as number | null },
   /** フォルダ行の「…」/ 右クリックのメニュー（fixed で出す位置）。Esc の優先順位制御のため state に置く */
@@ -529,6 +533,32 @@ export function openMigration(): boolean {
   (document.activeElement as HTMLElement | null)?.blur?.();
   app.modal = "migration";
   return true;
+}
+
+/** 置き場（OpenCarrel フォルダ）の窓を開く（Rust の event "carrel-open" と、起動時の最初の 1 回の案内）。開けない間（覆いの下）は
+    何もしない = 戻り値 false。メニューバーから来たときの扱いは openMigration と同じ（「＋ 追加 ▾」を閉じ、裏の焦点を外す） */
+export function openCarrel(firstRun = false): boolean {
+  if (covered()) return false;
+  app.newMenu = false;
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  app.carrelFirstRun = firstRun;
+  app.modal = "carrel";
+  return true;
+}
+
+export function closeCarrel() {
+  if (app.modal === "carrel") app.modal = null;
+  app.carrelFirstRun = false;
+}
+
+/** 起動時: 新しい利用者（蔵書が空・置き場も pdf_write_mode も未設定）なら置き場の窓を最初の 1 回として開く。読めなければ何もしない */
+export async function maybeOpenCarrelFirstRun() {
+  try {
+    const s = await carrelApi.status();
+    if (s.first_run) openCarrel(true);
+  } catch (e) {
+    console.warn("carrel_status", e);
+  }
 }
 
 /** モーダルが開いているか = 本体の app.modal か、Wiki のダイアログ（wiki.svelte が登録する guard）。タブの操作と ⌘⌥I が見る */
@@ -1251,6 +1281,7 @@ export async function confirmPurge() {
   let removed = 0;
   let kept = 0;
   let failed = 0;
+  let unreachable = 0;
   const gone = new Set<string>();
   const r = await forKeys(keys, async (k) => {
     const p = await api.purgeItem(k);
@@ -1258,6 +1289,7 @@ export async function confirmPurge() {
     removed += p.filesRemoved;
     kept += p.filesKept;
     failed += p.filesFailed;
+    unreachable += p.filesUnreachable ?? 0;
   });
   // 消えた item の PDF を開いていたタブはビューアを閉じる（タブは一覧のタブとして残す。ゴミ箱へ移すだけなら読める）
   for (const t of app.tabs) if (t.viewer && gone.has(t.viewer.itemKey)) t.viewer = null;
@@ -1266,6 +1298,7 @@ export async function confirmPurge() {
   if (removed) files.push(`${t("PDF::count")} ${tn(removed, "件を削除")}`.trim());
   if (kept) files.push(`${t("リンク済み PDF")} ${tn(kept, "件は残置")}`.trim());
   if (failed) files.push(`${t("PDF::count")} ${tn(failed, "件の削除に失敗")}`.trim());
+  if (unreachable) files.push(`${t("置き場が見えないため残した PDF")} ${tn(unreachable, "件::pdf")}`.trim());
   const suffix = files.length ? `${t("（")}${files.join(t("・"))}${t("）")}` : "";
   toast(
     r.fail

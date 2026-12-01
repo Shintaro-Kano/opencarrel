@@ -79,6 +79,17 @@ enum Cmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+    /// 既にある PDF を置き場（OpenCarrel/Library/All Papers）へコピーして繋ぎ直す（元のファイルは消さない・動かさない。
+    /// 置き場の設定は GUI の置き場の窓で。Ctrl+C で安全に止める = 済んだ分は繋ぎ直す・もう一度流すと残りだけ進む）。
+    /// 終了コード: 0 = 全部まとめた（対象 0 件を含む）/ 1 = 始められない・失敗 / 2 = 途中で止めた / 3 = 飛ばした添付がある
+    Consolidate {
+        /// 下見だけ（何も書かない）
+        #[arg(long)]
+        dry_run: bool,
+        /// 結果を JSON で標準出力へ（進み具合は標準エラーへ）
+        #[arg(long)]
+        json: bool,
+    },
     /// DB パスと件数
     Info,
     /// PDF 本文の全文索引（検索ボックスで本文もヒットさせる。Paperpile の full-text search 相当）
@@ -217,7 +228,7 @@ enum CutoverAction {
     Status,
     /// preflight（mount 検出・All Papers 存在・書込プローブ）後に drive モードへ切替
     Enable,
-    /// managed モードへ戻す（新規添付のみ影響。既存 linked はそのまま）
+    /// managed モードへ戻す（新規添付のみ影響。既存 linked はそのまま。置き場を選んでいる間は断る = 先にアプリで置き場の設定を外す）
     Disable,
     /// managed 添付を Drive 互換レイアウトへ移行（冪等・読み戻し照合・storage 原本は残置）
     MigrateManaged {
@@ -500,6 +511,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Cmd::Cutover { action } => cmd_cutover(&db, action)?,
+        Cmd::Consolidate { dry_run, json } => cmd_consolidate(&db, dry_run, json)?,
         Cmd::Style { action } => cmd_style(&db, action)?,
         Cmd::Wiki { action } => cmd_wiki(&mut db, action)?,
         Cmd::Call { name, args } => cmd_call(&mut db, &name, args.as_deref())?,
@@ -646,6 +658,13 @@ fn cmd_cutover(db: &Db, action: CutoverAction) -> anyhow::Result<()> {
     match action {
         CutoverAction::Status => {
             println!("pdf_write_mode: {}", db.pdf_write_mode()?);
+            match openref_core::carrel_root::write_target(db)? {
+                openref_core::carrel_root::Target::Unset => println!("opencarrel_root: (未設定)"),
+                openref_core::carrel_root::Target::Library(l) => println!("opencarrel_root: {}", l.parent().unwrap_or(&l).display()),
+                openref_core::carrel_root::Target::Unreachable { root, reason } => {
+                    println!("opencarrel_root: {}（使えない: {reason}）", root.display())
+                }
+            }
             println!(
                 "attachments: linked {} / managed {}",
                 mount::count_attachments_by_mode(db, "linked")?,
@@ -1065,6 +1084,102 @@ impl Drop for ImportSignalGuard {
     }
 }
 
+/// `openref consolidate`: 下見 → （--dry-run でなければ）実行。CLI はフルパスを出す（画面と違い、パスを畳まない）
+fn cmd_consolidate(db: &Db, dry_run: bool, json: bool) -> anyhow::Result<()> {
+    use openref_core::consolidate;
+    let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME が分かりません")?;
+    let pv = consolidate::preview(|| Ok(db), &home)?;
+    let mib = |b: u64| format!("{:.1} MB", b as f64 / 1_000_000.0);
+    let say = |s: String| if json { eprintln!("{s}") } else { println!("{s}") };
+    say(format!("置き場: {}", pv.root));
+    say(format!(
+        "添付 {} 件 = 置き場の中 {} 件・まとめる {} 件（{}）・元が無い / 読めない {} 件",
+        pv.attachments,
+        pv.inside,
+        pv.targets,
+        mib(pv.bytes),
+        pv.missing.len()
+    ));
+    for o in &pv.by_origin {
+        let name = match o.origin {
+            consolidate::Origin::Internal => "アプリの内部（storage/）",
+            consolidate::Origin::Openref => "Drive の OpenRef/All Papers",
+            consolidate::Origin::Paperpile => "Paperpile/",
+            consolidate::Origin::Other => "その他の場所",
+        };
+        say(format!("  {name}: {} 件（{}）", o.count, mib(o.bytes)));
+    }
+    if pv.dataless > 0 {
+        say(format!("未ダウンロード {} 件（{}）= コピーするとクラウドから取り寄せます", pv.dataless, mib(pv.dataless_bytes)));
+    }
+    if pv.reusable > 0 {
+        say(format!("置き場に前の回のコピーがある {} 件 = md5 を確かめて使います", pv.reusable));
+    }
+    say(format!(
+        "コピーする量 {}・空き {}{}",
+        mib(pv.need_bytes),
+        pv.free_bytes.map(mib).unwrap_or_else(|| "不明".into()),
+        if pv.enough_space { "" } else { "（足りません）" }
+    ));
+    for m in &pv.missing {
+        say(format!("  飛ばす: {} {}（{}）", m.key, m.path, m.reason));
+    }
+    if dry_run {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&pv)?);
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let _signals = ImportSignalGuard::install()?;
+    let mut last = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let report = consolidate::run(|| Ok(db), &home, &IMPORT_CANCELLED, |p| {
+        if p.phase == "copy" && last.elapsed().as_millis() >= 500 {
+            last = std::time::Instant::now();
+            eprintln!("まとめる: {}/{} 件・{} / {}", p.done, p.total, mib(p.bytes_done), mib(p.bytes_total));
+        }
+    })?;
+    let code = if report.cancelled { 2 } else if !report.skipped.is_empty() { 3 } else { 0 };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{}まとめた {} 件（うち前の回のコピーを使った {} 件）・飛ばした {} 件",
+            if report.cancelled { "途中で止めました。" } else { "" },
+            report.consolidated,
+            report.reused,
+            report.skipped.len()
+        );
+        for s in &report.skipped {
+            println!("  飛ばした: {} {}「{}」（{}）", s.key, s.path, s.title, s.reason);
+        }
+        if !report.md5_updated.is_empty() {
+            println!("登録と違う中身でまとめた {} 件（今の中身でまとめ、登録の md5 を更新しました）:", report.md5_updated.len());
+            for s in &report.md5_updated {
+                println!("  {}「{}」", s.key, s.title);
+            }
+        }
+        for s in &report.kept_files {
+            println!("  残したファイル: {}（{}）", s.path, s.reason);
+        }
+        if let Some(b) = &report.backup_path {
+            println!("繋ぎ直しの前の DB の写し: {b}");
+        }
+        // 元は残っている（アプリは消さない）。種類ごとに事実だけを言う
+        for s in &report.sources {
+            let note = match s.origin {
+                consolidate::Origin::Internal => "アプリの内部の元。写しに戻す可能性があるうちは残してください",
+                _ => "移行元・他のアプリが使っているかもしれないフォルダです。消さないでください",
+            };
+            println!("元のファイルは残っています（OpenCarrel は消しません）: {}（{note}）", s.path);
+        }
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_library_import(
     db_path: &std::path::Path,
@@ -1182,11 +1297,12 @@ fn cmd_library_import(
                 plan.counts.folders, plan.counts.tags, plan.counts.notes
             );
             if mode == AttachmentMode::Copy {
-                println!(
-                    "コピー先: {} / 最大 {} bytes",
-                    plan.managed_storage.as_ref().unwrap().display(),
-                    plan.counts.copy_bytes_upper_bound
-                );
+                // 置き場（opencarrel_root）が見えればその Library/All Papers（linked・名前の末尾に [key]）・無ければ storage/（managed）
+                let dest = match &plan.library_dir {
+                    Some(lib) => format!("{}（置き場）", lib.join("All Papers").display()),
+                    None => plan.managed_storage.as_ref().unwrap().display().to_string(),
+                };
+                println!("コピー先: {dest} / 最大 {} bytes（移行元のフォルダには書きません）", plan.counts.copy_bytes_upper_bound);
             }
             for warning in plan.notices.iter().chain(&plan.warnings) {
                 println!("注意: {warning}");

@@ -22,9 +22,11 @@ let tests = 0;
 const ROOT = "/r/本の棚";
 const OTHER = "/r/別の棚";
 const GONE = "/r/外付け";
+/** 未ダウンロードの本のパス（走査の dataless） */
+const DATALESS = new Set();
 const mkBook = (root, dir, name, mtime = 1, size = 1) => {
   const path = `${root}/${dir ? dir + "/" : ""}${name}.pdf`;
-  return { id: `id-${path}`, title: name, path, size, mtime, folder: dir || root.slice(root.lastIndexOf("/") + 1) };
+  return { id: `id-${path}`, title: name, path, size, mtime, folder: dir || root.slice(root.lastIndexOf("/") + 1), ...(DATALESS.has(path) ? { dataless: true } : {}) };
 };
 const fold = (root, dir, books, children = []) => ({
   id: `f-${root}/${dir}`,
@@ -65,6 +67,8 @@ let statusFails = false;
 let noteGate = null; // Promise = add_note の応答を止める（一覧を離れる前のメモの保存を待たせる）
 let opsFail = false; // shelf_set_opts / shelf_reveal / shelf_open_external が、渡した root をそのまま含む文で失敗する（畳む前の Rust の文の形）
 let forgetReply = null; // shelf_forget_root の応答（null = 既定）
+let keepReply = null; // shelf_keep_local の応答（入のとき）
+let scannedAt = null; // shelf_tree の scanned_at（null = 付けない = 受け取った時刻）
 let noteFails = false; // add_note を失敗させる（NOTE へ切り替える前のメモの保存）
 // 場面の応答だけを上書き（ほかは test-invoke.mjs の既定 = 本物と同じ形の空）
 const inv = fakeInvoke(calls, {
@@ -90,7 +94,7 @@ const inv = fakeInvoke(calls, {
   shelf_tree: (a) => {
     // 走査の失敗の文は渡した root をそのまま含む（core wiki::check_root_as の「本棚のフォルダに <root> は使えません（理由）」と同じ形）
     if (switchFails.has(a.root)) throw new Error(`本棚のフォルダに ${a.root} は使えません（見つかりません）`);
-    return { root: a.root, dir: null, tree: treeOf(a.root), unreadable: 0, used_find: false, thumbs_dir: "/thumbs" };
+    return { root: a.root, dir: null, tree: treeOf(a.root), unreadable: 0, used_find: false, thumbs_dir: "/thumbs", ...(scannedAt !== null ? { scanned_at: scannedAt } : {}) };
   },
   shelf_thumb: async (a) => {
     await thumbGate;
@@ -123,6 +127,10 @@ const inv = fakeInvoke(calls, {
   shelf_open_external: (a) => {
     if (opsFail) throw `本棚のフォルダに ${a.root} は使えません（iCloud Drive / CloudStorage の最上位です。その中のフォルダを選んでください）`;
     return null;
+  },
+  shelf_keep_local: (a) => {
+    shelves = shelves.map((s) => (s.root === a.root ? { ...s, keep_local: a.on } : s));
+    return a.on ? keepReply : null;
   },
   shelf_set_opts: (a) => {
     if (opsFail) throw `履歴に無い本棚です: ${a.root}（root には shelf_status の root をそのまま渡す）`;
@@ -489,7 +497,9 @@ await settle();
   $(".sh-book").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
   await settle();
   assert.equal($(".sh-info-title").textContent, "ＭＲＩ 入門");
-  assert.ok($(".sh-info").textContent.includes(`${ROOT}/神経/ＭＲＩ 入門.pdf`));
+  // 場所 = 本棚のフォルダ名 + 中のパス（画面の文のパスはフォルダ名まで = 本棚の親 /r を出さない = Drive はアカウント名を含む）
+  assert.equal($(".sh-info-path").textContent, "本の棚/神経/ＭＲＩ 入門.pdf");
+  assert.ok(!$(".sh-info").textContent.includes(ROOT), "本の情報にフルパスが出た");
   $$(".sh-info-acts button")[0].click();
   await settle();
   assert.deepEqual(called("shelf_reveal").at(-1).args, { root: ROOT, id: `id-${ROOT}/神経/ＭＲＩ 入門.pdf` });
@@ -1596,6 +1606,213 @@ await settle();
   await settle();
   forgetReply = null;
   assert.equal(H.bookPos("gone-2"), 4, "本が分からないのに読書位置を消した");
+  tests++;
+}
+
+// 未ダウンロードの印: 走査の dataless の本のカードにだけ・取り寄せが済んだ（event）本は次の走査を待たずに消える
+{
+  await reset();
+  DATALESS.clear();
+  DATALESS.add(`${ROOT}/総論.pdf`);
+  await H.loadShelves();
+  await seg("SHELF");
+  await H.switchShelf(ROOT);
+  await settle();
+  const card = (title) => $$(".sh-book").find((b) => b.title === title);
+  await waitFor(() => card("総論"));
+  assert.ok(card("総論").querySelector(".sh-book-cloud"), "未ダウンロードの本に印が無い");
+  assert.equal(card("腹部 CT")?.querySelector(".sh-book-cloud") ?? null, null, "手元の本に印");
+  assert.equal(card("総論").querySelector(".sh-book-cloud").getAttribute("title"), "この Mac に無い本（開くとクラウドから取り寄せます）");
+  H.onPull({ kind: "book", root: ROOT, id: `id-${ROOT}/総論.pdf`, state: "pulling", local: 1, size: 9 });
+  await settle();
+  assert.ok(card("総論").querySelector(".sh-book-cloud"), "途中で印が消えた");
+  H.onPull({ kind: "book", root: ROOT, id: `id-${ROOT}/総論.pdf`, state: "done", local: 9, size: 9 });
+  await settle();
+  assert.equal(card("総論").querySelector(".sh-book-cloud"), null, "揃った本の印が残った");
+  DATALESS.clear();
+  tests++;
+}
+
+// この Mac に全部置く: メニューの 1 行（チェック）+ 確実に残す人への案内・入 = shelf_keep_local {on: true}・進み具合（n / N 冊・残り）を
+// メニューとサイドバーに・棚の本が揃うたびに印が消える・空き容量で止まったら知らせる・切 = {on: false}。自動の一覧の棚は「履歴から外す」を出さない
+{
+  await reset();
+  DATALESS.clear();
+  DATALESS.add(`${ROOT}/総論.pdf`);
+  DATALESS.add(`${ROOT}/腹部/腹部 CT.pdf`);
+  await H.loadShelves();
+  await seg("SHELF");
+  await H.switchShelf(ROOT);
+  await openMenu();
+  const keep = menuRow("この Mac に全部置く");
+  assert.ok(keep && keep.getAttribute("aria-checked") === "false", "メニューに 1 行が無い");
+  assert.ok($$(".sh-menu .sh-menu-note").some((n) => n.textContent.includes("オフラインで使用可能にする")), "確実に残す人への案内が無い");
+  keepReply = { root: ROOT, state: "pulling", done: 2, total: 4, left: 3 << 20, failed: 0, free: null, book: null };
+  keep.click();
+  await settle();
+  assert.deepEqual(called("shelf_keep_local").at(-1).args, { root: ROOT, on: true });
+  assert.equal($(".sh-side-note[role=status]")?.textContent, "この Mac へ取り寄せ中 2 / 4 冊 · 残り 3 MB", "サイドバーに進み具合が無い");
+  await openMenu();
+  assert.equal(menuRow("この Mac に全部置く").getAttribute("aria-checked"), "true");
+  assert.equal($(".sh-menu .sh-menu-note[role=status]")?.textContent, "この Mac へ取り寄せ中 2 / 4 冊 · 残り 3 MB");
+  $(".sh-head").click(); // 閉じる
+  await settle();
+  // 棚の 1 冊が揃った = 数が進み、その本の印が消える（前の場面で揃えた「総論」とは別の本）
+  await H.gotoDir("腹部");
+  await settle();
+  const card = (title) => $$(".sh-book").find((b) => b.title === title);
+  assert.ok(card("腹部 CT")?.querySelector(".sh-book-cloud"), "棚の未ダウンロードの本に印が無い");
+  H.onPull({ kind: "shelf", root: ROOT, state: "pulling", done: 2, total: 4, left: 2 << 20, failed: 0, free: null, book: `id-${ROOT}/腹部/腹部 CT.pdf` });
+  await settle();
+  assert.ok(card("腹部 CT")?.querySelector(".sh-book-cloud"), "読み始めただけで印が消えた");
+  H.onPull({ kind: "shelf", root: ROOT, state: "pulling", done: 3, total: 4, left: 1 << 20, failed: 0, free: null, book: `id-${ROOT}/腹部/腹部 CT.pdf` });
+  await settle();
+  assert.equal($(".sh-side-note[role=status]")?.textContent, "この Mac へ取り寄せ中 3 / 4 冊 · 残り 1 MB");
+  assert.equal(card("腹部 CT")?.querySelector(".sh-book-cloud") ?? null, null, "揃った棚の本の印が残った");
+  // 空き容量の守りで止まった = toast 1 回・サイドバーに理由
+  const toasts = () => $$(".toast").map((x) => x.textContent).join("|");
+  H.onPull({ kind: "shelf", root: ROOT, state: "low_space", done: 3, total: 4, left: 1 << 20, failed: 0, free: 5 * 2 ** 30, book: null });
+  await settle();
+  assert.ok(toasts().includes("空き容量が少ないので、この Mac への取り寄せを止めました: 本の棚"), toasts());
+  assert.equal($(".sh-side-note[role=status]")?.textContent, "空き容量が少ないので止めました · 空き 5.0 GB · 3 / 4 冊");
+  // 揃った = サイドバーの行は消える（メニューには出す）
+  H.onPull({ kind: "shelf", root: ROOT, state: "done", done: 4, total: 4, left: 0, failed: 0, free: null, book: null });
+  await settle();
+  assert.equal($(".sh-side-note[role=status]"), null, "揃った後もサイドバーに行");
+  await openMenu();
+  assert.equal($(".sh-menu .sh-menu-note[role=status]")?.textContent, "すべてこの Mac にあります 4 冊");
+  menuRow("この Mac に全部置く").click();
+  await settle();
+  assert.deepEqual(called("shelf_keep_local").at(-1).args, { root: ROOT, on: false });
+  assert.equal(H.sh.pullShelf[ROOT], undefined, "切の後も進み具合を持つ");
+  // 自動の一覧の棚: 「この本棚を履歴から外す」を出さない
+  shelves = shelves.map((s) => (s.root === ROOT ? { ...s, auto: true } : s));
+  await H.loadShelves();
+  await openMenu();
+  assert.equal(menuRow("この本棚を履歴から外す") ?? null, null, "自動の一覧の棚に「履歴から外す」");
+  assert.ok(menuRow("この Mac に全部置く"));
+  $(".sh-head").click(); // 閉じる
+  await settle();
+  shelves = shelves.map((s) => (s.root === ROOT ? { ...s, auto: undefined, keep_local: undefined } : s));
+  await H.loadShelves();
+  DATALESS.clear();
+  keepReply = null;
+  tests++;
+}
+
+// 未ダウンロードの本の表紙: 温めの列に入れない・カードの 404 でも作らない（代わりの表紙 + 印）・既にある表紙はそのまま出す・
+// 揃ったら（取り寄せの知らせ）その時に作る。走査し直したら dataless が正（前の取り寄せの記録で印を消したままにしない = OS が手放した本）
+{
+  await reset();
+  DATALESS.clear();
+  DATALESS.add(`${ROOT}/総論.pdf`);
+  const cloudId = `id-${ROOT}/総論.pdf`;
+  const count = (id) => called("shelf_thumb").filter((c) => c.args.id === id).length;
+  const base = { cloud: count(cloudId), local: count(`id-${ROOT}/腹部/腹部 CT.pdf`) };
+  const thumbsOf = (id) => count(id) - base.cloud;
+  await H.loadShelves();
+  await seg("SHELF");
+  await H.switchShelf(ROOT);
+  await settle();
+  await waitFor(() => !H.sh.warm);
+  assert.equal(thumbsOf(cloudId), 0, "未ダウンロードの本の表紙を温めた");
+  assert.ok(count(`id-${ROOT}/腹部/腹部 CT.pdf`) > base.local, "手元の本を温めない");
+  const card = () => $$(".sh-grid .sh-book").find((c) => c.title === "総論");
+  // 既にある表紙 = img はそのまま（読まずに出せる）
+  assert.ok(card().querySelector("img"), "既にある表紙を出さない");
+  // 表紙が無い（404）= 作らずに代わりの表紙と印
+  card().querySelector("img").dispatchEvent(new Event("error"));
+  await settle();
+  await sleep(20);
+  assert.equal(thumbsOf(cloudId), 0, "未ダウンロードの本の表紙を作った（本が丸ごと落ちる）");
+  assert.ok(card().querySelector(".sh-fallback") && card().querySelector(".sh-book-cloud"), "代わりの表紙と印が無い");
+  // 揃った = 作る
+  H.onPull({ kind: "book", root: ROOT, id: cloudId, state: "done", local: 1, size: 1 });
+  await settle();
+  // waitFor は待ちきれなくても投げない = assert で包む
+  assert.ok(await waitFor(() => thumbsOf(cloudId) >= 1), "揃った本の表紙を頼まない");
+  // カード自身が作り直した（make の retry = ?r=1）= カードの「揃ったら作る」が動いた
+  assert.ok(await waitFor(() => card().querySelector("img")?.src.endsWith("?r=1")), "揃った本のカードが表紙を作り直さない");
+  assert.equal(card().querySelector(".sh-book-cloud"), null);
+  // 走査し直した = dataless が正（OS が手放した = 印が戻る）
+  await H.switchShelf(ROOT);
+  await settle();
+  assert.ok(card().querySelector(".sh-book-cloud"), "走査し直しても前の取り寄せの記録で印が消えたまま");
+  assert.equal(H.sh.pulled[cloudId], undefined);
+  DATALESS.clear();
+  await H.switchShelf(ROOT);
+  await settle();
+  tests++;
+}
+
+// 止めた後に届いた「取り寄せ中」で状態を戻さない: 切にした棚・閉じた本（Rust も出さないが、届いても画面は戻さない）・空き容量が判らない
+{
+  keepReply = { root: ROOT, state: "pulling", done: 1, total: 4, left: 3 << 20, failed: 0, free: null, book: null };
+  await H.setKeepLocal(ROOT, true);
+  await H.setKeepLocal(ROOT, false);
+  H.onPull({ kind: "shelf", root: ROOT, state: "pulling", done: 1, total: 4, left: 2 << 20, failed: 0, free: null, book: "x" });
+  await settle();
+  assert.equal(H.sh.pullShelf[ROOT], undefined, "切にした後の知らせで取り寄せ中に戻った");
+  await H.setKeepLocal(ROOT, true); // 入に戻せばまた受ける
+  H.onPull({ kind: "shelf", root: ROOT, state: "low_space", done: 1, total: 4, left: 2 << 20, failed: 0, free: null, book: null });
+  await settle();
+  assert.equal(H.pullLine(H.sh.pullShelf[ROOT]), "空き容量を確かめられないので止めました · 1 / 4 冊");
+  await H.setKeepLocal(ROOT, false);
+  H.onPull({ kind: "book", root: ROOT, id: "bk", state: "pulling", local: 1, size: 9 });
+  H.pullClosed(ROOT, "bk");
+  assert.equal(H.sh.pullBook.bk, undefined, "閉じても進み具合が残った");
+  {
+    // seq = 画面の通し番号（閉じた後に届いた古い open を Rust が捨てる印）。値は時刻由来 = 整数なことだけ見て、残りを比べる
+    const { seq, ...rest } = called("shelf_pull_close").at(-1).args;
+    assert.ok(Number.isSafeInteger(seq) && seq > 0, `shelf_pull_close の seq が無い: ${seq}`);
+    assert.deepEqual(rest, { root: ROOT, id: "bk" });
+  }
+  H.onPull({ kind: "book", root: ROOT, id: "bk", state: "pulling", local: 2, size: 9 });
+  assert.equal(H.sh.pullBook.bk, undefined, "閉じた後の知らせで取り寄せ中に戻った");
+  H.pullReopened("bk");
+  H.onPull({ kind: "book", root: ROOT, id: "bk", state: "pulling", local: 3, size: 9 });
+  assert.deepEqual(H.sh.pullBook.bk, { local: 3, size: 9 }, "開き直した本の知らせを受けない");
+  keepReply = null;
+  tests++;
+}
+
+// 揃った記録と走査の時刻: 揃う前の走査（Rust の表の古い結果）が未ダウンロードと言っても印を戻さない・揃った後の走査が未ダウンロードと言えば戻す（OS が手放した）。
+// 空き容量が取れずに止まった toast は「確かめられない」の文
+{
+  await reset();
+  DATALESS.clear();
+  DATALESS.add(`${ROOT}/総論.pdf`);
+  const id = `id-${ROOT}/総論.pdf`;
+  await H.loadShelves();
+  await seg("SHELF");
+  await H.switchShelf(ROOT);
+  await settle();
+  const card = () => $$(".sh-grid .sh-book").find((c) => c.title === "総論");
+  H.onPull({ kind: "book", root: ROOT, id, state: "done", local: 1, size: 1 });
+  await settle();
+  assert.equal(card().querySelector(".sh-book-cloud"), null);
+  scannedAt = Date.now() - 60_000; // 揃う前の走査
+  const { [ROOT]: _old, ...rest } = H.sh.trees;
+  H.sh.trees = rest;
+  await H.loadTree(ROOT);
+  await settle();
+  assert.equal(card().querySelector(".sh-book-cloud"), null, "揃う前の古い走査で印が戻った");
+  scannedAt = Date.now() + 1000; // 揃った後の走査
+  await H.switchShelf(ROOT);
+  await settle();
+  assert.ok(card().querySelector(".sh-book-cloud"), "揃った後の走査が未ダウンロードと言うのに印が戻らない");
+  scannedAt = null;
+  DATALESS.clear();
+  await H.switchShelf(ROOT);
+  await settle();
+  const toasts = () => $$(".toast").map((x) => x.textContent).join("|");
+  keepReply = { root: ROOT, state: "pulling", done: 0, total: 4, left: 1, failed: 0, free: null, book: null };
+  await H.setKeepLocal(ROOT, true);
+  H.onPull({ kind: "shelf", root: ROOT, state: "low_space", done: 0, total: 4, left: 1, failed: 0, free: null, book: null });
+  await settle();
+  assert.ok(toasts().includes("空き容量を確かめられないので、この Mac への取り寄せを止めました: 本の棚"), toasts());
+  await H.setKeepLocal(ROOT, false);
+  keepReply = null;
   tests++;
 }
 

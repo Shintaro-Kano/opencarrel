@@ -26,10 +26,11 @@
   import { SearchReader } from "./searchdoc";
   import { SelectionGuard } from "./selguard";
   import ShelfSearch from "./ShelfSearch.svelte";
-  import { AssetRangeTransport, CHUNK, probeLength } from "./rangeTransport";
+  import { AssetRangeTransport, CHUNK, probeLength, StallError } from "./rangeTransport";
   import ShelfInfo from "./ShelfInfo.svelte";
-  import { bookPos, openExternal, revealBook, saveBookPos } from "./shelf.svelte";
-  import type { ShelfBookTab } from "./tree";
+  import { shelfIpc } from "./ipc";
+  import { bookPos, openExternal, pullClosed, pullReopened, revealBook, saveBookPos, sh } from "./shelf.svelte";
+  import { bookPlace, type ShelfBookTab } from "./tree";
 
   let { book, front, onClose }: { book: ShelfBookTab; front: boolean; onClose: () => void } = $props();
   const b = untrack(() => $state.snapshot(book)) as ShelfBookTab;
@@ -45,6 +46,36 @@
   let pageInput = $state("1");
   let status = $state<"loading" | "ready" | "error">("loading");
   let errorMsg = $state("");
+  /** 開く途中で 503 を待った・未ダウンロードの本 = クラウド（Google Drive 等）から取り寄せている（開いている間の文を替える） */
+  let fetching = $state(false);
+  /** 取り寄せ（Rust の shelf::hydrate）: 未ダウンロードの本を裏で最後まで 1 回読む = 頁送りを手元の速さに。前面の本だけ（同時に 1 冊）・閉じたら止める。
+      始めるのは最初のページを描いた後（実測・Google Drive）: Drive は区間の頼みを 1 本ずつ順に返す = 開いた瞬間から読むと最初のページの区間が
+      温めの読みの後ろに並ぶ。読み手の区間読みが Drive の「全体の取り寄せ」を起こす本（冷えた 498 / 529 / 643 MB の 3 冊とも）は最初のページの時点で
+      もう揃っている = 後から始めて失う物が無い。起こさない本（1 区間読んだ 422 MB）は最初のページ 0.2 秒の後に順読みで揃えた（82 秒） */
+  const pull = $derived(sh.pullBook[b.id]);
+  const pullPct = $derived(pull && pull.size > 0 ? Math.min(99, Math.floor((pull.local / pull.size) * 100)) : null);
+  /** 取り寄せを頼んでよい（最初のページを描いた） */
+  let pullArmed = false;
+  /** 本の状態を問う（start = 取り寄せも始める）。未ダウンロードなら開いている間の文を「クラウドから取り寄せています…」に（503 を待たずに） */
+  function askPull(start: boolean) {
+    pullReopened(b.id); // 開いている本 = 閉じた印を外す（前に閉じた同じ本の印を持ち越さない）
+    // front = 前面のタブの本か（Rust は前面の未ダウンロードの本だけ棚の取り寄せを待たせる = 後ろのタブは棚を止めない）
+    shelfIpc.pullBook(b.root, b.id, start, untrack(() => front)).then(
+      (r) => {
+        if (!disposed && r?.dataless && status === "loading") fetching = true;
+      },
+      (e) => console.warn("shelf pull", e),
+    );
+  }
+  /** 前の front（前面と後ろの切り替わりだけで問う）。最初は load() が問う */
+  let wasFront = untrack(() => front);
+  function pullStart() {
+    if (pullArmed) return;
+    pullArmed = true;
+    if (untrack(() => front)) askPull(true);
+  }
+  /** 開く試みの番号（再試行で増える）。前の試みの遅れて来た失敗・続きを捨てる（失敗の画面を出した試みの続きも捨てる） */
+  let attempt = 0;
   /** fit = 幅合わせ。数値は指定の倍率（CSS px / PDF pt） */
   let zoomMode = $state<"fit" | number>("fit");
   let effectiveScale = $state(1);
@@ -122,24 +153,37 @@
   function fail(e: unknown) {
     if (disposed) return;
     status = "error";
-    errorMsg = e instanceof Error ? e.message : String(e);
+    // 検索を止めて右ペインを情報へ戻すのは下の $effect.pre（status = error を見る）。失敗の画面から全ページを読み直さない・目次は ready の間だけ
+    errorMsg =
+      e instanceof StallError
+        ? t("クラウドからの取り寄せが進みません。ネットワークと Google Drive などの同期の状態を確かめてから再試行してください")
+        : e instanceof Error
+          ? e.message
+          : String(e);
   }
 
   async function load() {
+    // 本の状態を問う（未ダウンロードなら文を替える）。取り寄せは最初のページを描いた後（pullStart）・再試行では前の試みで始めていれば頼み直す
+    askPull(pullArmed && untrack(() => front));
+    const my = ++attempt;
+    const live = () => !disposed && my === attempt && status !== "error";
+    const onWait = () => {
+      if (live()) fetching = true;
+    };
     try {
       const url = convertFileSrc(b.path);
-      const length = await probeLength(url, ac.signal);
-      if (disposed) return;
+      const length = await probeLength(url, ac.signal, onWait);
+      if (!live()) return;
       assetUrl = url;
       assetLen = length;
-      const range = new AssetRangeTransport(url, length, fail);
+      const range = new AssetRangeTransport(url, length, (e) => live() && fail(e), onWait);
       // worker・補助データ・useWorkerFetch: false は viewer/pdfdoc.ts（PdfViewer と共通）。読み方（range）はこの読み手の物
       loadingTask = openPdf({ range, rangeChunkSize: CHUNK, disableAutoFetch: true, disableStream: true });
       const d = await loadingTask.promise;
-      if (disposed) return;
+      if (!live()) return;
       doc = d;
       const p1 = await d.getPage(1);
-      if (disposed) return;
+      if (!live()) return;
       const vp = p1.getViewport({ scale: 1 });
       baseW = vp.width;
       baseH = vp.height;
@@ -153,8 +197,50 @@
       if (page > 1 && page <= pageCount) scrollToPage(page);
       if (untrack(() => front)) scroller?.focus({ preventScroll: true });
     } catch (e) {
-      fail(e);
+      if (live()) fail(e);
     }
+  }
+
+  /** 失敗の画面の「再試行」= 開き直す。開いた後に失敗した本は、今の文書に結んだ物を全部畳む（描いたページ・文字の層・選択の控え・
+      目次・検索・左の欄）。読書位置は先に書く（onScroll は ready の間だけ数える = 失敗の画面で枠が消えたときの位置を書かない） */
+  function retry() {
+    clearTimeout(saveTimer);
+    if (pageCount) saveBookPos(b.id, currentPage);
+    clearTimeout(resizeTimer);
+    clearTimeout(textTimer);
+    textTimer = undefined;
+    textQueue.clear();
+    textBusy = false; // 前の文書の readTextContent が返らないまま閉じても、新しい文書の文字の層を止めない
+    fitStale = false;
+    clearSearch();
+    if (paneTab !== "info") setTab("info"); // 失敗の画面で $effect.pre が戻しているはず = 念のため（目次・検索は開き直した文書で出し直す）
+    observer?.disconnect();
+    observer = null;
+    for (const n of [...tasks.keys()]) cancelRender(n);
+    for (const r of rendered.values()) {
+      if (r.layer) guard.forget(r.layer);
+      releaseCanvas(r.canvas);
+    }
+    rendered.clear();
+    rendering.clear();
+    visible.clear();
+    selKeep = null;
+    texts.length = 0;
+    textBytes = 0;
+    outlineAsked = false;
+    outlineDoc = null;
+    hasOutline = false;
+    const task = loadingTask;
+    loadingTask = null;
+    doc = null;
+    void task?.destroy().catch(() => {});
+    pageCount = 0;
+    currentPage = 1;
+    pageInput = "1";
+    fetching = false;
+    errorMsg = "";
+    status = "loading";
+    void load();
   }
 
   function setupObserver() {
@@ -217,6 +303,7 @@
       if (!visible.has(n)) dropPage(n); // 安全網: 帯の外の canvas を残さない
       else queueText(n, page, scale, canvas); // 文字の層は絵の後・スクロールが止まってから（開く速さとスクロールの軽さに入れない）
       askOutline();
+      pullStart();
     } catch (e) {
       if (e instanceof Error && e.name === "RenderingCancelledException") {
         cleanupPage(n); // 途中まで読んだ画像を worker に残さない
@@ -689,7 +776,7 @@
     if (status !== "error") return;
     untrack(() => {
       stopSearch();
-      if (paneTab === "search") setTab("info");
+      if (paneTab !== "info") setTab("info"); // 検索も目次も失敗した文書の物（目次の入口は ready の間だけ = 再試行で問い直す）
     });
   });
   // 右ペインを閉じる（▣・⌘⌥I）とき、その中に焦点があれば本文へ（PdfViewer の右バーと同じ。$effect.pre = aside が外れる前に見る）
@@ -712,7 +799,8 @@
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   function onScroll() {
     lastScrollAt = performance.now();
-    if (!scroller || !pageCount) return;
+    // ready の間だけ数える: 失敗の画面で枠が消えると scrollTop が縮んで scroll が来る（枠の無い pageAt = 最後のページ）= 読書位置を壊す
+    if (!scroller || !pageCount || status !== "ready") return;
     currentPage = pageAt(scroller.scrollTop + scroller.clientHeight * 0.4);
     pageInput = String(currentPage);
     clearTimeout(saveTimer);
@@ -825,6 +913,17 @@
     return { destroy: () => ro.disconnect() };
   }
 
+  // 前面に戻った本を取り寄せの 1 冊に（別の本を開いて切り替わっていた）。既に手元にある本では Rust が何もしない
+  $effect(() => {
+    const f = front;
+    untrack(() => {
+      if (f === wasFront) return;
+      wasFront = f;
+      if (f && pullArmed) askPull(true);
+      else if (!f) askPull(false); // 後ろへ回った = 棚の取り寄せを待たせる印を外す（状態だけ問う）
+    });
+  });
+
   onMount(() => {
     void load();
     window.addEventListener("keydown", onKeyCapture, true);
@@ -840,6 +939,7 @@
       clearTimeout(resizeTimer);
       clearTimeout(textTimer);
       textQueue.clear();
+      pullClosed(b.root, b.id);
       if (pageCount) saveBookPos(b.id, currentPage);
       observer?.disconnect();
       searchAC?.abort();
@@ -864,7 +964,7 @@
 <div class="viewer-overlay sh-v" class:v-hidden={!front}>
   <div class="sh-v-bar">
     <button class="sh-v-btn" title={t("タブを閉じる（⌘W）")} aria-label={t("タブを閉じる（⌘W）")} onclick={onClose}>×</button>
-    <div class="sh-v-title" title={b.path}>{b.title}</div>
+    <div class="sh-v-title" title={bookPlace(b.root, b.path)}>{b.title}</div>
     {#if status === "ready"}
       <div class="sh-v-pager">
         <input aria-label={t("ページ番号")} bind:value={pageInput} onchange={jump} onkeydown={(e) => e.key === "Enter" && !composing(e) && jump()} />
@@ -877,11 +977,14 @@
         <button class="sh-v-btn" class:sh-v-on={zoomMode === "fit"} title={t("幅に合わせる（⌘0）")} onclick={() => void setZoom("fit")}>{t("幅")}</button>
       </div>
     {/if}
-    {#if hasOutline}
+    {#if hasOutline && status === "ready"}
       <button class="sh-v-btn" class:sh-v-on={shows("toc")} aria-pressed={shows("toc")} onclick={() => barTab("toc")}>{t("目次")}</button>
     {/if}
     {#if status === "ready"}
       <button class="sh-v-btn" class:sh-v-on={shows("search")} aria-pressed={shows("search")} title={t("文書内検索 (⌘F)")} onclick={() => barTab("search")}>{t("検索")}</button>
+    {/if}
+    {#if status === "ready" && pullPct !== null}
+      <span class="sh-v-pull" role="status" title={t("この本をクラウドから取り寄せています（読み終えると頁送りが速くなります）")}>{t("取り寄せ中")} {pullPct}%</span>
     {/if}
     <button class="sh-v-btn" onclick={() => revealBook(b.root, b.id)}>{t("Finder で表示")}</button>
     <button class="sh-v-btn" onclick={() => openExternal(b.root, b.id)}>{t("外部で開く")}</button>
@@ -890,12 +993,23 @@
   <div class="sh-v-main" class:sh-v-noinfo={!app.detailOpen}>
     <div class="sh-v-body" tabindex="-1" bind:this={scroller} onscroll={onScroll} use:watchSize>
       {#if status === "loading"}
-        <div class="sh-v-center"><div class="spinner"></div><p>{t("開いています…")}</p></div>
+        <div class="sh-v-center">
+          <div class="spinner"></div>
+          {#if fetching}
+            <p>{t("クラウドから取り寄せています…")}{#if pullPct !== null}<span class="sh-v-pullpct">{` ${pullPct}%`}</span>{/if}</p>
+            <p class="sh-v-note">{t("手元に無い本（Google Drive などの）を初めて開くときは時間がかかります。大きい本は数分")}</p>
+          {:else}
+            <p>{t("開いています…")}</p>
+          {/if}
+        </div>
       {:else if status === "error"}
         <div class="sh-v-center">
           <p class="sh-v-err">{t("読み込みに失敗しました")}</p>
           <p>{errorMsg}</p>
-          <button class="sh-v-btn" onclick={() => openExternal(b.root, b.id)}>{t("外部で開く")}</button>
+          <div class="sh-v-acts">
+            <button class="sh-v-btn" onclick={retry}>{t("再試行")}</button>
+            <button class="sh-v-btn" onclick={() => openExternal(b.root, b.id)}>{t("外部で開く")}</button>
+          </div>
         </div>
       {:else}
         {#each { length: pageCount } as _, i (i)}
@@ -908,7 +1022,7 @@
       <aside class="sh-v-pane" bind:this={sideEl}>
         <div class="side-tabs">
           <button class:active={paneTab === "info"} onclick={() => setTab("info")}>{t("情報")}</button>
-          {#if hasOutline}
+          {#if hasOutline && status === "ready"}
             <button class:active={paneTab === "toc"} onclick={() => setTab("toc")}>{t("目次")}</button>
           {/if}
           {#if status === "ready"}
@@ -917,7 +1031,7 @@
             </button>
           {/if}
         </div>
-        {#if paneTab === "toc" && hasOutline}
+        {#if paneTab === "toc" && hasOutline && status === "ready"}
           <OutlineTab doc={outlineDoc} onJump={jumpTo} />
         {:else if paneTab === "search" && status === "ready"}
           <ShelfSearch
@@ -960,6 +1074,8 @@
   .sh-v-pager input { width: 52px; height: 26px; padding: 0 4px; text-align: center; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
   .sh-v-zoom { flex: none; display: flex; align-items: center; gap: 4px; }
   .sh-v-pct { width: 42px; text-align: center; color: var(--dim); font-size: 11.5px; }
+  .sh-v-pull { flex: none; color: var(--dim); font-size: 11.5px; white-space: nowrap; }
+  .sh-v-pullpct { color: var(--dim); }
   .sh-v-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
   .sh-v-main.sh-v-noinfo { grid-template-columns: minmax(0, 1fr); }
   .sh-v-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); }
@@ -979,4 +1095,7 @@
   .sh-v-page:global(.sh-v-failed)::after { content: "✕"; position: absolute; inset: 0; display: grid; place-items: center; color: #999; font-size: 20px; }
   .sh-v-center { height: 100%; display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; color: #d5dbe3; font-size: 12px; text-align: center; padding: 0 24px; }
   .sh-v-err { color: #ff9a8c; font-size: 13px; }
+  .sh-v-note { max-width: 420px; color: #9aa3ad; line-height: 1.5; }
+  .sh-v-acts { display: flex; gap: 8px; }
+  .sh-v-acts .sh-v-btn { color: var(--text); } /* .sh-v-center の淡い字を継がない（白い地のボタンで読めない） */
 </style>

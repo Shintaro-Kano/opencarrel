@@ -63,6 +63,17 @@ pub fn storage_folder(mode: &str, app_dir: &Path, mount: Option<&Path>) -> (Path
     (if storage.is_dir() { storage } else { app_dir.to_path_buf() }, drive)
 }
 
+/// 置き場 `opencarrel_root` を選んだ利用者は、今の mount（`Paperpile/`・`OpenRef/`）へ書く入口を使わない
+/// （新しい PDF は置き場へ行く・`Paperpile/` には書かない。既にある PDF を置き場へ移すのは「まとめる」= consolidate の役目）
+fn refuse_with_root(db: &Db) -> Result<()> {
+    if crate::carrel_root::root(db)?.is_some() {
+        return Err(CoreError::BadInput(
+            "置き場（OpenCarrel フォルダ）を選んでいるので、Google Drive の Paperpile / OpenRef フォルダへは書きません".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `attachments` の `mode` ごとの件数（`"managed"` / `"linked"`）。
 pub fn count_attachments_by_mode(db: &Db, mode: &str) -> Result<i64> {
     Ok(db.conn.query_row("SELECT COUNT(*) FROM attachments WHERE mode = ?1", [mode], |r| r.get(0))?)
@@ -84,6 +95,7 @@ pub struct EnabledDrive {
 /// `db` は DB を借りる関数（GUI = Mutex のロック `|| core_lock(&st.db)` / CLI = `|| Ok(db)`・db: &Db）。1・2 は Drive（File Provider）の応答待ちで
 /// 秒単位になりうるのでロックの外で行い、ロックは 3 と件数の 1 回だけ取る。
 pub fn enable_drive_mode<G: Deref<Target = Db>>(db: impl Fn() -> Result<G>) -> Result<EnabledDrive> {
+    refuse_with_root(&*db()?)?;
     let m = detect_or_create().ok_or_else(|| {
         CoreError::BadInput(
             "Google Drive が見つかりません（Google Drive for Desktop の起動を確認してください。OPENREF_MOUNT で明示も可）"
@@ -107,9 +119,21 @@ pub fn enable_drive_mode<G: Deref<Target = Db>>(db: impl Fn() -> Result<G>) -> R
     })
 }
 
-/// ローカル（managed）モードへ戻す（既存の linked 添付には影響しない）。
+/// ローカル（managed）モードへ戻す（既存の linked 添付には影響しない）。置き場（`opencarrel_root`）を選んでいる間は断る
+/// （enable と同じ。置き場がある間は pdf_write_mode は効かず、置き場を外した後の保存先 = 選ぶ前の値として残っている = 黙って変えない）。
+/// 置き場の確認と書き込みは同じ IMMEDIATE の中
 pub fn disable_drive_mode(db: &Db) -> Result<()> {
-    db.set_setting("pdf_write_mode", "managed")
+    let tx = db.write_tx()?;
+    if crate::carrel_root::root(db)?.is_some() {
+        return Err(CoreError::BadInput(
+            "置き場（OpenCarrel フォルダ）を選んでいるので、PDF の保存先は変えません（新しい PDF は置き場へ行きます）。\
+             managed（Mac 内）へ戻すには、先にアプリの 設定 › Library › 置き場 で置き場の設定を外してください"
+                .into(),
+        ));
+    }
+    db.set_setting("pdf_write_mode", "managed")?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// ローカル（managed）添付 1 件の Drive 移行結果
@@ -173,6 +197,19 @@ pub fn migrate_managed_to_drive<G: Deref<Target = Db>>(
     dry_run: bool,
 ) -> Result<Migration> {
     let _flight = if dry_run { None } else { Some(MigrationFlight::take()?) };
+    let rows: Vec<(i64, String, String, String)> = {
+        let db = db()?;
+        // 置き場を選んだ利用者は mount へ書かない（一覧と同じロックの中で確かめる = mount を探す・作るより前）
+        refuse_with_root(&db)?;
+        let mut stmt = db.conn.prepare(
+            "SELECT a.id, a.path, i.key, i.csl FROM attachments a
+             JOIN items i ON i.id = a.item_id WHERE a.mode = 'managed' ORDER BY a.id",
+        )?;
+        let r = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        r
+    };
     let not_found = || CoreError::BadInput("Google Drive が見つかりません".into());
     let m = if dry_run {
         detect().ok_or_else(|| {
@@ -187,17 +224,6 @@ pub fn migrate_managed_to_drive<G: Deref<Target = Db>>(
         })?
     } else {
         detect_or_create().ok_or_else(not_found)?
-    };
-    let rows: Vec<(i64, String, String, String)> = {
-        let db = db()?;
-        let mut stmt = db.conn.prepare(
-            "SELECT a.id, a.path, i.key, i.csl FROM attachments a
-             JOIN items i ON i.id = a.item_id WHERE a.mode = 'managed' ORDER BY a.id",
-        )?;
-        let r = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        r
     };
     let mut out = Migration::default();
     for (att_id, src_path, item_key, csl_s) in rows {
@@ -295,6 +321,45 @@ mod tests {
         let d = std::env::temp_dir().join(format!("openref-mount-{tag}-{}-{}", std::process::id(), crate::keys::new_key()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// 置き場 `opencarrel_root` を選んだ利用者: Drive の有効化・managed の Drive への移行は断り、mount（Paperpile）に何も書かない
+    /// 置き場が無いときの disable は今までどおり managed に戻す（drive → managed）
+    #[test]
+    fn disable_without_root_switches_to_managed() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("pdf_write_mode", "drive").unwrap();
+        disable_drive_mode(&db).unwrap();
+        assert_eq!(db.pdf_write_mode().unwrap(), "managed");
+    }
+
+    #[test]
+    fn root_users_never_write_to_mount() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("root-guard");
+        let mount = dir.join("Paperpile");
+        std::fs::create_dir_all(mount.join("All Papers")).unwrap();
+        std::env::set_var("OPENREF_MOUNT", &mount);
+        let (db, _src) = db_with_managed(&dir);
+        db.set_setting(crate::carrel_root::KEY_ROOT, &dir.join("OpenCarrel").to_string_lossy()).unwrap();
+        let m = Mutex::new(db);
+        let lock = || m.lock().map_err(|_| CoreError::BadInput("lock".into()));
+        assert!(enable_drive_mode(lock).unwrap_err().to_string().contains("置き場"));
+        // disable（CLI の cutover disable）も置き場がある間は断る = pdf_write_mode（外した後の保存先）を黙って変えない
+        let was = m.lock().unwrap().pdf_write_mode().unwrap();
+        m.lock().unwrap().set_setting("pdf_write_mode", "drive").unwrap();
+        let e = disable_drive_mode(&m.lock().unwrap()).unwrap_err().to_string();
+        assert!(e.contains("置き場の設定を外して"), "置き場があるのに disable が通った / 案内が無い: {e}");
+        assert_eq!(m.lock().unwrap().pdf_write_mode().unwrap(), "drive", "置き場がある間に disable が pdf_write_mode を書き換えた");
+        m.lock().unwrap().set_setting("pdf_write_mode", &was).unwrap();
+        assert!(migrate_managed_to_drive(lock, false).unwrap_err().to_string().contains("置き場"));
+        assert!(migrate_managed_to_drive(lock, true).is_err());
+        assert_eq!(std::fs::read_dir(mount.join("All Papers")).unwrap().count(), 0, "mount に何も書かない");
+        let db = m.into_inner().unwrap();
+        assert_eq!(db.pdf_write_mode().unwrap(), "managed");
+        assert_eq!(count_attachments_by_mode(&db, "managed").unwrap(), 1);
+        std::env::remove_var("OPENREF_MOUNT");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// managed 添付 1 件（原本 = dir/src.pdf）の in-memory DB
@@ -631,7 +696,7 @@ mod tests {
         let mount = dir.join("drive/OpenRef");
         std::env::set_var("OPENREF_MOUNT", &mount);
 
-        // enable: Drive 側を作ってプローブ（ロックの外）→ ロック 1 回で設定と件数
+        // enable: 置き場の設定の確かめ（短いロック 1 回）→ Drive 側を作ってプローブ（ロックの外）→ ロック 1 回で設定と件数
         let (db, src) = db_with_managed(&dir);
         let locks = Cell::new(0);
         let borrow = || {
@@ -641,12 +706,12 @@ mod tests {
         let en = enable_drive_mode(borrow).unwrap();
         assert_eq!(en.mount, mount);
         assert_eq!(en.managed_remaining, 1);
-        assert_eq!(locks.get(), 1);
+        assert_eq!(locks.get(), 2);
         assert!(mount.join("All Papers").is_dir());
         assert!(!mount.join("All Papers/.openref-write-probe").exists());
         assert_eq!(db.pdf_write_mode().unwrap(), "drive");
 
-        // migrate: 一覧 1 回 + 1 件ごとに 3 回（原本の確認・コピー先の確認・書換え）。コピーは linked に・原本は残す
+        // migrate: 一覧 1 回（置き場の設定の確かめも同じロック）+ 1 件ごとに 3 回（原本の確認・コピー先の確認・書換え）。コピーは linked に・原本は残す
         locks.set(0);
         let moved = migrate_managed_to_drive(borrow, false).unwrap().moved;
         assert_eq!(locks.get(), 4);

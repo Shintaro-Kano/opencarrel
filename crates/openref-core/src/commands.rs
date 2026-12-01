@@ -605,7 +605,7 @@ fn restore_item(db: &mut Db, a: &Value) -> Result<Value> {
 
 fn purge_item(db: &mut Db, a: &Value) -> Result<Value> {
     let p = edit::purge(db, &req_str(a, "key")?)?;
-    Ok(json!({"key": p.key, "files_removed": p.files_removed, "files_kept": p.files_kept, "files_failed": p.files_failed}))
+    Ok(json!({"key": p.key, "files_removed": p.files_removed, "files_kept": p.files_kept, "files_failed": p.files_failed, "files_unreachable": p.files_unreachable}))
 }
 
 fn create_manual(db: &mut Db, a: &Value) -> Result<Value> {
@@ -645,6 +645,7 @@ fn attach_pdf(db: &mut Db, a: &Value) -> Result<Value> {
     let attached = edit::attach_auto(db, &key, Path::new(&path))?;
     let (placement, dest, warning) = match attached.placement {
         edit::Placement::Drive(p) => ("drive", p, None),
+        edit::Placement::Library(p) => ("library", p, None),
         edit::Placement::Managed(p) => ("managed", p, None),
         edit::Placement::ManagedFallback { path, reason } => ("managed", path, Some(reason)),
     };
@@ -790,18 +791,22 @@ fn move_to_collection(db: &mut Db, a: &Value) -> Result<Value> {
     let key = req_str(a, "key")?;
     let to = col_arg(db, a, "to")?;
     let from = a.get("from").filter(|v| !v.is_null()).map(|v| resolve_collection(db, v)).transpose()?;
-    edit::add_to_collection(db, &key, to)?;
-    if let Some(f) = from.filter(|&f| f != to) {
-        edit::remove_from_collection(db, &key, f)?;
-    }
+    edit::move_to_collection(db, &key, to, from)?;
     Ok(json!({"key": key, "collections": item_collections(db, &key)?}))
 }
 
 fn create_collection(db: &mut Db, a: &Value) -> Result<Value> {
     let name = req_str(a, "name")?;
+    let parent_arg = a.get("parent").filter(|v| !v.is_null());
+    // 親なしで段の無いパスは DB を読まずに決まる（ensure_path と同じ BadInput）= 書きのロックの前に返す
+    if parent_arg.is_none() && collections::segments(&name).next().is_none() {
+        return Err(bad("フォルダ名が空です"));
+    }
     // 親の下から辿る（親をパスに戻して root から辿り直さない = 祖先に大小違いの同名があっても親の下に着地する）
-    let parent = a.get("parent").filter(|v| !v.is_null()).map(|p| resolve_collection(db, p)).transpose()?;
-    let (id, created) = collections::ensure_path(&db.conn, parent, &name)?;
+    let tx = db.write_tx()?; // 親の解決・段の照合・作成を同じ IMMEDIATE の中で（同名の兄弟を作らない）
+    let parent = parent_arg.map(|p| resolve_collection(db, p)).transpose()?;
+    let (id, created) = collections::ensure_path(&tx, parent, &name)?;
+    tx.commit()?;
     Ok(json!({
         "key": collection_key(db, id)?,
         "path": collection_path(db, id)?,
@@ -982,7 +987,7 @@ fn shelf_set_opts(db: &mut Db, a: &Value) -> Result<Value> {
 
 const KEY: (&str, &str, &str) = ("key", "string", "item の key（8 桁）");
 /// shelf_* の必須の引数 root（履歴にある root だけ・shelf::Ctx::known）
-const SHELF_ROOT: (&str, &str, &str) = ("root", "string", "履歴にある本棚（shelf_status の root をそのまま渡す。他はエラー）");
+const SHELF_ROOT: (&str, &str, &str) = ("root", "string", "履歴にある本棚か OpenCarrel/Shelf/ の直下の棚（shelf_status の root をそのまま渡す。他はエラー）");
 /// wiki_* の任意の引数 root（履歴にある root だけ・Ctx::pin）
 const WIKI_ROOT: (&str, &str, &str) = (
     "root",
@@ -1135,10 +1140,10 @@ fn build() -> Vec<Command> {
           schema(&[("limit", "integer", "既定 1000"), ("dir", "string", "ingest（既定）か chat-log"), WIKI_ROOT], &[]), wiki_inbox),
         // ---- 読み: 本棚（コマンドは shelf_*。本棚 = user が GUI で開いた PDF・EPUB のフォルダ 1 つ。正はディスクのフォルダ・索引なし・root に何も書かない） ----
         c("shelf_status", false, &[],
-          "本棚の履歴（user が GUI で開いたフォルダ・新しい順・上限 10）: `shelves` = [{root, name, last_used, exists, collapse_single, issue_titles, aliases}]。exists = フォルダが今もある。開く / 切替 / 履歴から外すは GUI だけ",
+          "本棚の履歴（user が GUI で開いたフォルダ・新しい順・上限 10）+ 置き場 `OpenCarrel/Shelf/` の直下のフォルダ（設定 opencarrel_root があるとき・開いた事が無くても出る・上限に数えない）: `shelves` = [{root, name, last_used, exists, collapse_single, issue_titles, aliases, keep_local, auto}]。exists = フォルダが今もある・keep_local = この Mac に全部置く（GUI の設定）・auto = `Shelf/` の直下の棚（履歴に無ければ last_used = 0）。開く / 切替 / 履歴から外す / keep_local は GUI だけ",
           schema(&[], &[]), shelf_status),
         c("shelf_list", false, &[],
-          "本棚の本の木（毎回走査）: tree = フォルダ {id, name, path, children, books, totalBooks}・books = [{id, title, path, size, mtime, folder}]（path は絶対パス・中身を読むのはホストの道具）・unreadable = 読めず飛ばしたフォルダの数・used_find = readdir が拒否され find(1) で列挙した。`.` / `_` 始まりと本（PDF・EPUB）を含まないフォルダは出ない。冊数が多ければ dir で絞る",
+          "本棚の本の木（毎回走査）: tree = フォルダ {id, name, path, children, books, totalBooks}・books = [{id, title, path, size, mtime, folder, dataless}]（path は絶対パス・中身を読むのはホストの道具・dataless = クラウドの同期フォルダの本で中身がこの Mac に無い = 読むと OS が取り寄せる）・unreadable = 読めず飛ばしたフォルダの数・used_find = readdir が拒否され find(1) で列挙した。`.` / `_` 始まりと本（PDF・EPUB）を含まないフォルダは出ない。冊数が多ければ dir で絞る",
           schema(&[
               SHELF_ROOT,
               ("dir", "string", "root 相対のフォルダ（tree の path から root を除いた物）。省略 = 全体"),
@@ -1180,7 +1185,7 @@ fn build() -> Vec<Command> {
           "ゴミ箱から戻す",
           schema(&[KEY], &["key"]), restore_item),
         c("purge_item", true, &[],
-          "ゴミ箱の中の item を完全に消す（復元不可・ゴミ箱の外は拒否・Drive の linked ファイルは消さない）",
+          "ゴミ箱の中の item を完全に消す（復元不可・ゴミ箱の外は拒否・アプリ内部の PDF と置き場（OpenCarrel/Library）の中のその添付の key の名前の PDF は消す・Paperpile / Drive などのほかの linked ファイルは消さない）",
           schema(&[KEY], &["key"]), purge_item),
         c("create_manual", true, &[],
           "書誌を手で作る（csl = CSL-JSON。type は item_types のもの・title 必須・DOI/PMID が既存と同じなら拒否）",

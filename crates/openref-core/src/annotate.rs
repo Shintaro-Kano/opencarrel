@@ -76,13 +76,15 @@ pub fn add_annotation(db: &Db, item_key: &str, na: &NewAnnotation) -> Result<Str
     {
         return Err(CoreError::BadInput("quote か comment のどちらかは必須".into()));
     }
+    // PDF 添付の確認と INSERT を同じ IMMEDIATE の中で（間に完全に削除が入っても外部キー違反を素で出さない）
+    let tx = db.write_tx()?;
     let att = first_pdf_attachment(db, item_key)?.ok_or_else(|| {
         CoreError::BadInput(format!(
             "item {item_key} に PDF 添付がないため注釈を付けられません（item 単位のメモは add_note を使ってください）"
         ))
     })?;
     let key = keys::new_key();
-    db.conn.execute(
+    tx.execute(
         "INSERT INTO annotations (key, attachment_id, author, kind, color, comment, page, quote, prefix, suffix)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
@@ -98,6 +100,7 @@ pub fn add_annotation(db: &Db, item_key: &str, na: &NewAnnotation) -> Result<Str
             na.suffix,
         ],
     )?;
+    tx.commit()?;
     Ok(key)
 }
 
@@ -192,12 +195,15 @@ pub fn add_note(db: &Db, item_key: &str, author: &str, content_md: &str) -> Resu
     if content_md.trim().is_empty() {
         return Err(CoreError::BadInput("content_md が空です".into()));
     }
+    // item の確認と INSERT を同じ IMMEDIATE の中で（間に完全に削除が入っても外部キー違反を素で出さない）
+    let tx = db.write_tx()?;
     let item_id = crate::edit::item_id(db, item_key)?;
     let key = keys::new_key();
-    db.conn.execute(
+    tx.execute(
         "INSERT INTO notes (key, item_id, author, content_md) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![key, item_id, author, content_md],
     )?;
+    tx.commit()?;
     Ok(key)
 }
 

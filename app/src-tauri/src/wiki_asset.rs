@@ -50,6 +50,20 @@ type PathHook = Box<dyn Fn(&Path)>;
 thread_local! {
     /// 試験用: asset_reply が scope を照合した後・ファイルを開く前に呼ぶ（照合と open の間に symlink を差し替える窓を作る）
     pub(crate) static ASSET_BEFORE_OPEN: std::cell::RefCell<Option<PathHook>> = const { std::cell::RefCell::new(None) };
+    /// 試験用: 開いた後の読み（"head" = 先頭 8 KiB・"range" = 区間・"full" = 全体）の前に呼ぶ。Some(e) = その読みが e で失敗した形にする
+    pub(crate) static ASSET_READ_FAULT: std::cell::RefCell<Option<ReadFault>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) type ReadFault = Box<dyn Fn(&str) -> Option<std::io::Error>>;
+
+/// 開いた後の読みの前の試験の差し込み口（本番は常に Ok = 何もしない）
+fn read_fault(site: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(e) = ASSET_READ_FAULT.with(|h| h.borrow().as_ref().and_then(|f| f(site))) {
+        return Err(e);
+    }
+    let _ = site;
+    Ok(())
 }
 
 /// asset:// の 1 要求への応答（register_asynchronous_uri_scheme_protocol の中身・ファイル IO はこの関数の中）。
@@ -125,8 +139,8 @@ pub(crate) fn asset_reply(
     };
     // mime = 先頭 8 KiB の magic + 拡張子（Tauri と同じ）
     let mut head = vec![0u8; len.min(8192) as usize];
-    if std::io::Read::read_exact(&mut f, &mut head).is_err() {
-        return deny(b, StatusCode::INTERNAL_SERVER_ERROR);
+    if let Err(e) = read_fault("head").and_then(|_| std::io::Read::read_exact(&mut f, &mut head)) {
+        return deny(b, asset_read_failed(&e, &path));
     }
     let mime = tauri::utils::mime_type::MimeType::parse(&head, &path);
     b = b
@@ -164,8 +178,11 @@ pub(crate) fn asset_reply(
             let n = end + 1 - start;
             let mut buf = vec![0u8; n as usize];
             use std::io::{Read, Seek, SeekFrom};
-            if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() {
-                return deny(b, StatusCode::INTERNAL_SERVER_ERROR);
+            if let Err(e) = read_fault("range")
+                .and_then(|_| f.seek(SeekFrom::Start(start)))
+                .and_then(|_| f.read_exact(&mut buf))
+            {
+                return deny(b, asset_read_failed(&e, &path));
             }
             return b
                 .status(StatusCode::PARTIAL_CONTENT)
@@ -177,13 +194,27 @@ pub(crate) fn asset_reply(
         }
     }
     let mut body = head;
-    if (len as usize) > body.len() && std::io::Read::read_to_end(&mut f, &mut body).is_err() {
-        return deny(b, StatusCode::INTERNAL_SERVER_ERROR);
+    if (len as usize) > body.len() {
+        if let Err(e) = read_fault("full").and_then(|_| std::io::Read::read_to_end(&mut f, &mut body)) {
+            return deny(b, asset_read_failed(&e, &path));
+        }
     }
     b.status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, body.len())
         .body(body)
         .unwrap_or_default()
+}
+
+/// asset_reply が開いた後に読めなかったときの status（理由とパスは stderr へ）。ETIMEDOUT = File Provider（Google Drive for Desktop 等）が
+/// dataless なファイルの中身を時間内に取り寄せられなかった = 一時的 → 503（本棚の読み手 = shelf/rangeTransport.ts が待って頼み直す）。
+/// 大きい本を冷えた状態で開くと、pdf.js が一度に頼む多数の区間の一部で起きる（Drive の本で実測）。他は 500
+pub(crate) fn asset_read_failed(e: &std::io::Error, path: &str) -> tauri::http::StatusCode {
+    eprintln!("openref-app: asset: 読めません（{e}）: {path}");
+    if e.raw_os_error() == Some(libc::ETIMEDOUT) {
+        tauri::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        tauri::http::StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 /// WebView の遷移（トップと iframe）を許すか。許可リスト = 次の 4 つだけ・それ以外（data: file: 他の origin の blob: 外部の http(s)・未知の scheme）は止める

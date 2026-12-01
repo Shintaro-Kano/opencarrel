@@ -1,7 +1,8 @@
 <script lang="ts">
   /* 表紙: <thumbs_dir>/<id>-<mtime>.png を asset:// で読む。404 = まだ作っていない → shelf_thumb で作って差し替える。
      作れない本は代わりの表紙（題名から色を決める）。fallback = false のカード（フォルダの束）は何も出さない */
-  import { coverUrl, needCover } from "./shelf.svelte";
+  import { untrack } from "svelte";
+  import { coverUrl, isDataless, needCover } from "./shelf.svelte";
   import { hueOf, type ShelfBook } from "./tree";
 
   let { root, book, dir, fallback = true }: { root: string; book: ShelfBook; dir: string | null; fallback?: boolean } = $props();
@@ -11,16 +12,36 @@
   let retry = $state(0);
   const src = $derived(dir ? coverUrl(dir, book) + (retry ? `?r=${retry}` : "") : null);
 
-  async function missing() {
-    if (retry || !dir) {
-      phase = "none";
-      return;
-    }
+  /** 表紙が無く、本が未ダウンロード = 作らずに代わりの表紙（作れば本が丸ごと落ちる）。手元に揃ったら作る（下の $effect） */
+  let cloudWait = $state(false);
+
+  async function make() {
     phase = "wait";
     const ok = await needCover(root, book.id);
     retry++;
     phase = ok ? "img" : "none";
   }
+
+  function missing() {
+    if (retry || !dir) {
+      phase = "none";
+      return;
+    }
+    if (isDataless(book)) {
+      cloudWait = true;
+      phase = "none";
+      return;
+    }
+    void make();
+  }
+
+  // 揃った（開いて取り寄せ終えた・全部置くで揃った・走査し直して dataless でなくなった）= その時に作る
+  $effect(() => {
+    if (cloudWait && !isDataless(book)) {
+      cloudWait = false;
+      untrack(() => void make());
+    }
+  });
 </script>
 
 {#if phase === "img" && src}

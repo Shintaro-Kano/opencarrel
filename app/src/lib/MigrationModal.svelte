@@ -124,7 +124,7 @@
       <button onclick={chooseFile}>{t("書誌ファイルを選択…")}</button><p class="mg-path">{config.path || t("未選択")}</p>
       <button onclick={chooseRoots}>{t("PDF フォルダを追加…")}</button>
       {#each config.roots as root}<div class="mg-attroot"><span class="mg-path">{root}</span><button aria-label={t("除外")} onclick={()=>config.roots=config.roots.filter(p=>p!==root)}>×</button></div>{/each}
-      <label>{t("PDF の保存方法")} <select bind:value={config.mode}><option value="copy">{t("この Mac の OpenCarrel 保存領域へコピー（推奨）")}</option><option value="link">{t("元ファイルへのリンク")}</option></select></label>
+      <label>{t("PDF の保存方法")} <select bind:value={config.mode}><option value="copy">{t("OpenCarrel へコピー（推奨）")}</option><option value="link">{t("元ファイルへのリンク")}</option></select></label>
       {#if config.mode==="link"}<p class="mg-help">{t("参照先を移動すると PDF を開けなくなります。ZIP の展開フォルダも削除せず保持してください。")}</p>{/if}
       <label>{t("以前の移行に追加")} <select bind:value={config.source_id}><option value={null}>{t("移行元を自動選択（複数の場合は選択必須）")}</option><option value="@new">{t("新しい移行元")}</option>{#if config.source_id && !priorSources.some(h=>h.source_id===config.source_id)}<option value={config.source_id}>{t("今回の移行元")}</option>{/if}{#each priorSources as h}<option value={h.source_id}>{h.date_added} · {h.total} · {h.source_id.slice(0,24)}</option>{/each}</select></label>
       <p class="mg-help">{t("同じライブラリの再実行・不足 PDF の補完では以前の移行を選びます。別のライブラリは新しい移行元として扱ってください。")}</p>
@@ -140,7 +140,7 @@
         <span>PDF: {plan.counts.available_pdfs}</span><span>{t("不足")}: {plan.counts.missing_pdfs}</span><span>{t("曖昧")}: {plan.counts.ambiguous_pdfs}</span><span>{t("対象外")}: {plan.counts.unsupported_attachments}</span><span>{t("失敗")}: {plan.counts.failed_pdfs}</span>
         <span>{t("フォルダ")}: {plan.counts.folders}</span><span>{t("タグ所属")}: {plan.counts.tags}</span><span>{t("メモ")}: {plan.counts.notes}</span>
       </div>
-      {#if config.mode==="copy"}<p class="mg-path">{t("コピー先")}: {plan.managed_storage}<br/>{t("コピー予定容量（上限）")}: {(plan.counts.copy_bytes_upper_bound/1048576).toFixed(2)} MiB</p>{/if}
+      {#if config.mode==="copy"}<p class="mg-path">{t("コピー先")}: {plan.library_display ?? plan.managed_storage}<br/>{t("コピー予定容量（上限）")}: {(plan.counts.copy_bytes_upper_bound/1048576).toFixed(2)} MiB</p><p class="mg-help">{plan.library_display?t("置き場（OpenCarrel フォルダ）の Library フォルダにコピーします。移行元のフォルダには書きません。"):t("この Mac の OpenCarrel の保存領域（アプリの中）にコピーします。移行元のフォルダには書きません。")}</p>{/if}
       {#if plan.counts.review+plan.counts.blocked>0}<p class="mg-help">{t("確認候補の文献・PDFを選び、選択内容で再確認してください。未選択の候補と削除済み・識別子矛盾の文献は保留します。")}</p>{/if}
       {#each [...plan.notices, ...plan.warnings] as w}<p class="mg-help">{w}</p>{/each}
     {/if}

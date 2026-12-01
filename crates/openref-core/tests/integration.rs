@@ -159,7 +159,7 @@ fn edit_and_filtered_list() {
     }
     edit::trash(&db, key).unwrap();
     let purged = edit::purge(&db, key).unwrap();
-    assert_eq!(purged, edit::Purged { key: key.to_string(), files_removed: 0, files_kept: 0, files_failed: 0 });
+    assert_eq!(purged, edit::Purged { key: key.to_string(), files_removed: 0, files_kept: 0, files_failed: 0, files_unreachable: 0 });
     assert_eq!(search::list_items(&db, &ListFilter { trashed: true, ..Default::default() }).unwrap().len(), 0);
     assert_eq!(search::view_counts(&db).unwrap().trash, 0);
     assert_eq!(search::search(&db, "pancreatic", 10).unwrap().len(), 0);

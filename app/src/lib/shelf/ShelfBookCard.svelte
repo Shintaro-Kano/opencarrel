@@ -2,7 +2,7 @@
   /* 本のカード。クリック = 読み手を新しいタブで・右クリック = 右ペインの本の情報へ・hover = [Finder で表示] [外部で開く] */
   import { t } from "../i18n.svelte";
   import ShelfCover from "./ShelfCover.svelte";
-  import { bookTab, openBook, openExternal, revealBook, sh } from "./shelf.svelte";
+  import { bookTab, isDataless, openBook, openExternal, revealBook, sh } from "./shelf.svelte";
   import { fmtSize, type ShelfBook } from "./tree";
 
   let { root, book, dir, small = false, showFolder = false }: { root: string; book: ShelfBook; dir: string | null; small?: boolean; showFolder?: boolean } = $props();
@@ -22,6 +22,12 @@
   }}>
   <div class="sh-book-cover">
     <ShelfCover {root} {book} {dir} />
+    {#if isDataless(book)}
+      <span class="sh-book-cloud" role="img" title={t("この Mac に無い本（開くとクラウドから取り寄せます）")} aria-label={t("この Mac に無い本（開くとクラウドから取り寄せます）")}>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+          ><path d="M4.5 12.5h7a3 3 0 0 0 .4-5.97A4 4 0 0 0 4.2 7.1 2.7 2.7 0 0 0 4.5 12.5Z" /><path d="M8 7.5v3.5M6.6 9.7 8 11.1l1.4-1.4" /></svg>
+      </span>
+    {/if}
     <div class="sh-book-acts">
       <button
         title={t("Finder で表示")}
@@ -63,6 +69,11 @@
   .sh-book:hover .sh-book-cover :global(.sh-cover), .sh-book:hover .sh-book-cover :global(.sh-fallback),
   .sh-book:focus-visible .sh-book-cover :global(.sh-cover), .sh-book:focus-visible .sh-book-cover :global(.sh-fallback) {
     transform: translateY(-5px); box-shadow: 0 10px 20px rgba(0, 0, 0, 0.32), 0 22px 30px -14px rgba(0, 0, 0, 0.45);
+  }
+  /* 未ダウンロードの印（左下・常に見える = hover の操作と重ねない） */
+  .sh-book-cloud {
+    position: absolute; left: 4px; bottom: 4px; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 5px;
+    color: #d5dbe3; background: rgba(16, 19, 24, 0.72); border: 1px solid rgba(255, 255, 255, 0.14); pointer-events: auto;
   }
   .sh-book-acts { position: absolute; top: 4px; right: 4px; display: flex; gap: 4px; opacity: 0; transition: opacity 0.14s ease; }
   .sh-book:hover .sh-book-acts, .sh-book:focus-within .sh-book-acts { opacity: 1; }

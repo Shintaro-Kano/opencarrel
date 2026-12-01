@@ -209,6 +209,7 @@ pub fn store_text(
 ) -> Result<()> {
     let text = &normalize_text(text);
     let cjk = if crate::model::has_cjk(text) { crate::model::cjk_spaced(text) } else { String::new() };
+    // 入れ子でも使う SAVEPOINT（外に tx が無ければ deferred の BEGIN と同じ。最初の文が書き = SQLite が busy_timeout で待つ）
     conn.execute_batch("SAVEPOINT ft_store")?;
     let r = (|| -> Result<()> {
         conn.execute("DELETE FROM fulltext WHERE attachment_id = ?1", [attachment_id])?;

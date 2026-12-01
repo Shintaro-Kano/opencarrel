@@ -549,6 +549,59 @@ fn chat_reason_priority() {
     }
 }
 
+/// asset:// の読めなかったとき: ETIMEDOUT（File Provider が dataless なファイルの中身を時間内に取り寄せられない = Google Drive 等）だけ
+/// 503（本棚の読み手が待って頼み直す = shelf/rangeTransport.ts の RETRY）・他の失敗は 500（すぐ失敗の画面）
+#[test]
+fn asset_read_failed_status() {
+    use std::io::{Error, ErrorKind};
+    use tauri::http::StatusCode;
+    let st = |e: Error| asset_read_failed(&e, "/x/本.pdf");
+    assert_eq!(st(Error::from_raw_os_error(libc::ETIMEDOUT)), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st(Error::from_raw_os_error(libc::EIO)), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(st(Error::from_raw_os_error(libc::EAGAIN)), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(st(Error::from(ErrorKind::UnexpectedEof)), StatusCode::INTERNAL_SERVER_ERROR, "短いファイル");
+    assert_eq!(st(Error::from(ErrorKind::TimedOut)), StatusCode::INTERNAL_SERVER_ERROR, "OS の errno でない時間切れは対象外");
+}
+
+/// 結線: asset_reply の 3 つの読み（先頭 8 KiB・Range・全体）のどこで失敗しても asset_read_failed の status を返す
+/// （ETIMEDOUT = 503・他 = 500）。差し込まない読みは従来どおり 200 / 206
+#[test]
+fn asset_reply_read_failure_status() {
+    use tauri::http::{header, Request, StatusCode};
+    let d = std::fs::canonicalize(scratch("asset-readfault")).unwrap();
+    let f = d.join("big.pdf");
+    std::fs::write(&f, vec![7u8; 20_000]).unwrap(); // 8 KiB より大きい = 全体の読みは先頭の後に read_to_end へ進む
+    let allowed = |p: &Path| p.starts_with(&d);
+    let url = format!("asset://localhost/{}", f.display());
+    let req = |range: Option<&str>| {
+        let mut b = Request::builder().uri(&url);
+        if let Some(r) = range {
+            b = b.header(header::RANGE, r);
+        }
+        b.body(Vec::new()).unwrap()
+    };
+    let set = |site: &'static str, errno: i32| {
+        ASSET_READ_FAULT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |s: &str| (s == site).then(|| std::io::Error::from_raw_os_error(errno))))
+        })
+    };
+    // (差し込む読み, Range) → 期待
+    let cases = [("head", None), ("head", Some("bytes=0-99")), ("range", Some("bytes=10000-10099")), ("full", None)];
+    for (site, range) in cases {
+        set(site, libc::ETIMEDOUT);
+        assert_eq!(asset_reply("main", &allowed, &req(range)).status(), StatusCode::SERVICE_UNAVAILABLE, "{site} {range:?}: ETIMEDOUT が 503 にならない");
+        set(site, libc::EIO);
+        assert_eq!(asset_reply("main", &allowed, &req(range)).status(), StatusCode::INTERNAL_SERVER_ERROR, "{site} {range:?}: EIO が 500 にならない");
+    }
+    // 対照: 差し込む読みが通らない要求は影響を受けない（Range の要求は全体を読まない・全体の要求は区間を読まない）
+    set("full", libc::ETIMEDOUT);
+    assert_eq!(asset_reply("main", &allowed, &req(Some("bytes=0-99"))).status(), StatusCode::PARTIAL_CONTENT);
+    set("range", libc::ETIMEDOUT);
+    let r = asset_reply("main", &allowed, &req(None));
+    assert_eq!((r.status(), r.body().len()), (StatusCode::OK, 20_000));
+    ASSET_READ_FAULT.with(|h| *h.borrow_mut() = None);
+}
+
 /// asset:// の配信: main 以外の webview は 403・`.`/`..` と scope の外は 403・Range は単一区間・全体は 200・
 /// scope の中の symlink で外を指すものは 403（照合も open も canonicalize した 1 つの値）
 #[test]

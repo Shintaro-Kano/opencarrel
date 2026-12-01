@@ -56,11 +56,12 @@ fn sanitize_with(csl: &Value, carried: &[String]) -> Result<Value> {
 /// 手動作成（Create new reference）。DOI/PMID が既存と衝突する場合は拒否。
 pub fn create_manual(db: &mut Db, csl: &Value) -> Result<String> {
     let csl = sanitize(csl)?;
-    if let Some((existing_key, field)) = ingest::find_duplicate(&db.conn, &csl)? {
+    // 照合と書き込みを同じ IMMEDIATE の中で（ingest::add_item と同じ）= 照合の後に同じ識別子の文献が入らない
+    let tx = db.write_tx()?;
+    if let Some((existing_key, field)) = ingest::find_duplicate(&tx, &csl)? {
         return Err(CoreError::Duplicate { existing_key, field });
     }
     let key = keys::new_key();
-    let tx = db.conn.transaction()?;
     tx.execute(
         "INSERT INTO items (key, csl) VALUES (?1, ?2)",
         rusqlite::params![key, csl.to_string()],
@@ -86,8 +87,9 @@ pub fn create_manual(db: &mut Db, csl: &Value) -> Result<String> {
 /// 新しい型のカタログに**ある**キーも温存しない: 新しい型では欄として見えている（エディタは型に関係なく
 /// CSL の全キーを読む）ので、入力が正（空で保存すれば消える）。型を変えない編集では旧い型 = 新しい型なので、この条件は効かない。
 pub fn update_csl(db: &mut Db, key: &str, csl: &Value) -> Result<()> {
-    let (id, old_s): (i64, String) = db
-        .conn
+    // 旧 CSL の読み・合成・書き込みを同じ IMMEDIATE の中で（間に入った書き込みを古い CSL で上書きしない）
+    let tx = db.write_tx()?;
+    let (id, old_s): (i64, String) = tx
         .query_row(
             "SELECT id, csl FROM items WHERE key = ?1",
             [key],
@@ -133,7 +135,6 @@ pub fn update_csl(db: &mut Db, key: &str, csl: &Value) -> Result<()> {
             o.insert("custom".into(), merged);
         }
     }
-    let tx = db.conn.transaction()?;
     ingest::replace_csl(&tx, id, &new)?;
     tx.commit()?;
     Ok(())
@@ -147,28 +148,35 @@ pub(crate) fn item_id(db: &Db, key: &str) -> Result<i64> {
         .ok_or_else(|| CoreError::NotFound(format!("item {key}")))
 }
 
+// set_starred / trash / restore / add_to_collection: key の確認と書き込みを同じ IMMEDIATE の中で
+// （間に完全に削除が入ると、UPDATE が 0 行のまま Ok で黙る・INSERT が外部キー違反を素で出す）。無い key は今までどおり NotFound
 pub fn set_starred(db: &Db, key: &str, starred: bool) -> Result<()> {
+    let tx = db.write_tx()?;
     let id = item_id(db, key)?;
-    db.conn.execute(
+    tx.execute(
         "UPDATE items SET starred = ?1, date_modified = datetime('now') WHERE id = ?2",
         rusqlite::params![starred as i64, id],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
 pub fn trash(db: &Db, key: &str) -> Result<()> {
+    let tx = db.write_tx()?;
     let id = item_id(db, key)?;
-    db.conn.execute(
+    tx.execute(
         "UPDATE items SET deleted_at = datetime('now') WHERE id = ?1",
         [id],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
 pub fn restore(db: &Db, key: &str) -> Result<()> {
+    let tx = db.write_tx()?;
     let id = item_id(db, key)?;
-    db.conn
-        .execute("UPDATE items SET deleted_at = NULL WHERE id = ?1", [id])?;
+    tx.execute("UPDATE items SET deleted_at = NULL WHERE id = ?1", [id])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -183,6 +191,55 @@ pub struct Purged {
     pub files_kept: usize,
     /// managed だが削除に失敗したファイル数（DB 行は消えている = 孤児。stderr に経路を出す）
     pub files_failed: usize,
+    /// 置き場の PDF だが、置き場が見えないため消さずに残したファイル数（クラウドが未マウントなど）
+    pub files_unreachable: usize,
+}
+
+/// 置き場の添付のファイル（拡張子は問わない = 行自身が指していたファイル・まとめるは元の拡張子を保つ）のうち、完全に削除で消してよい物か: (a) 今の置き場の `Library/` の中（symlink を解いた実体で）
+/// (b) 名前の末尾がその添付自身の key（` [KEY].<拡張子>`。まとめるが付ける ` [KEY] (2).pdf` の付番も同じ添付の物）(c) 通常のファイル
+/// （symlink は消さない）。`Paperpile/`・Drive の `OpenRef/All Papers`・利用者が置いた別のファイルは (a) か (b) で外れる
+enum LibraryFile {
+    /// 消す
+    Remove,
+    /// 置き場が見えないので消さない（結果に出す）
+    Unreachable,
+    /// 置き場の PDF ではない（今までどおり残す）
+    NotOurs,
+}
+
+/// ほかの行（消した行はもう無い）が `path` と同じパス（NFC に揃えて比べる）を指しているか
+fn same_path_elsewhere(db: &Db, path: &str) -> Result<bool> {
+    use unicode_normalization::UnicodeNormalization;
+    let want: String = path.nfc().collect();
+    let mut stmt = db.conn.prepare("SELECT path FROM attachments")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for p in rows {
+        if p?.nfc().eq(want.chars()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn library_file(db: &Db, att_key: &str, path: &Path) -> Result<LibraryFile> {
+    let Some(root) = crate::carrel_root::root(db)? else { return Ok(LibraryFile::NotOurs) };
+    let named = path
+        .file_name()
+        .and_then(|n| crate::consolidate::key_in_name(&n.to_string_lossy()))
+        .is_some_and(|k| k == att_key);
+    if !named {
+        return Ok(LibraryFile::NotOurs);
+    }
+    let lib = match crate::carrel_root::target_for(&root) {
+        crate::carrel_root::Target::Library(lib) => lib,
+        _ => {
+            return Ok(if path.starts_with(root.join("Library")) { LibraryFile::Unreachable } else { LibraryFile::NotOurs });
+        }
+    };
+    let lib_canon = std::fs::canonicalize(&lib)?;
+    let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+    let inside = path.parent().and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| d.starts_with(&lib_canon));
+    Ok(if is_file && inside { LibraryFile::Remove } else { LibraryFile::NotOurs })
 }
 
 /// ゴミ箱内の item を**完全削除**する（復元不可）。Paperpile の Delete permanently に相当。
@@ -190,11 +247,14 @@ pub struct Purged {
 /// - DB: `items` 行の DELETE で creators_index / collection_items / item_tags / notes / retraction_flags /
 ///   attachments（→ annotations・fulltext）が FK CASCADE で消える（`PRAGMA foreign_keys = ON`）。
 ///   `items_fts` は contentless_delete=1 なので rowid 指定で明示 DELETE
-/// - ファイル: mode='managed'（DB 同階層 storage/ 配下）のみ削除し、空になった `storage/<添付key>/` も畳む。
-///   mode='linked'（Paperpile の Drive フォルダ等）は**触らない**（cutover 前は Paperpile が SSOT）
+/// - ファイル: mode='managed'（DB 同階層 storage/ 配下）を削除し、空になった `storage/<添付key>/` も畳む。置き場の PDF
+///   （[`library_file`] の 3 条件 = 置き場の `Library/` の中・名前がその添付の key・通常のファイル）も消す（置き場が見えなければ消さずに
+///   `files_unreachable`）。それ以外の linked（Paperpile の Drive フォルダ・`OpenRef/All Papers`・利用者の置いた所）は**触らない**。
+///   消す直前に、ほかの行が同じパスを指していない事を確かめる。DB を確定してからファイルを消す（ゴミ箱に入れるだけでは消さない）
 pub fn purge(db: &Db, key: &str) -> Result<Purged> {
-    let (id, deleted_at): (i64, Option<String>) = db
-        .conn
+    // ゴミ箱の確認・添付の控え・削除を同じ IMMEDIATE の中で（確認の後に restore された item を消さない）
+    let tx = db.write_tx()?;
+    let (id, deleted_at): (i64, Option<String>) = tx
         .query_row("SELECT id, deleted_at FROM items WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or_else(|| CoreError::NotFound(format!("item {key}")))?;
@@ -204,26 +264,46 @@ pub fn purge(db: &Db, key: &str) -> Result<Purged> {
         )));
     }
     // 添付の所在は DB 行を消す前に控える
-    let atts: Vec<(String, String)> = {
-        let mut stmt = db
-            .conn
-            .prepare("SELECT mode, path FROM attachments WHERE item_id = ?1")?;
-        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let atts: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare("SELECT mode, path, key FROM attachments WHERE item_id = ?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let tx = db.conn.unchecked_transaction()?;
     tx.execute("DELETE FROM items_fts WHERE rowid = ?1", [id])?;
     tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
     tx.commit()?;
 
     // DB が真。ファイル削除の失敗で DB を巻き戻さない（孤児として報告する）
     let root = db.storage_root();
-    let mut out = Purged { key: key.to_string(), files_removed: 0, files_kept: 0, files_failed: 0 };
-    for (mode, path) in atts {
+    let mut out = Purged { key: key.to_string(), files_removed: 0, files_kept: 0, files_failed: 0, files_unreachable: 0 };
+    for (mode, path, att_key) in atts {
         let p = Path::new(&path);
         let ours = mode == "managed" && root.as_deref().is_some_and(|r| p.starts_with(r));
         if !ours {
-            out.files_kept += 1;
+            match library_file(db, &att_key, p) {
+                Ok(LibraryFile::Remove) => {
+                    // ほかの行が同じファイルを指していないか（綴りの違い = NFC / NFD も同じパスとして比べる）
+                    let shared = same_path_elsewhere(db, &path).unwrap_or(true);
+                    if shared {
+                        out.files_kept += 1; // ほかの行が同じファイルを指している
+                        continue;
+                    }
+                    match std::fs::remove_file(p) {
+                        Ok(()) => out.files_removed += 1,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => out.files_removed += 1,
+                        Err(e) => {
+                            eprintln!("[openref] purge {key}: 置き場の PDF を削除できません {}: {e}", p.display());
+                            out.files_failed += 1;
+                        }
+                    }
+                }
+                Ok(LibraryFile::Unreachable) => out.files_unreachable += 1,
+                Ok(LibraryFile::NotOurs) => out.files_kept += 1,
+                Err(e) => {
+                    eprintln!("[openref] purge {key}: 置き場の PDF か確かめられないので残します {}: {e}", p.display());
+                    out.files_kept += 1;
+                }
+            }
             continue;
         }
         match std::fs::remove_file(p) {
@@ -268,6 +348,14 @@ pub fn remove_tag(db: &Db, key: &str, tag: &str) -> Result<()> {
 }
 
 pub fn add_to_collection(db: &Db, key: &str, collection_id: i64) -> Result<()> {
+    let tx = db.write_tx()?;
+    add_in(db, key, collection_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// add_to_collection の中身（呼び手が write_tx を開いている）。item・フォルダの確認と INSERT。戻り値 = item id
+fn add_in(db: &Db, key: &str, collection_id: i64) -> Result<i64> {
     let id = item_id(db, key)?;
     let exists: Option<i64> = db
         .conn
@@ -284,6 +372,21 @@ pub fn add_to_collection(db: &Db, key: &str, collection_id: i64) -> Result<()> {
         "INSERT OR IGNORE INTO collection_items (collection_id, item_id) VALUES (?1, ?2)",
         rusqlite::params![collection_id, id],
     )?;
+    Ok(id)
+}
+
+/// フォルダの移動（MCP の move_to_collection）: `to` へ足して `from` から外す（`from` が None か `to` と同じなら足すだけ）を
+/// 1 つの IMMEDIATE の中で（片方だけ効いた状態 = 両方に入った途中を、別の接続に見せない）。エラーは add_to_collection と同じ
+pub fn move_to_collection(db: &Db, key: &str, to: i64, from: Option<i64>) -> Result<()> {
+    let tx = db.write_tx()?;
+    let id = add_in(db, key, to)?;
+    if let Some(f) = from.filter(|&f| f != to) {
+        tx.execute(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND item_id = ?2",
+            rusqlite::params![f, id],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -300,7 +403,14 @@ pub fn remove_from_collection(db: &Db, key: &str, collection_id: i64) -> Result<
 /// 段の照合は `collections::walk`（MCP のフォルダ指定と同じ基準 = 大小無視。大小文字違いの重複を作らない）。
 /// 返り値 = (最終セグメントの collection id, 新規作成したセグメント名の列)。
 pub fn ensure_collection_path(db: &Db, path: &str) -> Result<(i64, Vec<String>)> {
-    crate::collections::ensure_path(&db.conn, None, path)
+    // 段の無いパスは DB を読まずに決まる（ensure_path と同じ BadInput）= 書きのロックの前に返す
+    if crate::collections::segments(path).next().is_none() {
+        return Err(CoreError::BadInput("フォルダ名が空です".into()));
+    }
+    let tx = db.write_tx()?; // 段の照合と作成を同じ IMMEDIATE の中で（同名の兄弟を作らない）
+    let r = crate::collections::ensure_path(&tx, None, path)?;
+    tx.commit()?;
+    Ok(r)
 }
 
 /// 添付書込の実際の置き場所（attach_auto の戻り値。呼び手はログ・診断表示に使う）
@@ -310,7 +420,9 @@ pub enum Placement {
     Drive(std::path::PathBuf),
     /// managed storage へ書いた（cutover 前の既定）
     Managed(std::path::PathBuf),
-    /// drive モードだが書けず managed へ降格した（Drive 障害時も添付は失敗させない）
+    /// 置き場 `OpenCarrel/Library/All Papers/` へ書いた（`opencarrel_root` の設定あり・`mode = 'linked'`）
+    Library(std::path::PathBuf),
+    /// drive モード・置き場の設定ありで書けず managed へ降格した（Drive 障害時も添付は失敗させない）
     ManagedFallback { path: std::path::PathBuf, reason: String },
 }
 
@@ -323,7 +435,8 @@ pub struct Attached {
     pub placement: Placement,
 }
 
-/// 添付の統一入口: `pdf_write_mode` 設定に従い Drive 互換レイアウトまたは managed storage へ書く。
+/// 添付の統一入口: 置き場 `opencarrel_root`（carrel_root）があればそこへ、無ければ `pdf_write_mode` 設定に従い Drive 互換レイアウトまたは
+/// managed storage へ書く。
 /// drive モードで書けない場合は managed へ降格して理由を返す（捕獲・OA 取得を止めない）。ファイルは 1 度だけ読む
 pub fn attach_auto(db: &Db, key: &str, src: &Path) -> Result<Attached> {
     if !src.exists() {
@@ -363,6 +476,34 @@ pub fn attach_auto_extracted(
     if bytes.is_empty() {
         return Err(CoreError::BadInput("空のファイル".into()));
     }
+    // 置き場 `OpenCarrel/` が設定されていれば、pdf_write_mode に依らずそこへ（見えなければ managed へ降格して理由を返す）。
+    // 未設定なら今までどおり（carrel_root::Target::Unset）
+    match crate::carrel_root::write_target(db)? {
+        crate::carrel_root::Target::Unset => {}
+        crate::carrel_root::Target::Library(lib) => {
+            let item = item_id(db, key)?;
+            let csl_s: String = db.conn.query_row("SELECT csl FROM items WHERE id = ?1", [item], |r| r.get(0))?;
+            let csl: Value = serde_json::from_str(&csl_s)?;
+            // 名前の末尾に添付の key を付ける = 行の key を書く前に決める
+            let att_key = keys::new_key();
+            return match crate::drive_layout::place_library(&lib, &csl, &att_key, bytes) {
+                Ok(dest) => {
+                    let att_id = insert_attachment(db, key, &att_key, "linked", &dest, md5)?;
+                    index_new_attachment(db, att_id, bytes, &dest, md5, text);
+                    Ok(Attached { id: att_id, md5: md5.to_string(), placement: Placement::Library(dest) })
+                }
+                Err(e) => {
+                    let reason = format!("置き場のフォルダに書けないため、新しい PDF を Mac 内に保存しました: {e}");
+                    let (att_id, path) = write_managed(db, key, filename, bytes, md5, text)?;
+                    Ok(Attached { id: att_id, md5: md5.to_string(), placement: Placement::ManagedFallback { path, reason } })
+                }
+            };
+        }
+        crate::carrel_root::Target::Unreachable { reason, .. } => {
+            let (att_id, path) = write_managed(db, key, filename, bytes, md5, text)?;
+            return Ok(Attached { id: att_id, md5: md5.to_string(), placement: Placement::ManagedFallback { path, reason } });
+        }
+    }
     let (id, placement) = if db.pdf_write_mode()? != "drive" {
         let (att_id, path) = write_managed(db, key, filename, bytes, md5, text)?;
         (att_id, Placement::Managed(path))
@@ -380,11 +521,7 @@ pub fn attach_auto_extracted(
         };
         match placed {
             Ok(dest) => {
-                db.conn.execute(
-                    "INSERT INTO attachments (key, item_id, kind, mode, path, md5) VALUES (?1, ?2, 'pdf', 'linked', ?3, ?4)",
-                    rusqlite::params![keys::new_key(), item, dest.to_string_lossy(), md5],
-                )?;
-                let att_id = db.conn.last_insert_rowid();
+                let att_id = insert_attachment(db, key, &keys::new_key(), "linked", &dest, md5)?;
                 index_new_attachment(db, att_id, bytes, &dest, md5, text);
                 (att_id, Placement::Drive(dest))
             }
@@ -407,7 +544,7 @@ fn write_managed(
     md5: &str,
     text: Option<&crate::fulltext::ExtractedText>,
 ) -> Result<(i64, std::path::PathBuf)> {
-    let id = item_id(db, key)?;
+    item_id(db, key)?; // 無い key ならファイルを書く前に NotFound（行を入れるときに insert_attachment が tx の中で確かめ直す）
     let root = db
         .storage_root()
         .ok_or_else(|| CoreError::BadInput("in-memory DB は managed 添付不可".into()))?;
@@ -417,13 +554,24 @@ fn write_managed(
     let safe = if filename.trim().is_empty() { "file.pdf" } else { filename.trim() };
     let dest = dir.join(safe);
     std::fs::write(&dest, bytes)?;
-    db.conn.execute(
-        "INSERT INTO attachments (key, item_id, kind, mode, path, md5) VALUES (?1, ?2, 'pdf', 'managed', ?3, ?4)",
-        rusqlite::params![att_key, id, dest.to_string_lossy(), md5],
-    )?;
-    let att_id = db.conn.last_insert_rowid();
+    let att_id = insert_attachment(db, key, &att_key, "managed", &dest, md5)?;
     index_new_attachment(db, att_id, bytes, &dest, md5, text);
     Ok((att_id, dest))
+}
+
+/// 添付の行を入れる: item の確認と INSERT を同じ IMMEDIATE の中で（ファイルの書き込みは呼び手 = この外 = クラウドへの書き込みの
+/// 数秒をロックに抱えない）。間に完全に削除が入ったら NotFound（外部キー違反を素で出さない。書いたファイルは残る = 前と同じ）。
+/// 戻り値 = 行 id
+fn insert_attachment(db: &Db, key: &str, att_key: &str, mode: &str, dest: &Path, md5: &str) -> Result<i64> {
+    let tx = db.write_tx()?;
+    let item = item_id(db, key)?;
+    tx.execute(
+        "INSERT INTO attachments (key, item_id, kind, mode, path, md5) VALUES (?1, ?2, 'pdf', ?3, ?4, ?5)",
+        rusqlite::params![att_key, item, mode, dest.to_string_lossy(), md5],
+    )?;
+    let att_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(att_id)
 }
 
 /// 入れたばかりの添付行の本文索引（失敗しても添付は成立させる）。手元のバイト列から作る = 書いたファイルを読み直さない。

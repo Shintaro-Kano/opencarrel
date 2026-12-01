@@ -1,9 +1,11 @@
 pub mod annotate;
 pub mod backup;
 pub mod bibtex;
+pub mod carrel_root;
 pub mod citestyle;
 pub mod collections;
 pub mod commands;
+pub mod consolidate;
 pub mod datadir;
 pub mod db;
 pub mod drive_layout;

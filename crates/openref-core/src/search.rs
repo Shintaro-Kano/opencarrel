@@ -725,8 +725,8 @@ mod tests {
         let a = serde_json::to_value(&item_detail(&db, "ITEM0001").unwrap().unwrap().attachments[0]).unwrap();
         assert_eq!(keys_of(&a), ["doiCheck", "exists", "id", "key", "mode", "pageCount", "path"]);
         assert_eq!((a["exists"].as_bool(), a["doiCheck"].is_null(), a["pageCount"].is_null()), (Some(false), true, true));
-        let p = serde_json::to_value(crate::edit::Purged { key: "K".into(), files_removed: 1, files_kept: 0, files_failed: 0 }).unwrap();
-        assert_eq!(keys_of(&p), ["filesFailed", "filesKept", "filesRemoved", "key"]);
+        let p = serde_json::to_value(crate::edit::Purged { key: "K".into(), files_removed: 1, files_kept: 0, files_failed: 0, files_unreachable: 0 }).unwrap();
+        assert_eq!(keys_of(&p), ["filesFailed", "filesKept", "filesRemoved", "filesUnreachable", "key"]);
         crate::edit::trash(&db, "ITEM0001").unwrap();
         assert!(item_detail(&db, "ITEM0001").unwrap().unwrap().deleted, "ゴミ箱の item も引けて deleted が立つ");
         // ListFilter: camelCase・無い項目は既定値・空白だけの著者チップは未指定扱い

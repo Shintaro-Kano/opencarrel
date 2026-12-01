@@ -18,6 +18,9 @@ export interface MigrationPlan {
   input_sha256:string;
   source_id: string;
   managed_storage: string | null;
+  /** 置き場の Library（opencarrel_root が見えるとき = コピーの書き先）と画面の形（アカウント名を出さない） */
+  library_dir?: string | null;
+  library_display?: string | null;
   counts: Record<"new_items" | "existing_items" | "review" | "blocked" | "folders" | "notes" | "tags" | "available_pdfs" | "existing_pdfs" | "missing_pdfs" | "ambiguous_pdfs" | "unsupported_attachments" | "failed_pdfs" | "copy_bytes_upper_bound", number>;
   warnings: string[];
   notices: string[];
@@ -141,6 +144,8 @@ export interface Purged {
   filesRemoved: number;
   /** linked（Drive 等）のため残したファイル数 */
   filesKept: number;
+  /** 置き場の PDF だが置き場が見えないため消さずに残したファイル数 */
+  filesUnreachable: number;
   /** 削除に失敗した managed ファイル数 */
   filesFailed: number;
 }
@@ -386,3 +391,87 @@ export interface RenameOutcome {
   new: string;
   status: "renamed" | "conflict" | "empty" | "invalid";
 }
+
+// ── 置き場 OpenCarrel/（Rust の carrel_* = core carrel_root）──
+
+/** = core carrel_root::Status（root のフルパスは画面に渡さない = display だけ） */
+export interface CarrelStatus {
+  root: null;
+  display: string | null;
+  reachable: boolean;
+  reason: string | null;
+  mark: "missing" | "mine" | "other_mac" | "broken" | null;
+  pdf_write_mode: string | null;
+  first_run: boolean;
+}
+
+/** = core carrel_root::Candidate */
+export interface CarrelCandidate {
+  path: string;
+  display: string;
+  kind: "default" | "cloud";
+  exists: boolean;
+}
+
+/** = core consolidate::Origin（元の置き場の種類） */
+export type ConsolidateOrigin = "internal" | "openref" | "paperpile" | "other";
+/** = core consolidate::Skipped（path は画面の形 = フォルダ名まで） */
+export interface ConsolidateSkipped { key: string; item_key: string; title: string; path: string; reason: string }
+/** = core consolidate::SourceFolder（GUI には path を渡さない = 空。Finder は番号で開く） */
+export interface ConsolidateSource { origin: ConsolidateOrigin; path: string; display: string }
+/** = core consolidate::Preview */
+export interface ConsolidatePreview {
+  root: string;
+  attachments: number;
+  inside: number;
+  targets: number;
+  bytes: number;
+  by_origin: { origin: ConsolidateOrigin; count: number; bytes: number }[];
+  missing: ConsolidateSkipped[];
+  dataless: number;
+  dataless_bytes: number;
+  reusable: number;
+  need_bytes: number;
+  free_bytes: number | null;
+  enough_space: boolean;
+  sources: ConsolidateSource[];
+}
+/** = core consolidate::Progress */
+export interface ConsolidateProgress { phase: "copy" | "relink" | "done"; done: number; total: number; bytes_done: number; bytes_total: number; title: string }
+/** = core consolidate::Report（backup_path はファイル名だけ） */
+export interface ConsolidateReport {
+  consolidated: number;
+  reused: number;
+  inside: number;
+  skipped: ConsolidateSkipped[];
+  /** 登録の md5 と今の中身が違ったが今の中身でまとめた（md5 を更新した） */
+  md5_updated: ConsolidateSkipped[];
+  /** 置き場に同じ名前の別のファイルがあったので残した（path = 残したファイル） */
+  kept_files: ConsolidateSkipped[];
+  cancelled: boolean;
+  backup_path: string | null;
+  sources: ConsolidateSource[];
+}
+/** = carrel_gui::ConsolidateView */
+export interface ConsolidateView { running: boolean; progress: ConsolidateProgress | null; report: ConsolidateReport | null; error: string | null; unseen: boolean }
+
+export const carrelApi = {
+  status: () => invoke<CarrelStatus>("carrel_status"),
+  candidates: () => invoke<CarrelCandidate[]>("carrel_candidates"),
+  /** path = null はフォルダの選択ダイアログ（取り消し = null） */
+  choose: (path: string | null) =>
+    invoke<{ display: string; mark: "missing" | "mine" | "other_mac" | "broken" } | null>("carrel_choose", { path }),
+  later: () => invoke<void>("carrel_later"),
+  reveal: () => invoke<string | null>("carrel_reveal"),
+  /** 置き場の設定を外す（画面が確かめてから）= これからの PDF は置き場を選ぶ前の保存先（未設定なら Mac 内）・既にある PDF は動かない。
+      戻り値 = 外した後の保存先 */
+  clear: () => invoke<"managed" | "drive">("carrel_clear"),
+  /** 既にある PDF をまとめる: 下見（何も書かない）・始める・様子・止める・元の置き場を Finder で開く */
+  consolidatePreview: () => invoke<ConsolidatePreview>("carrel_consolidate_preview"),
+  consolidateStart: () => invoke<void>("carrel_consolidate_start"),
+  consolidateStatus: () => invoke<ConsolidateView>("carrel_consolidate_status"),
+  consolidateCancel: () => invoke<void>("carrel_consolidate_cancel"),
+  consolidateReveal: (index: number) => invoke<void>("carrel_consolidate_reveal", { index }),
+  /** まとめるの控えが壊れて止まったとき、控えのある場所を Finder で開く */
+  consolidateRevealLedger: () => invoke<void>("carrel_consolidate_reveal_ledger"),
+};

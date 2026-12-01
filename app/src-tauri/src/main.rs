@@ -11,6 +11,7 @@ use tauri::{Emitter, Manager};
 use wiki_asset::*;
 use wiki_chat_gui::*;
 use wiki_gui::*;
+mod carrel_gui;
 mod migration;
 mod shelf_gui;
 mod wiki_chat;
@@ -39,7 +40,7 @@ fn lock(m: &Mutex<Db>) -> Result<MutexGuard<'_, Db>, String> {
     m.lock().map_err(err)
 }
 
-/// core の関数に渡す DB のロック（core の Result。ロックを短く取り直す mount::enable_drive_mode / migrate_managed_to_drive 用）
+/// core の関数に渡す DB のロック（core の Result。ロックを短く取り直す mount::migrate_managed_to_drive と、メニューの保存先の切替用）
 fn core_lock(m: &Mutex<Db>) -> openref_core::Result<MutexGuard<'_, Db>> {
     m.lock()
         .map_err(|e| openref_core::CoreError::BadInput(format!("DB lock failed: {e}")))
@@ -1000,31 +1001,157 @@ fn reveal_storage_with(
     en: bool,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Option<String> {
+    use openref_core::carrel_root::{target_for, Target};
     let opened = (|| {
-        let (mode, app_dir) = {
+        let (mode, app_dir, root) = {
             let db = lock(db)?;
             let dir = db.app_dir().ok_or("in-memory DB には保存先がありません")?;
-            (db.pdf_write_mode().map_err(err)?, dir)
+            (db.pdf_write_mode().map_err(err)?, dir, openref_core::carrel_root::root(&db).map_err(err)?)
         };
+        // 置き場（opencarrel_root）があればそれが書き先 = Library/All Papers（まだ無ければ置き場）。見えなければ storage/（降格）
+        if let Some(root) = root {
+            let (folder, degraded) = match target_for(&root) {
+                Target::Library(lib) => {
+                    let ap = lib.join("All Papers");
+                    (if ap.is_dir() { ap } else { root.clone() }, false)
+                }
+                _ => openref_core::mount::storage_folder("drive", &app_dir, None),
+            };
+            return open(&folder.to_string_lossy()).map(|()| if degraded { 2 } else { 0 });
+        }
         let mount = (mode == "drive")
             .then(openref_core::mount::detect)
             .flatten();
         let (folder, degraded) =
             openref_core::mount::storage_folder(&mode, &app_dir, mount.as_deref());
-        open(&folder.to_string_lossy()).map(|()| degraded)
+        open(&folder.to_string_lossy()).map(|()| u8::from(degraded))
     })();
     match opened {
-        Ok(false) => None,
-        Ok(true) if en => {
+        Ok(0) => None,
+        Ok(_root_degraded @ 2) if en => {
+            Some("The storage folder (OpenCarrel) is not visible, so new PDFs are being saved on this Mac".into())
+        }
+        Ok(2) => Some("置き場のフォルダ（OpenCarrel）が見えないため、新しい PDF は Mac 内に保存されています".into()),
+        Ok(_) if en => {
             Some("Google Drive was not found, so new PDFs are being saved on this Mac".into())
         }
-        Ok(true) => {
+        Ok(_) => {
             Some("Google Drive が見つからないため、新しい PDF は Mac 内に保存されています".into())
         }
         Err(e) if en => Some(format!("✗ Could not open the storage folder: {e}")),
         Err(e) => Some(format!("✗ 保存先のフォルダを開けません: {e}")),
     }
 }
+
+// ── 置き場 OpenCarrel/（core carrel_root・包みは carrel_gui.rs）。変える口は GUI だけ ──
+
+/// 設定 › Library › 置き場 と初回の案内の様子（表示はフォルダ名まで = display）
+#[tauri::command]
+async fn carrel_status(app: tauri::AppHandle) -> Result<openref_core::carrel_root::Status, String> {
+    blocking(move || carrel_gui::status(&app.state::<AppState>().db)).await
+}
+
+/// 置き場の候補（既定の ~/OpenCarrel と、見つけたクラウドの同期フォルダの中）
+#[tauri::command]
+async fn carrel_candidates() -> Result<Vec<openref_core::carrel_root::Candidate>, String> {
+    blocking(carrel_gui::candidates).await
+}
+
+/// 置き場を選ぶ。path = 候補のパス・null = フォルダの選択ダイアログ（取り消し = null を返す）。
+/// 選べたら PDF の保存先のチェックを 2 つとも外す（置き場が書き先）
+#[tauri::command]
+async fn carrel_choose(app: tauri::AppHandle, path: Option<String>) -> Result<Option<carrel_gui::Chosen>, String> {
+    blocking(move || {
+        let picked = match path {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let title = if ui_en(&app) { "Choose where to keep the OpenCarrel folder" } else { "OpenCarrel フォルダの置き場を選ぶ" };
+                match wiki_pick_folder_titled(&app, title) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let chosen = carrel_gui::choose(&app.state::<AppState>().db, &picked)?;
+        if let Some(items) = app.try_state::<SettingsItems>() {
+            let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(false));
+        }
+        Ok(Some(chosen))
+    })
+    .await
+}
+
+/// 初回の案内の「後で」= 今の managed のまま（次から案内を出さない）
+#[tauri::command]
+async fn carrel_later(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || carrel_gui::later(&app.state::<AppState>().db)).await
+}
+
+/// 置き場の窓の「置き場の設定を外す」（画面が確かめてから呼ぶ）: opencarrel_root を消し、これからの PDF は置き場を選ぶ前の保存先へ
+/// （pdf_write_mode は触らない・未設定なら managed）= 既にある PDF は動かない。PDF の保存先のチェックを外した後の値に合わせる。
+/// 戻り値 = 外した後の保存先（"managed" / "drive"）
+#[tauri::command]
+async fn carrel_clear(app: tauri::AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let mode = carrel_gui::clear(&app.state::<AppState>().db)?;
+        if let Some(items) = app.try_state::<SettingsItems>() {
+            let drive = mode == "drive";
+            let _ = items.pdf_managed.set_checked(!drive).and(items.pdf_drive.set_checked(drive));
+        }
+        Ok(mode)
+    })
+    .await
+}
+
+/// 置き場を Finder で開く（設定 › Library › 保存先のフォルダを Finder で開く と同じ = 今の書き先）。戻り値 = toast の文
+#[tauri::command]
+async fn carrel_reveal(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    blocking(move || Ok(reveal_storage_folder(&app.state::<AppState>().db, ui_en(&app)))).await
+}
+
+/// 置き場の窓の「既にある PDF をまとめる…」の下見（何も書かない）
+#[tauri::command]
+async fn carrel_consolidate_preview(app: tauri::AppHandle) -> Result<openref_core::consolidate::Preview, String> {
+    blocking(move || carrel_gui::consolidate_preview(&app.state::<AppState>().db)).await
+}
+
+/// まとめるを始める（裏で進む・様子は carrel_consolidate_status）
+#[tauri::command]
+async fn carrel_consolidate_start(app: tauri::AppHandle) -> Result<(), String> {
+    let db = app.state::<AppState>().db.clone();
+    blocking(move || carrel_gui::consolidate_start(db)).await
+}
+
+/// まとめるの様子（進み具合・結果・失敗）
+#[tauri::command]
+async fn carrel_consolidate_status() -> Result<carrel_gui::ConsolidateView, String> {
+    blocking(carrel_gui::consolidate_status).await
+}
+
+/// まとめるを止める（済んだ分は繋ぎ直す）
+#[tauri::command]
+async fn carrel_consolidate_cancel() -> Result<(), String> {
+    carrel_gui::consolidate_cancel();
+    Ok(())
+}
+
+/// まとめた結果の元の置き場（番号）を Finder で開く（アプリは元のファイルを消さない = 消すのは利用者）
+#[tauri::command]
+async fn carrel_consolidate_reveal(index: usize) -> Result<(), String> {
+    blocking(move || open_file(&carrel_gui::consolidate_source(index)?.to_string_lossy())).await
+}
+
+/// まとめるの控えが壊れて止まったとき、控えのある場所を Finder で開く（画面に絶対パスを出さない = 画面の文のパスはフォルダ名まで）
+#[tauri::command]
+async fn carrel_consolidate_reveal_ledger(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let p = carrel_gui::consolidate_ledger_path(&app.state::<AppState>().db)?;
+        if p.exists() { reveal_in_finder(&p) } else { open_file(&p.parent().ok_or("場所が分かりません")?.to_string_lossy()) }
+    })
+    .await
+}
+
+// ── 置き場ここまで ──
 
 #[tauri::command]
 async fn open_external(url: String) -> Result<(), String> {
@@ -1052,6 +1179,9 @@ const PDF_STORAGE_MANAGED_ID: &str = "pdf_storage_managed";
 const PDF_STORAGE_DRIVE_ID: &str = "pdf_storage_drive";
 const PDF_MIGRATE_DRIVE_ID: &str = "pdf_migrate_drive";
 const PDF_REVEAL_STORAGE_ID: &str = "pdf_reveal_storage";
+/// Settings › Library › 置き場（OpenCarrel フォルダ）…（MenuItem）。webview へ "carrel-open" を emit し、App が CarrelModal を開く
+const CARREL_OPEN_ID: &str = "carrel_open";
+const CARREL_OPEN_EVENT: &str = "carrel-open";
 /// Settings › Library › 他の文献管理ソフトから移行…（MenuItem）。webview へ "migration-open" を emit し、App が MigrationModal を開く
 /// （参照エディタ・モーダル・PDF 取込の間は開かない = state.svelte.ts の openMigration）
 const MIGRATION_OPEN_ID: &str = "migration_open";
@@ -1096,6 +1226,7 @@ const MENU_TEXT: &[(&str, &str, &str)] = &[
     (LANG_JA_ID, "日本語", "日本語"),
     (LANG_EN_ID, "English", "English"),
     (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
+    (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
     // macOS の定義済みの項目とメニューの題名。ja = macOS の標準の日本語の表記（Finder ほか）・en = muda 0.19.3 が text 無しで出す字
     // （predefined.rs の text() から & を除いた物・About / Hide はアプリ名 = 配布の .app の名 OpenCarrel）。英語で起動したときは text を渡さない
     // = muda の既定の字のまま（build_node）。押したときの働き（selector）とショートカットは種類で決まり、文言では変わらない
@@ -1149,6 +1280,8 @@ struct MenuInit {
     pdf_drive_mode: bool,
     wiki_chat: bool,
     wiki_chat_log: bool,
+    /// 置き場 opencarrel_root が設定されている（PDF の保存先の 2 つのチェックはどちらも外す = 置き場が書き先）
+    carrel_root: bool,
 }
 
 /// OS 標準の項目（PredefinedMenuItem = 働きとショートカットは muda が種類で決める）。題は MENU_TEXT の表（日本語の表示 = 自分で付ける・英語の表示 = muda の既定の字）
@@ -1277,10 +1410,11 @@ fn menu_spec(init: &MenuInit) -> Vec<Node> {
                             id: Some(PDF_STORAGE_ID),
                             title: Title::Text,
                             items: vec![
-                                check(PDF_STORAGE_MANAGED_ID, !init.pdf_drive_mode),
-                                check(PDF_STORAGE_DRIVE_ID, init.pdf_drive_mode),
+                                check(PDF_STORAGE_MANAGED_ID, !init.pdf_drive_mode && !init.carrel_root),
+                                check(PDF_STORAGE_DRIVE_ID, init.pdf_drive_mode && !init.carrel_root),
                             ],
                         },
+                        item(CARREL_OPEN_ID),
                         item(PDF_MIGRATE_DRIVE_ID),
                         item(PDF_REVEAL_STORAGE_ID),
                         Sep,
@@ -1485,56 +1619,57 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
                     .and(items.pdf_drive.set_checked(want_drive));
                 return;
             }
-            // Drive の検出・作成・書込プローブは Drive（File Provider）の応答待ちで秒単位になりうる → main thread から外す
-            // （「Drive へ移行」と同じ型）。DB のロックは設定の保存と件数の間だけ（core mount::enable_drive_mode）
+            // Google Drive を新しく選ぶ = 置き場（OpenCarrel フォルダ）を選ぶ窓へ（mount::detect_or_create で Drive の既存のフォルダを書き先に採る今の入口は使わない =
+            // 置き場の窓が書き先を決める）。チェックは押す前に戻す（既に drive の利用者は上の「押し直し」= 動きは変わらない）
+            if want_drive {
+                let _ = items.pdf_drive.set_checked(false).and(items.pdf_managed.set_checked(false));
+                let app2 = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let st = app2.state::<AppState>();
+                    let items = app2.state::<SettingsItems>();
+                    let (mode, root) = st
+                        .db
+                        .lock()
+                        .ok()
+                        .map(|d| {
+                            (d.pdf_write_mode().unwrap_or_default(), openref_core::carrel_root::root(&d).ok().flatten())
+                        })
+                        .unwrap_or_default();
+                    let _ = items.pdf_managed.set_checked(mode != "drive" && root.is_none());
+                });
+                if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
+                    eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
+                }
+                return;
+            }
+            // ローカル (Mac 内) = storage/。置き場（opencarrel_root）があるときは黙って外さず置き場の窓を開くだけ（外すのは窓の
+            // 「置き場の設定を外す」= 確かめてから）。DB のロックは設定を読む・書く間だけ
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let st = app.state::<AppState>();
                 let items = app.state::<SettingsItems>();
-                let res = if want_drive {
-                    openref_core::mount::enable_drive_mode(|| core_lock(&st.db)).map(|info| {
-                        if en {
-                            if info.managed_remaining > 0 {
-                                format!(
-                                    "✓ PDF storage set to Google Drive ({} local PDFs can be moved from Settings › Library)",
-                                    info.managed_remaining
-                                )
-                            } else {
-                                "✓ PDF storage set to Google Drive".to_string()
-                            }
-                        } else if info.managed_remaining > 0 {
-                            format!(
-                                "✓ PDF の保存先を Google Drive に切り替えました（ローカル保存済みの {} 件は 設定 › Library から移行できます）",
-                                info.managed_remaining
-                            )
-                        } else {
-                            "✓ PDF の保存先を Google Drive に切り替えました".to_string()
-                        }
-                    })
-                } else {
-                    core_lock(&st.db)
-                        .and_then(|db| openref_core::mount::disable_drive_mode(&db))
-                        .map(|()| {
-                            if en {
-                                "✓ PDF storage set to Local (on this Mac)".to_string()
-                            } else {
-                                "✓ PDF の保存先をローカル (Mac 内) に切り替えました".to_string()
-                            }
-                        })
-                };
+                let res = carrel_gui::local(&st.db);
+                if let Ok(carrel_gui::Local::OpenCarrel) = res {
+                    let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(false));
+                    if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
+                        eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
+                    }
+                    return;
+                }
+                let res = res.map(|_| {
+                    if en {
+                        "✓ PDF storage set to Local (on this Mac)".to_string()
+                    } else {
+                        "✓ PDF の保存先をローカル (Mac 内) に切り替えました".to_string()
+                    }
+                });
                 match res {
                     Ok(msg) => {
-                        let _ = items
-                            .pdf_managed
-                            .set_checked(!want_drive)
-                            .and(items.pdf_drive.set_checked(want_drive));
+                        let _ = items.pdf_managed.set_checked(true).and(items.pdf_drive.set_checked(false));
                         let _ = app.emit("menu-toast", msg);
                     }
                     Err(e) => {
-                        let _ = items
-                            .pdf_managed
-                            .set_checked(want_drive)
-                            .and(items.pdf_drive.set_checked(!want_drive));
+                        let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(true));
                         let prefix = if en {
                             "✗ Could not switch PDF storage: "
                         } else {
@@ -1636,6 +1771,11 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
                     let _ = app.emit("menu-toast", msg);
                 }
             });
+        }
+        CARREL_OPEN_ID => {
+            if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
+                eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
+            }
         }
         // 画面を開くのは webview（App の listen → openMigration）。開けない間（エディタ・モーダル・取込）は何もしない
         MIGRATION_OPEN_ID => {
@@ -2190,6 +2330,48 @@ async fn shelf_open_external(
     blocking(move || shelf_open_book(&app, &root, &id)).await
 }
 
+// ---- 本棚: 本の取り寄せ（本体は shelf_gui.rs の「本の取り寄せ」の節）。知らせは event "shelf-pull" ----
+
+/// 本を開いた。{root, id, start?, front?} → {dataless, size, local}。start（既定 true）なら未ダウンロードの本を裏で取り寄せ始める（前の本は止める）。
+/// front（既定 true）= 前面のタブの本（未ダウンロードなら棚の取り寄せを待たせる・false = 待たせる印を外す）。
+/// seq（任意）= 画面の付けた増える通し番号（各頼みは別のスレッドで処理される = 同じ本に最後に効かせた番号以下の頼みは状態を変えない）
+#[tauri::command]
+async fn shelf_pull_book(app: tauri::AppHandle, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let args = obj_args(args);
+    let root = shelf_root_arg("shelf_pull_book", &args)?;
+    let id = shelf_id_arg("shelf_pull_book", &args)?;
+    let start = args.get("start").and_then(|v| v.as_bool()).unwrap_or(true);
+    let front = args.get("front").and_then(|v| v.as_bool()).unwrap_or(true);
+    // seq = 画面の付けた通し番号（後から届いた古い頼みを捨てる）。無ければいつも効かせる
+    let seq = args.get("seq").and_then(|v| v.as_u64());
+    blocking(move || shelf_pull_book_of(&app, &root, &id, start, front, seq)).await
+}
+
+/// 本を閉じた。{root, id, seq?} → その本を取り寄せていれば止める。seq = shelf_pull_book と同じ通し番号（閉じた後に届いた古い open を捨てる）
+#[tauri::command]
+async fn shelf_pull_close(app: tauri::AppHandle, args: Option<serde_json::Value>) -> Result<(), String> {
+    let args = obj_args(args);
+    let root = shelf_root_arg("shelf_pull_close", &args)?;
+    let id = shelf_id_arg("shelf_pull_close", &args)?;
+    let seq = args.get("seq").and_then(|v| v.as_u64());
+    blocking(move || Ok(shelf_pull_close_of(&app, &root, &id, seq))).await
+}
+
+/// この Mac に全部置く。{root, on} → 進み具合（切 = null）
+#[tauri::command]
+async fn shelf_keep_local(app: tauri::AppHandle, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let args = obj_args(args);
+    let root = shelf_root_arg("shelf_keep_local", &args)?;
+    let on = args.get("on").and_then(|v| v.as_bool()).ok_or_else(|| "shelf_keep_local: on は true / false です".to_string())?;
+    blocking(move || shelf_keep_local_of(&app, &root, on)).await
+}
+
+/// 取り寄せの今。→ {book: [root, id] | null, shelves: [進み具合]}
+#[tauri::command]
+async fn shelf_pull_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    blocking(move || Ok(shelf_pull_status_of(&app))).await
+}
+
 /// EPUB の目録。{root, id} → {title, layout, dir, spine, toc, cover, types}（core shelf::epub::Info）。DRM・壊れた本 = Err（理由の文）
 #[tauri::command]
 async fn shelf_epub_info(app: tauri::AppHandle, args: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
@@ -2734,6 +2916,7 @@ fn main() {
         unread("pdf_write_mode", e);
         "managed".into()
     }) == "drive";
+    let carrel_root = pref(openref_core::carrel_root::KEY_ROOT).is_some_and(|r| !r.trim().is_empty());
     // Note は常に使える（使えないのはワークスペースのフォルダが未設定の間だけ）
     let wiki_root_set = pref("wiki_root").is_some_and(|r| !r.trim().is_empty());
     let wiki_chat = pref(WIKI_CHAT_KEY).as_deref() == Some("1");
@@ -2794,6 +2977,7 @@ fn main() {
                     pdf_drive_mode,
                     wiki_chat,
                     wiki_chat_log,
+                    carrel_root,
                 },
             )
         })
@@ -2949,7 +3133,23 @@ fn main() {
             shelf_reveal,
             shelf_open_external,
             shelf_epub_info,
-            shelf_epub_entry
+            shelf_epub_entry,
+            shelf_pull_book,
+            shelf_pull_close,
+            shelf_keep_local,
+            shelf_pull_status,
+            carrel_status,
+            carrel_candidates,
+            carrel_choose,
+            carrel_later,
+            carrel_reveal,
+            carrel_clear,
+            carrel_consolidate_preview,
+            carrel_consolidate_start,
+            carrel_consolidate_status,
+            carrel_consolidate_cancel,
+            carrel_consolidate_reveal,
+            carrel_consolidate_reveal_ledger
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 起動に失敗しました")
@@ -3042,8 +3242,24 @@ mod parity {
         ("shelf_open_external", "既定のアプリで開く = ホストの open（パスは shelf_list の path）"),
         ("shelf_epub_info", "EPUB の読み手（GUI）が目録を読む。agent は shelf_list の path を直接読める"),
         ("shelf_epub_entry", "EPUB の読み手（GUI）が 1 項目ずつ中身を読む。agent は shelf_list の path を直接読める"),
+        ("shelf_pull_book", "開いた本の取り寄せ（読み手のタブの間だけ裏で読む GUI の段取り）。agent はパスを直接読める（読めば OS が取り寄せる）"),
+        ("shelf_pull_close", "読み手のタブを閉じたときに取り寄せを止める GUI の段取り"),
+        ("shelf_keep_local", "この Mac に全部置く（この Mac の設定 + GUI のプロセスの裏の取り寄せ）は利用者が本棚のメニューで決める。agent は shelf_status の keep_local で読む"),
+        ("shelf_pull_status", "GUI のプロセスの中の取り寄せの進み具合（画面の表示用）。agent は shelf_list の dataless で読む"),
         ("wiki_cite_lookup", "Note のエディタの文献の引用で、打った・貼った DOI / PMID / URL を蔵書と照合する（GUI の候補の表示）。agent は sql で items の DOI / PMID を引ける"),
         ("wiki_cite_register", "Note のエディタに貼った DOI / PubMed の URL を、利用者が [登録して文献リンクに] を押したときに登録して key を返す（重複は既存の key）。agent は登録表の quick_add で登録できる"),
+        ("carrel_status", "置き場（OpenCarrel フォルダ）の画面の表示用。agent は MCP の schema の環境（opencarrel_root）か sql の settings で読む"),
+        ("carrel_candidates", "置き場の候補（手元とクラウドの同期フォルダ）を画面に出す。置き場を決めるのは利用者 = agent には用途が無い"),
+        ("carrel_choose", "置き場は利用者が GUI で選ぶ（agent が新しい PDF の書き先を任意のフォルダへ変えない）"),
+        ("carrel_later", "初回の案内の「後で」（GUI の段取り）。agent には用途が無い"),
+        ("carrel_reveal", "Finder で開く = ホストの open（パスは MCP の schema の環境で読める）"),
+        ("carrel_clear", "置き場を外すのは利用者が GUI で確かめてから（agent が新しい PDF の書き先を黙って変えない）"),
+        ("carrel_consolidate_preview", "既にある PDF をまとめるのは利用者が GUI で下見を見てから（CLI は openref consolidate --dry-run）。agent は sql で attachments の path を読める"),
+        ("carrel_consolidate_start", "まとめるは利用者が GUI か CLI（openref consolidate）で始める（大量のコピーとクラウドの取り寄せが起きる = agent から始めない）"),
+        ("carrel_consolidate_status", "GUI のプロセスの中のまとめるの進み具合（画面の表示用）"),
+        ("carrel_consolidate_cancel", "GUI のまとめるを止める（画面の段取り）"),
+        ("carrel_consolidate_reveal_ledger", "Finder で開く = ホストの open -R（控えは <app_dir>/consolidate-ledger.jsonl）"),
+        ("carrel_consolidate_reveal", "Finder で開く = ホストの open（元の置き場は sql の attachments の path で読める）"),
     ];
 
     fn tauri_commands() -> Vec<String> {
@@ -3257,6 +3473,7 @@ mod menu {
         (LANG_JA_ID, "日本語", "日本語"),
         (LANG_EN_ID, "English", "English"),
         (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
+        (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
         (EDIT_MENU_ID, "編集", "Edit"),
         (VIEW_MENU_ID, "表示", "View"),
         (tauri::menu::WINDOW_SUBMENU_ID, "ウインドウ", "Window"),
@@ -3474,6 +3691,7 @@ mod menu {
     <表の文言> ▸ #pdf_storage
       [x] pdf_storage_managed
       [ ] pdf_storage_drive
+    carrel_open
     pdf_migrate_drive
     pdf_reveal_storage
     —
@@ -3496,6 +3714,7 @@ mod menu {
             pdf_drive_mode: true,
             wiki_chat: true,
             wiki_chat_log: true,
+            carrel_root: false,
         };
         let want = all_off
             .replace("[ ] restore_tabs", "[x] restore_tabs")
@@ -3507,6 +3726,19 @@ mod menu {
             .replace("[x] lang_ja", "[ ] lang_ja")
             .replace("[ ] lang_en", "[x] lang_en");
         assert_eq!(outline_of(all_on), want);
+        // メニューの PDF の保存先は Drive を有効にしない（置き場の窓を開く）・置き場を黙って外さない（外すのは窓の carrel_clear だけ）
+        let src = include_str!("main.rs");
+        let start = src.find("fn on_menu_event(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        for bad in ["enable_drive_mode(", "carrel_gui::clear", "KEY_ROOT", "delete_setting("] {
+            assert!(!body.contains(bad), "on_menu_event に {bad}");
+        }
+        assert_eq!(body.matches("CARREL_OPEN_EVENT").count(), 3, "Google Drive・ローカル（置き場あり）・置き場… の 3 か所で窓を開く");
+        // 置き場（opencarrel_root）あり = PDF の保存先のチェックは 2 つとも外す（drive でも）
+        for drive in [false, true] {
+            let root = outline_of(MenuInit { pdf_drive_mode: drive, carrel_root: true, ..MenuInit::default() });
+            assert!(root.contains("[ ] pdf_storage_managed") && root.contains("[ ] pdf_storage_drive"), "{root}");
+        }
         // 設定 › Note の中身は 2 項目だけ = Note を切る項目（wiki_enabled）は無い・押せない項目も無い
         let note: Vec<&str> = all_off.lines().skip_while(|l| *l != "  Note ▸").skip(1).take_while(|l| l.starts_with("    ")).collect();
         assert_eq!(note, ["    [ ] wiki_chat", "    [ ] wiki_chat_log"]);
@@ -3969,6 +4201,17 @@ mod open_default_app {
             (app.join("storage"), Some(en.to_string()))
         );
         assert!(!none.exists(), "見るだけ = Drive 側に何も作らない");
+        // 置き場（opencarrel_root）あり = pdf_write_mode に依らず置き場の All Papers（まだ無ければ置き場）・見えなければ storage/ と知らせ
+        let root = top.join("roots/OpenCarrel");
+        std::fs::create_dir_all(root.join("Library")).unwrap();
+        db.lock().unwrap().set_setting(openref_core::carrel_root::KEY_ROOT, &root.to_string_lossy()).unwrap();
+        assert_eq!(reveal("drive", &mount, false), (root.clone(), None));
+        std::fs::create_dir_all(root.join("Library/All Papers")).unwrap();
+        assert_eq!(reveal("managed", &mount, false), (root.join("Library/All Papers"), None));
+        std::fs::rename(&root, top.join("roots/away")).unwrap();
+        let ja = "置き場のフォルダ（OpenCarrel）が見えないため、新しい PDF は Mac 内に保存されています";
+        assert_eq!(reveal("managed", &mount, false), (app.join("storage"), Some(ja.to_string())));
+        assert!(!root.exists(), "見えない置き場を作らない");
         std::env::remove_var("OPENREF_MOUNT");
         std::fs::remove_dir_all(&top).ok();
     }

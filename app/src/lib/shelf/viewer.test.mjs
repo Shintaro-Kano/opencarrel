@@ -15,6 +15,21 @@ const { dom, handlers, sleep, waitFor } = setupHarness({
   },
 });
 handlers.set_ui_pref = () => null;
+/** 取り寄せ（shelf_pull_book / shelf_pull_close）の記録。pullReply = 本の状態（既定 = 手元にある） */
+let pulls = [];
+let pullReply = { dataless: false, size: 1000, local: 1000 };
+/** shelf_pull_book / shelf_pull_close の通し番号（seq）は記録から外して、両方を通して増える一方なことだけ確かめる（後から届いた古い頼みを Rust が捨てる印） */
+let lastPullSeq = 0;
+const pullSeq = (name, seq) => {
+  assert.ok(Number.isSafeInteger(seq) && seq > lastPullSeq, `${name} の seq が増えていない: ${seq}（前 ${lastPullSeq}）`);
+  lastPullSeq = seq;
+};
+handlers.shelf_pull_book = ({ seq, ...a }) => {
+  pullSeq("shelf_pull_book", seq);
+  pulls.push(["book", a]);
+  return pullReply;
+};
+handlers.shelf_pull_close = ({ seq, ...a }) => (pullSeq("shelf_pull_close", seq), pulls.push(["close", a]), null);
 // 選択の守り（selguard.ts）は document.addEventListener に signal を渡す。jsdom は自分の AbortSignal しか受けない（node の物は TypeError）=
 // 試験の中だけ jsdom の物に揃える（ブラウザは realm が 1 つ）
 globalThis.AbortController = dom.window.AbortController;
@@ -61,6 +76,8 @@ let gate = null;
 const pages = new Map();
 /** ページごとの文字（無いページは空 = スキャンだけのページ）。streamTextContent が返す */
 let pageText = () => [];
+/** ページごとの文字の読みの待ち（Promise を返すとその間 read が返らない）。既定 = 待たない */
+let textGate = () => null;
 let textReads = [];
 const item = (str, y = 700) => ({ str, transform: [10, 0, 0, 10, 50, y], width: str.length * 6, height: 10, fontName: "f1", hasEOL: true });
 const page = (n) => {
@@ -70,7 +87,7 @@ const page = (n) => {
       streamTextContent() {
         textReads.push(n);
         let sent = false;
-        return { getReader: () => ({ read: async () => (sent ? { done: true } : ((sent = true), { done: false, value: { items: pageText(n), styles: { f1: { fontFamily: "serif", ascent: 0.8, descent: -0.2 } }, lang: null } })) }) };
+        return { getReader: () => ({ read: async () => (await textGate(n), sent ? { done: true } : ((sent = true), { done: false, value: { items: pageText(n), styles: { f1: { fontFamily: "serif", ascent: 0.8, descent: -0.2 } }, lang: null } })) }) };
       },
       getViewport: ({ scale }) => ({ width: 600 * scale, height: 800 * scale, scale, transform: [scale, 0, 0, -scale, 0, 800 * scale] }),
       cleanup() {
@@ -1096,7 +1113,7 @@ const enter = (input) => input.dispatchEvent(new KeyboardEvent("keydown", { key:
 // toLocaleString は OS のロケールの書式で、試験の環境では「AM」が出る）は字の全体が一致する物だけ外す
 {
   const ALLOW = new Set(["Finder", "PDF", "KB", "MB", "GB"]);
-  const DATA_VALUES = new Set([book.path, new Date(book.mtime * 1000).toLocaleString()]);
+  const DATA_VALUES = new Set(["r/本.pdf", new Date(book.mtime * 1000).toLocaleString()]); // 本の場所 = 本棚のフォルダ名 + 中のパス（bookPlace）
   const words = () => {
     const out = [];
     const w = document.createTreeWalker(document.body, 4);
@@ -1125,7 +1142,387 @@ const enter = (input) => input.dispatchEvent(new KeyboardEvent("keydown", { key:
   assert.deepEqual(extra(), [], "日本語の表示の読み手（失敗）に許した名前の外の英単語");
   unmount(v2);
   globalThis.__pdf = real;
+  // クラウドから取り寄せ中・取り寄せが進まない の画面（Google Drive は固有の名前）
+  ALLOW.add("Google").add("Drive");
+  const { RETRY } = await import("./rangeTransport.ts");
+  const keep = { ...RETRY };
+  Object.assign(RETRY, { waitMs: [20], stallMs: 60 });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  document.body.replaceChildren();
+  const v3 = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-note"));
+  assert.ok(document.querySelector(".sh-v-note"), "前提: 取り寄せ中の画面が出ない");
+  assert.deepEqual(extra(), [], "取り寄せ中の画面に許した名前の外の英単語");
+  await waitFor(() => document.querySelector(".sh-v-err"), 2000);
+  assert.ok(document.querySelector(".sh-v-err"), "前提: 進まない画面が出ない");
+  assert.deepEqual(extra(), [], "取り寄せが進まない画面に許した名前の外の英単語");
+  unmount(v3);
+  globalThis.fetch = realFetch;
+  Object.assign(RETRY, keep);
   ST.app.detailOpen = keepDetail;
+  tests++;
+}
+
+// クラウド（Google Drive 等の dataless なファイル）からの取り寄せ = asset_reply の 503: 開いている間の文が替わり、届けば開く
+{
+  const { RETRY } = await import("./rangeTransport.ts");
+  const keep = { ...RETRY };
+  Object.assign(RETRY, { waitMs: [30], stallMs: 10_000 });
+  const realFetch = globalThis.fetch;
+  let busy = 2;
+  globalThis.fetch = async (u, init) => (busy-- > 0 ? new Response("", { status: 503 }) : realFetch(u, init));
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-note"));
+  assert.equal(document.querySelector(".sh-v-center p")?.textContent, "クラウドから取り寄せています…", "取り寄せ中の文に替わらない");
+  await waitFor(() => el(20));
+  assert.ok(el(20) && !document.querySelector(".sh-v-err"), "届いたのに開かない");
+  unmount(v);
+  globalThis.fetch = realFetch;
+  Object.assign(RETRY, keep);
+  tests++;
+}
+
+// 取り寄せが進まない = 専用の文と「再試行」。再試行で開き直す（届けば開く）
+{
+  const { RETRY } = await import("./rangeTransport.ts");
+  const keep = { ...RETRY };
+  Object.assign(RETRY, { waitMs: [5], stallMs: 30 });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-err"), 2000);
+  assert.match(document.querySelector(".sh-v-center")?.textContent ?? "", /クラウドからの取り寄せが進みません/, "進まないときの文でない");
+  globalThis.fetch = realFetch;
+  const again = [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行");
+  assert.ok(again, "再試行が無い");
+  again.click();
+  await waitFor(() => el(20));
+  assert.ok(el(20) && !document.querySelector(".sh-v-err"), "再試行で開かない");
+  unmount(v);
+  Object.assign(RETRY, keep);
+  tests++;
+}
+
+// 再試行の前の試みが遅れて失敗しても、新しい試みの画面を壊さない。前の試み = range の失敗（transport の onError）で失敗の画面 →
+// pdf.js の promise は待ったまま（transport には失敗を伝える口が無い）→ 再試行で前の task を閉じる = その promise が遅れて reject する
+{
+  const real = globalThis.__pdf;
+  let destroyedOld = 0;
+  globalThis.__pdf = (o) => {
+    let no;
+    const promise = new Promise((_, n) => (no = n));
+    o.range.requestDataRange(0, 100); // 既定の fetch は 1 byte しか返さない = 長さが足りない → onError
+    o.range.requestDataRange(100, 200); // 遅れて届く失敗（下の fetch が 60 ms 待たせる）= 新しい試みが開いた後に前の transport の onError
+    // 閉じた後に遅れて reject（新しい試みが開いた後）= 試みの番号で捨てないと、開いた画面が失敗の画面に替わる
+    return { promise, destroy: async () => (destroyedOld++, setTimeout(() => no(new Error("Worker was destroyed")), 40)) };
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    if (new Headers(init?.headers).get("range") === "bytes=100-199") await sleep(60);
+    return realFetch(u, init);
+  };
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  assert.ok(document.querySelector(".sh-v-err"), "前提: range の失敗で失敗の画面が出ない");
+  globalThis.__pdf = real;
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  await waitFor(() => el(20));
+  await sleep(80);
+  assert.equal(destroyedOld, 1, "前の試みの task を閉じない");
+  assert.ok(el(20) && !document.querySelector(".sh-v-err"), "前の試みの遅れた失敗が新しい試みを壊した");
+  unmount(v);
+  globalThis.fetch = realFetch;
+  tests++;
+}
+
+// 開いた後に range が読めない → 失敗の画面。枠が消えて scrollTop が縮む scroll（WebKit が出す）で読書位置を最後のページに書かない・
+// 再試行は読んでいたページへ戻る・今の文書に結んだ物（検索の文書・文字・守っている層）を持ち越さない
+{
+  const SH = await import("./shelf.svelte.ts");
+  const desc = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetTop");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", { configurable: true, get() { const p = Number(this.dataset?.page); return p ? (p - 1) * 812 : 0; } });
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng = o.range), real(o));
+  const bk = { ...book, id: "bpos" };
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book: bk, onClose() {}, front: true } });
+  await waitFor(() => el(20));
+  const sc = document.querySelector(".sh-v-body");
+  sc.scrollTop = 6 * 812 + 100; // 7 ページ目
+  sc.dispatchEvent(new Event("scroll"));
+  await sleep(450);
+  assert.equal(SH.bookPos("bpos"), 7, "前提: 読書位置が 7 でない");
+  // 前の文書に結んだ物を作る: 文字のあるページを描く（文字の層 = 守る層・ページの文字）
+  pageText = () => [item("前の文書の字")];
+  renders = [];
+  await draw(7);
+  await waitFor(() => el(7).querySelector(".textLayer"), 1500);
+  const before = v.debugState();
+  assert.ok(before.guardLayers > 0 && before.texts > 0, `前提: 層と文字が無い: ${JSON.stringify(before)}`);
+  pageText = () => [];
+  rng.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  sc.scrollTop = 0;
+  sc.dispatchEvent(new Event("scroll")); // 枠が消えた後の scroll
+  await sleep(450);
+  assert.equal(SH.bookPos("bpos"), 7, "失敗の画面の scroll で読書位置を書き換えた");
+  scrolls = [];
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  await waitFor(() => el(20));
+  await sleep(10);
+  assert.equal(SH.bookPos("bpos"), 7, "再試行で読書位置が変わった");
+  assert.ok(scrolls.includes(6 * 812 - 12), `再試行で読んでいたページへ戻らない: ${scrolls}`);
+  const st = v.debugState();
+  assert.deepEqual([st.reader, st.guardLayers, st.texts, st.phase], [false, 0, 0, "idle"], "前の文書の物を持ち越した");
+  unmount(v);
+  globalThis.__pdf = real;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", desc);
+  tests++;
+}
+
+// 読書位置の書き込みの待ち（scroll から 400ms）の間に失敗 → すぐ再試行: 再試行は待ちを消すので、その前に今の位置を書く
+// （書かないと最後に読んだ位置が失われ、開き直すと前に書いた位置へ戻る）
+{
+  const SH = await import("./shelf.svelte.ts");
+  const desc = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetTop");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", { configurable: true, get() { const p = Number(this.dataset?.page); return p ? (p - 1) * 812 : 0; } });
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng = o.range), real(o));
+  const bk = { ...book, id: "bpos-debounce" };
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book: bk, onClose() {}, front: true } });
+  await waitFor(() => el(20));
+  const sc = document.querySelector(".sh-v-body");
+  sc.scrollTop = 2 * 812 + 100; // 3 ページ目 = 書かれる
+  sc.dispatchEvent(new Event("scroll"));
+  await sleep(450);
+  assert.equal(SH.bookPos("bpos-debounce"), 3, "前提: 読書位置が 3 でない");
+  sc.scrollTop = 8 * 812 + 100; // 9 ページ目 = 待ちの間（まだ書かれていない）
+  sc.dispatchEvent(new Event("scroll"));
+  assert.equal(SH.bookPos("bpos-debounce"), 3, "前提: 待ちの前に書かれた");
+  rng.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"), 300);
+  assert.ok(document.querySelector(".sh-v-err"), "前提: 失敗の画面が出ない");
+  assert.equal(SH.bookPos("bpos-debounce"), 3, "前提: 再試行の前に待ちが切れた（試験が遅すぎる）");
+  scrolls = [];
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  assert.equal(SH.bookPos("bpos-debounce"), 9, "再試行が待ちの間の読書位置を書かずに捨てた");
+  await waitFor(() => el(20));
+  await sleep(10);
+  assert.ok(scrolls.includes(8 * 812 - 12), `再試行で最後に読んでいたページへ戻らない: ${scrolls}`);
+  unmount(v);
+  globalThis.__pdf = real;
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", desc);
+  tests++;
+}
+
+// 文字の層の読みが返らないまま失敗 → 再試行: 新しい文書の文字の層を止めない（前の文書の「読んでいる最中」を持ち越さない）
+{
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng = o.range), real(o));
+  pageText = () => [item("字")];
+  let hang = true;
+  textGate = () => (hang ? never() : null); // 前の文書の読み = 返らない
+  const v = await open();
+  await draw(7);
+  await waitFor(() => textReads.includes(7), 1500);
+  assert.ok(textReads.includes(7) && !el(7).querySelector(".textLayer"), "前提: 7 ページ目の文字を読みに行かない / 層が出来た");
+  rng.requestDataRange(0, 100); // 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  hang = false;
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  await waitFor(() => el(20));
+  renders = [];
+  textReads = [];
+  await draw(7);
+  await waitFor(() => el(7).querySelector(".textLayer"), 1500);
+  assert.ok(el(7).querySelector(".textLayer"), `再試行の後に文字の層が出来ない（読み: ${textReads}）`);
+  unmount(v);
+  globalThis.__pdf = real;
+  textGate = () => null;
+  pageText = () => [];
+  tests++;
+}
+
+// 開く途中で range が読めない（失敗の画面）→ 同じ試みの pdf.js が後から開けても、失敗の画面のまま（勝手に本へ戻ると、読めなかった区間の
+// ページは頼み直されず ✕ も付かない白のまま残る）。開き直すのは「再試行」だけ
+{
+  const real = globalThis.__pdf;
+  globalThis.__pdf = (o) => {
+    const r = real(o);
+    o.range.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+    return { ...r, promise: new Promise((ok) => setTimeout(() => ok(r.promise), 40)) };
+  };
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  await sleep(80);
+  assert.ok(document.querySelector(".sh-v-err") && !el(20), "失敗の画面が勝手に本へ戻った");
+  unmount(v);
+  globalThis.__pdf = real;
+  tests++;
+}
+
+// 検索を読んでいる途中・目次あり → 開いた後に range が失敗: 失敗の画面では検索を止めて右ペインを情報へ戻し、目次の入口を隠す（失敗した文書を
+// 読み続けない）。再試行の後は前の文書の検索・目次を持ち越さず、新しい文書に目次を問い直す
+{
+  outline = [{ title: "第 1 章", dest: [{ num: 1, gen: 0 }], items: [] }];
+  outlineCalls = 0;
+  pageText = () => [item("x")];
+  pageGate = (n) => (n === 5 ? never() : null); // 検索は 5 ページ目で止まったまま = 読んでいる途中
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng ??= o.range), real(o));
+  const v = await open();
+  await draw(1);
+  await waitFor(() => btn("目次"));
+  const input = await openSearch("x");
+  enter(input);
+  await waitFor(() => v.debugState().reader && v.debugState().texts >= 4);
+  assert.equal(v.debugState().phase, "running", "前提: 検索が読んでいる途中でない");
+  assert.ok(document.querySelector(".sh-v-pane .sh-s"), "前提: 右ペインに検索の欄が無い");
+  rng.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  flushSync();
+  const paneTabs = () => [...document.querySelectorAll(".sh-v-pane .side-tabs button")].map((b) => b.textContent.trim() + (b.classList.contains("active") ? "*" : ""));
+  assert.deepEqual(
+    [paneTabs(), !!document.querySelector(".sh-v-pane .sh-s"), !!document.querySelector(".sh-v-pane .ol-title"), !!btn("目次"), !!btn("検索")],
+    [["情報*"], false, false, false, false],
+    "失敗の画面に検索の欄・目次の入口が残った（右ペインは情報だけに戻す）",
+  );
+  assert.equal(v.debugState().reader, false, "失敗した文書の検索を読み続けた");
+  const asked = outlineCalls;
+  pageGate = () => null;
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  await waitFor(() => el(20));
+  renders = [];
+  await draw(1);
+  await waitFor(() => btn("目次"));
+  assert.ok(outlineCalls > asked, "再試行の後に新しい文書へ目次を問い直さない");
+  const st = v.debugState();
+  assert.deepEqual([st.reader, st.phase], [false, "idle"], "前の文書の検索を持ち越した");
+  unmount(v);
+  globalThis.__pdf = real;
+  outline = [];
+  pageText = () => [];
+  tests++;
+}
+
+// 再試行の直後は「開いています…」（前の試みの「クラウドから取り寄せています…」を持ち越さない）
+{
+  const { RETRY } = await import("./rangeTransport.ts");
+  const keep = { ...RETRY };
+  Object.assign(RETRY, { waitMs: [5], stallMs: 30 });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-err"), 2000);
+  globalThis.fetch = () => new Promise(() => {}); // 再試行は待ったまま（503 も来ない）
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  await sleep(20);
+  assert.equal(document.querySelector(".sh-v-center p")?.textContent, "開いています…", "再試行の直後に取り寄せ中の文を持ち越した");
+  unmount(v);
+  globalThis.fetch = realFetch;
+  Object.assign(RETRY, keep);
+  tests++;
+}
+
+// 取り寄せ: 開いた瞬間に本の状態だけ問う（取り寄せは最初のページの後）。未ダウンロードの本は 503 を待たずに「クラウドから取り寄せています…」+ 届いた割合。
+// 最初のページを描いたら取り寄せを頼む・読めた後は段に「取り寄せ中 n%」・揃えば消える。閉じると止める（shelf_pull_close）
+{
+  const { onPull, sh } = await import("./shelf.svelte.ts");
+  pulls = [];
+  pullReply = { dataless: true, size: 1000, local: 0 };
+  const realFetch = globalThis.fetch;
+  let release;
+  const held = new Promise((r) => (release = r));
+  globalThis.fetch = async (...a) => (await held, realFetch(...a)); // 長さの問い合わせを止める（OS の中で待たされている間）
+  renders = [];
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await waitFor(() => document.querySelector(".sh-v-center p")?.textContent.startsWith("クラウドから取り寄せています…"));
+  assert.deepEqual(pulls, [["book", { root: "/r", id: "b1", start: false, front: true }]], "開いた瞬間に取り寄せを始めた（最初のページの区間が温めの後ろに並ぶ）");
+  onPull({ kind: "book", root: "/r", id: "b1", state: "pulling", local: 250, size: 1000 });
+  flushSync();
+  assert.equal(document.querySelector(".sh-v-center p").textContent, "クラウドから取り寄せています… 25%");
+  release();
+  await waitFor(() => el(20));
+  band(1, true);
+  await waitFor(() => renders.length > 0);
+  renders[0].finish();
+  await waitFor(() => pulls.length === 2);
+  assert.deepEqual(pulls[1], ["book", { root: "/r", id: "b1", start: true, front: true }], "最初のページの後に取り寄せない");
+  assert.equal(document.querySelector(".sh-v-pull")?.textContent, "取り寄せ中 25%", "読めた後の段に進み具合が無い");
+  band(2, true);
+  await waitFor(() => renders.length > 1);
+  renders[1].finish();
+  await sleep(10);
+  assert.equal(pulls.length, 2, "ページごとに頼み直した");
+  onPull({ kind: "book", root: "/r", id: "b1", state: "done", local: 1000, size: 1000 });
+  flushSync();
+  assert.equal(document.querySelector(".sh-v-pull"), null, "揃った後も取り寄せ中");
+  assert.ok(sh.pulled.b1 > 0, "揃った本の印を消す記録（揃った時刻）が無い");
+  unmount(v);
+  assert.deepEqual(pulls.at(-1), ["close", { root: "/r", id: "b1" }], "閉じても取り寄せを止めない");
+  globalThis.fetch = realFetch;
+  pullReply = { dataless: false, size: 1000, local: 1000 };
+  tests++;
+}
+
+// 手元にある本は「開いています…」のまま（取り寄せの文を出さない）
+{
+  pulls = [];
+  const realFetch = globalThis.fetch;
+  let release;
+  const held = new Promise((r) => (release = r));
+  globalThis.fetch = async (...a) => (await held, realFetch(...a));
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book, onClose() {}, front: true } });
+  await sleep(20);
+  assert.equal(document.querySelector(".sh-v-center p")?.textContent, "開いています…", "手元の本に取り寄せの文");
+  release();
+  await waitFor(() => el(20));
+  unmount(v);
+  globalThis.fetch = realFetch;
+  tests++;
+}
+
+// 隠れている本（後ろのタブ）は取り寄せない・前面で描いたら頼む・後ろへ回ってまた前面に戻ったら頼み直す（別の本を開いて切り替わっていた）
+{
+  pulls = [];
+  app.dropActive = true;
+  const v = await open({
+    get front() {
+      return !app.dropActive;
+    },
+  });
+  assert.deepEqual(pulls, [["book", { root: "/r", id: "b1", start: false, front: false }]], "後ろのタブの本: 取り寄せを始めた・棚の取り寄せを待たせる（front: false で問わない）");
+  app.dropActive = false;
+  flushSync();
+  band(1, true);
+  await waitFor(() => renders.length > 0);
+  renders.at(-1).finish();
+  await waitFor(() => pulls.length === 2);
+  assert.deepEqual(pulls[1], ["book", { root: "/r", id: "b1", start: true, front: true }], "前面で描いた後に頼まない");
+  // 後ろへ回って（別の本が前面 = Rust は別の本へ切り替えた）また前面へ = 頼み直す
+  app.dropActive = true;
+  flushSync();
+  await sleep(10);
+  await waitFor(() => pulls.length === 3);
+  assert.deepEqual(pulls[2], ["book", { root: "/r", id: "b1", start: false, front: false }], "後ろへ回ったのに棚を待たせる印を外さない（取り寄せは頼まない）");
+  app.dropActive = false;
+  flushSync();
+  await waitFor(() => pulls.length === 4);
+  assert.deepEqual(pulls[3], ["book", { root: "/r", id: "b1", start: true, front: true }], "前面に戻っても頼み直さない");
+  unmount(v);
   tests++;
 }
 

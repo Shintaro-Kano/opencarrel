@@ -13,7 +13,30 @@ export interface ShelfTreeReply {
   used_find: boolean;
   /** 表紙の置き場（canonical）。無ければ表紙を描かない（in-memory の DB） */
   thumbs_dir: string | null;
+  /** 走査した時刻（unix ミリ秒・Rust の表の結果は古い走査のことがある）。無ければ受け取った時刻 */
+  scanned_at?: number;
 }
+
+/** 棚の取り寄せの進み具合（Rust の hydrate::ShelfProgress） */
+export interface ShelfPullProgress {
+  root: string;
+  state: "pulling" | "waiting" | "done" | "stopped" | "low_space";
+  /** 手元にある冊数（total のうち） */
+  done: number;
+  total: number;
+  /** 残りの量（byte） */
+  left: number;
+  failed: number;
+  /** 空き容量（low_space のとき） */
+  free: number | null;
+  /** 今読んでいる / 直前に揃った本の id */
+  book: string | null;
+}
+
+/** event "shelf-pull"（Rust の hydrate::Event） */
+export type ShelfPullEvent =
+  | { kind: "book"; root: string; id: string; state: "pulling" | "done" | "stopped" | "failed"; local: number; size: number }
+  | ({ kind: "shelf" } & ShelfPullProgress);
 
 /** shelf_forget_root の結果（Rust の Forgot）。ids / keep は読書位置を片付ける手がかり（forgetPos） */
 export interface ShelfForgot {
@@ -24,6 +47,14 @@ export interface ShelfForgot {
 }
 
 const call = <T>(name: string, args: Record<string, unknown>) => invoke<T>(name, { args });
+
+/** shelf_pull_book / shelf_pull_close の頼みの通し番号（増える一方）。頼みは待たずに続けて送り、Rust は各々を別のスレッドで処理する
+    = 後の頼みが先に効きうる → Rust は同じ本に最後に効かせた番号以下の頼みで状態を変えない。画面を読み直しても戻らないよう、時刻（マイクロ秒）から始める */
+let pullSeq = 0;
+export function nextPullSeq(): number {
+  pullSeq = Math.max(pullSeq + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000));
+  return pullSeq;
+}
 
 export const shelfIpc = {
   status: () => invoke<{ shelves: ShelfRoot[] } | null>("shelf_status"),
@@ -45,4 +76,13 @@ export const shelfIpc = {
   epubInfo: (root: string, id: string) => call<EpubInfo>("shelf_epub_info", { root, id }),
   /** EPUB の 1 項目の中身（name = zip の中のパス）。本の全量は運ばない */
   epubEntry: (root: string, id: string, name: string) => call<ArrayBuffer>("shelf_epub_entry", { root, id, name }),
+  /** 本を開いた: 今の状態。start（既定 true）= 未ダウンロードなら裏で取り寄せ始める（前の本は止める） */
+  /** front = 前面のタブの本（未ダウンロードなら棚の取り寄せを待たせる・後ろのタブは待たせない） */
+  pullBook: (root: string, id: string, start = true, front = true) =>
+    call<{ dataless: boolean; size: number; local: number }>("shelf_pull_book", { root, id, start, front, seq: nextPullSeq() }),
+  /** 本を閉じた: その本を取り寄せていれば止める */
+  pullClose: (root: string, id: string) => call<null>("shelf_pull_close", { root, id, seq: nextPullSeq() }),
+  /** この Mac に全部置く（切 = null） */
+  keepLocal: (root: string, on: boolean) => call<ShelfPullProgress | null>("shelf_keep_local", { root, on }),
+  pullStatus: () => invoke<{ book: [string, string] | null; shelves: ShelfPullProgress[] }>("shelf_pull_status"),
 };

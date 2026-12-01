@@ -7,13 +7,13 @@
 //! toast: 開く / 切替 / 外すの失敗と外した結果は Rust が出す（画面は Err を受けるだけ = wiki_switch_root と同じ）。
 //! Db のロックは設定の読み書きの間だけ。走査・表紙・open はロックの外
 
-use crate::wiki_gui::{tr, ui_en, wiki_broken_key, wiki_now, wiki_pick_folder_titled, wiki_toast};
+use crate::wiki_gui::{tr, ui_en, wiki_broken_key, wiki_emit, wiki_now, wiki_pick_folder_titled, wiki_toast};
 use crate::{err, hide_paths, hide_roots, lock, open_file, reveal_in_finder, AppState};
-use openref_core::shelf::{self, thumbs};
+use openref_core::shelf::{self, hydrate, thumbs};
 use openref_core::wiki::workspaces;
 use openref_core::{CoreError, Db};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Manager;
@@ -24,6 +24,8 @@ pub(crate) struct ShelfRuntime {
     pub(crate) cache: shelf::Cache,
     /// このプロセスで asset scope に足したフォルダ（同じフォルダを 2 度足さない）
     allowed: Mutex<HashSet<PathBuf>>,
+    /// 本の取り寄せ（初回に作る = shelf_hydrator）
+    pull: std::sync::OnceLock<hydrate::Hydrator>,
 }
 
 /// core の失敗 → 画面の文（「入力を解釈できません」等の前置きを重ねない）
@@ -188,9 +190,10 @@ fn shelf_enter(
     allow: Allow,
 ) -> Result<(), String> {
     let s = shelf::Scanned::at(canon, &ctx.opts(root)).map_err(shelf_err)?;
+    let auto = ctx.auto_roots(); // Shelf/ の readdir（クラウドでは遅いことがある）は DB のロックの外で
     let evicted = {
         let g = lock(db)?;
-        shelf::with_workspaces(&g, |m| Ok(shelf::touch(m, root, now))).map_err(shelf_err)?
+        shelf::with_workspaces(&g, |m| Ok(shelf::touch_with(m, root, now, &auto))).map_err(shelf_err)?
     }; // ここでロックを外す
     allow(canon)?;
     cache.put(root, s);
@@ -285,6 +288,7 @@ pub(crate) fn shelf_startup(app: &tauri::AppHandle) {
     if let Err(e) = r {
         eprintln!("openref-app: shelf: 表紙の置き場を配信できません: {e}");
     }
+    shelf_keep_resume(app);
 }
 
 /// 失敗の toast + Err（画面は Err を受けるだけ）
@@ -330,6 +334,7 @@ pub(crate) fn shelf_forget(app: &tauri::AppHandle, root: &str) -> Result<Value, 
     let rt = app.state::<ShelfRuntime>();
     match shelf_forget_steps(&st.db, &rt.cache, &ctx, root) {
         Ok(f) => {
+            shelf_hydrator(app).unkeep(root);
             let name = ctx.opts(root).display_name(Path::new(root));
             wiki_toast(app, en, true, "本棚を履歴から外しました", "Removed the bookshelf from the history", Some(name));
             Ok(json!({"thumbs": f.thumbs, "unknown": f.unknown, "ids": f.ids, "keep": f.keep}))
@@ -355,6 +360,7 @@ pub(crate) fn shelf_front(app: &tauri::AppHandle, root: &str) -> Result<Value, S
 fn shelf_tree_steps(ctx: &shelf::Ctx, cache: &shelf::Cache, root: &str) -> Result<Value, String> {
     let s = hidden(cache.get_or_scan(ctx, root).map_err(shelf_err), Path::new(root))?;
     let mut v = shelf::commands::tree_json(root, &s, None).map_err(shelf_err)?;
+    v["scanned_at"] = json!(s.at_ms); // 走査した時刻（表の結果は古い走査のことがある = 画面が取り寄せの時刻と比べる）
     v["thumbs_dir"] = match ctx.app_dir.as_deref() {
         Some(d) => json!(shelf_thumbs_ready(d).map_err(err)?),
         None => Value::Null,
@@ -449,6 +455,136 @@ pub(crate) fn shelf_epub_entry_of(app: &tauri::AppHandle, root: &str, id: &str, 
 /// 既定のアプリで開く（GUI 専用 command shelf_open_external の本体）。失敗の文からパスを落とす = open_file
 pub(crate) fn shelf_open_book(app: &tauri::AppHandle, root: &str, id: &str) -> Result<(), String> {
     open_file(&shelf_book(app, root, id)?.to_string_lossy())
+}
+
+// ---------- 本の取り寄せ（core shelf::hydrate）: 開いた本・「この Mac に全部置く」 ----------
+// 知らせ = event "shelf-pull"（hydrate::Event の JSON）+ stderr（状態が変わったときだけ・ファイル名まで）
+
+/// 取り寄せの持ち主（プロセスに 1 つ・初回に作る）
+pub(crate) fn shelf_hydrator(app: &tauri::AppHandle) -> hydrate::Hydrator {
+    let rt = app.state::<ShelfRuntime>();
+    rt.pull
+        .get_or_init(|| {
+            let h = app.clone();
+            hydrate::Hydrator::new(
+                std::sync::Arc::new(hydrate::RealFs),
+                std::sync::Arc::new(move |e: hydrate::Event| {
+                    shelf_pull_log(&e);
+                    wiki_emit(&h, "shelf-pull", &e);
+                }),
+            )
+        })
+        .clone()
+}
+
+/// 取り寄せの stderr（進み具合の刻みは出さない）
+fn shelf_pull_log(e: &hydrate::Event) {
+    match e {
+        hydrate::Event::Book { id, state, local, size, .. } if *state != hydrate::BookState::Pulling => {
+            eprintln!("openref-app: shelf: 取り寄せ（開いた本 {id}）: {state:?} {local}/{size}");
+        }
+        hydrate::Event::Shelf(p) => {
+            // 冊数か状態が変わったときだけ（進み具合の刻みは出さない）
+            static LAST: Mutex<Option<HashMap<String, (usize, hydrate::ShelfState)>>> = Mutex::new(None);
+            let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let now = (p.done, p.state);
+            if g.get_or_insert_with(HashMap::new).insert(p.root.clone(), now) != Some(now) {
+                eprintln!("openref-app: shelf: 取り寄せ（棚 {}）: {:?} {}/{} 残り {} byte", p.root, p.state, p.done, p.total, p.left);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 棚の本のうち未ダウンロードの物（木の順）と全冊数
+fn shelf_keep_items(s: &shelf::Scanned) -> (usize, Vec<hydrate::Item>) {
+    fn walk(f: &shelf::scan::ShelfFolder, out: &mut Vec<hydrate::Item>, n: &mut usize) {
+        for b in &f.books {
+            *n += 1;
+            if b.dataless {
+                out.push(hydrate::Item { id: b.id.clone(), path: PathBuf::from(&b.path), size: b.size });
+            }
+        }
+        for c in &f.children {
+            walk(c, out, n);
+        }
+    }
+    let (mut v, mut n) = (Vec::new(), 0);
+    walk(&s.tree, &mut v, &mut n);
+    (n, v)
+}
+
+/// 棚を取り寄せの列へ（走査し直す = 今の印で数える）
+/// 始める直前（取り寄せの鍵の中）に設定を読み直し、切なら始めない（走査の間に切を押した・起動時の再開の間に切になった）= None
+fn shelf_keep_start(
+    h: &hydrate::Hydrator,
+    db: &Mutex<Db>,
+    ctx: &shelf::Ctx,
+    cache: &shelf::Cache,
+    root: &str,
+) -> Result<Option<hydrate::ShelfProgress>, String> {
+    let s = hidden(cache.rescan(ctx, root).map_err(shelf_err), Path::new(root))?;
+    let (total, items) = shelf_keep_items(&s);
+    Ok(h.keep_if(root, total, items, &|| shelf_keep_on(db, root)))
+}
+
+/// 設定の「全部置く」が今も入か（DB を読み直す・読めない = 切）
+fn shelf_keep_on(db: &Mutex<Db>, root: &str) -> bool {
+    let Ok(g) = lock(db) else { return false };
+    let raw = g.setting(shelf::KEY).ok().flatten();
+    workspaces::parse_for(shelf::KEY, raw.as_deref()).is_ok_and(|m| shelf::Opts::of(m.get(root)).keep_local)
+}
+
+/// 起動時: 「この Mac に全部置く」の棚の足りない分を続ける（OS が手放した本も未ダウンロードの印で同じ扱い）。見えない棚は飛ばす
+fn shelf_keep_resume(app: &tauri::AppHandle) {
+    let Ok(ctx) = shelf_ctx(app) else { return };
+    let rt = app.state::<ShelfRuntime>();
+    let h = shelf_hydrator(app);
+    for (root, _) in workspaces::order(&ctx.workspaces) {
+        if !ctx.opts(&root).keep_local || ctx.ready(&root).is_err() {
+            continue;
+        }
+        let st = app.state::<AppState>();
+        if let Err(e) = shelf_keep_start(&h, &st.db, &ctx, &rt.cache, &root) {
+            eprintln!("openref-app: shelf: 取り寄せを続けられません: {e}");
+        }
+    }
+}
+
+/// 本を開いた（GUI 専用 command shelf_pull_book の本体）: 今の状態 {dataless, size, local}。start なら未ダウンロードの本を取り寄せ始める
+pub(crate) fn shelf_pull_book_of(app: &tauri::AppHandle, root: &str, id: &str, start: bool, front: bool, seq: Option<u64>) -> Result<Value, String> {
+    let path = shelf_book(app, root, id)?;
+    let p = shelf_hydrator(app).open_book_seq(root, id, &path, start, front, seq).map_err(|e| hide_paths(err(e), &[Path::new(root)]))?;
+    Ok(json!({"dataless": p.dataless, "size": p.size, "local": p.local}))
+}
+
+/// 本を閉じた（GUI 専用 command shelf_pull_close の本体）: その本を読んでいれば止める
+pub(crate) fn shelf_pull_close_of(app: &tauri::AppHandle, root: &str, id: &str, seq: Option<u64>) {
+    shelf_hydrator(app).close_book_seq(root, id, seq);
+}
+
+/// 「この Mac に全部置く」（GUI 専用 command shelf_keep_local の本体）: 設定を書いて始める / 止める。→ 進み具合（切 = null）
+pub(crate) fn shelf_keep_local_of(app: &tauri::AppHandle, root: &str, on: bool) -> Result<Value, String> {
+    let ctx = shelf_ctx(app)?;
+    let st = app.state::<AppState>();
+    let rt = app.state::<ShelfRuntime>();
+    {
+        let g = lock(&st.db)?;
+        hidden(shelf::commands::set_keep_local(&g, &ctx, root, on).map_err(shelf_err), Path::new(root))?;
+    } // ここでロックを外す
+    let h = shelf_hydrator(app);
+    if !on {
+        h.unkeep(root);
+        return Ok(Value::Null);
+    }
+    let p = shelf_keep_start(&h, &st.db, &ctx, &rt.cache, root)?;
+    serde_json::to_value(p).map_err(err)
+}
+
+/// 取り寄せの今（GUI 専用 command shelf_pull_status の本体）: {book: [root, id] | null, shelves: [進み具合]}
+pub(crate) fn shelf_pull_status_of(app: &tauri::AppHandle) -> Value {
+    let h = shelf_hydrator(app);
+    json!({"book": h.current_book(), "shelves": h.progress()})
 }
 
 #[cfg(test)]
@@ -832,7 +968,7 @@ mod tests {
         let mut books = std::collections::HashMap::new();
         books.insert("in".to_string(), (PathBuf::from("/r/ガイドライン/a.pdf"), 1));
         books.insert("out".to_string(), (PathBuf::from("/r/b.pdf"), 1));
-        let s = shelf::Scanned { root: PathBuf::from("/r"), tree: shelf::scan::ShelfFolder { id: String::new(), name: String::new(), path: "/r".into(), children: vec![], books: vec![], total_books: 2 }, unreadable: 0, used_find: true, books, opts: Default::default() };
+        let s = shelf::Scanned { root: PathBuf::from("/r"), tree: shelf::scan::ShelfFolder { id: String::new(), name: String::new(), path: "/r".into(), children: vec![], books: vec![], total_books: 2 }, unreadable: 0, used_find: true, books, opts: Default::default(), at_ms: 0 };
         assert_eq!(shelf_own_ids(&s, &[nfd]), vec!["out"]);
     }
 
@@ -850,6 +986,55 @@ mod tests {
         assert!(m.get(&roots[0]).is_none());
         assert!(!c.exists());
         assert!(f.cache.forget(&roots[0]).is_none());
+    }
+
+    /// OpenCarrel/Shelf/ の自動の棚: 開く（切替）と履歴に項目ができるが上限 10 に数えない = 履歴を押し出さない・自分も押し出されない
+    #[test]
+    fn auto_shelf_does_not_evict_history() {
+        let f = fix("autoevict");
+        let roots: Vec<String> = (0..shelf::MAX).map(|i| f.open(&f.shelf(&format!("s{i}")), 10 + i as i64).unwrap()).collect();
+        let oc = f.home.join("OpenCarrel");
+        let auto = oc.join("Shelf/教科書");
+        std::fs::create_dir_all(&auto).unwrap();
+        std::fs::write(auto.join("x.pdf"), "%PDF-1.4").unwrap();
+        f.db.lock().unwrap().set_setting(shelf::OPENCARREL_ROOT, &oc.to_string_lossy()).unwrap();
+        let ctx = f.ctx();
+        let key = std::fs::canonicalize(&auto).unwrap().to_string_lossy().into_owned();
+        assert_eq!(ctx.auto_roots(), vec![key.clone()]);
+        shelf_switch_steps(&f.db, &f.cache, &ctx, &key, 500, &|_| Ok(())).unwrap();
+        let m = f.setting();
+        assert_eq!(m.as_object().unwrap().len(), shelf::MAX + 1, "自動の棚が履歴を押し出した");
+        assert!(roots.iter().all(|r| m.get(r).is_some()));
+        assert_eq!(m[&key]["last_used"], 500);
+        f.open(&f.shelf("new"), 600).unwrap();
+        let m = f.setting();
+        assert!(m.get(&key).is_some(), "自動の棚が押し出された");
+        assert!(m.get(&roots[0]).is_none(), "履歴の最も古い物が落ちる");
+        // 自動の一覧は切替の前から走査できる（履歴に無くても known）
+        assert_eq!(f.cache.get_or_scan(&ctx, &key).unwrap().tree.total_books, 1);
+    }
+
+    /// 「全部置く」を始める直前に設定を読み直す: 走査の間に切になっていたら始めない（入なら始める）
+    #[test]
+    fn keep_start_rereads_the_setting() {
+        let f = fix("keeprace");
+        let root = f.open(&f.shelf("教科書"), 1).unwrap();
+        let ctx = f.ctx();
+        let h = hydrate::Hydrator::new(std::sync::Arc::new(hydrate::RealFs), std::sync::Arc::new(|_| {}));
+        assert!(shelf_keep_start(&h, &f.db, &ctx, &f.cache, &root).unwrap().is_none(), "切なのに始めた");
+        shelf::commands::set_keep_local(&f.db.lock().unwrap(), &ctx, &root, true).unwrap();
+        let p = shelf_keep_start(&h, &f.db, &ctx, &f.cache, &root).unwrap().expect("入なのに始めない");
+        assert_eq!((p.done, p.total), (2, 2), "手元のファイルだけ = 全部揃っている");
+    }
+
+    /// 棚の取り寄せの列: 全冊数と未ダウンロードの本（手元のファイルは列に入らない）
+    #[test]
+    fn keep_items_count_all_books() {
+        let f = fix("keepitems");
+        let root = f.open(&f.shelf("教科書"), 1).unwrap();
+        let s = f.cache.get_or_scan(&f.ctx(), &root).unwrap();
+        let (total, items) = shelf_keep_items(&s);
+        assert_eq!((total, items.len()), (2, 0));
     }
 
     /// 壊れていない設定: shelf_ctx_db の Ctx は core の Ctx::from_db と同じ（解釈は 1 回 = heal の結果を使い回す）

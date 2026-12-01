@@ -161,6 +161,47 @@ impl Dir {
             Err(changed())
         }
     }
+    /// 同じフォルダの中で `source` → `dest` へ rename する（「無ければ置く」= `dest` があれば AlreadyExists）。置き場の
+    /// `All Papers/<頭文字>/` 用（クラウドの File Provider は hard link を扱えないことがある = publish の linkat を使わない）。
+    /// inode は変わらない = 控え（import_files の file_device / file_inode）の照合はそのまま効く。
+    /// RENAME_EXCL が EEXIST 以外で失敗したら「無ければ rename」に落とす（`drive_layout::rename_noreplace` と同じ）
+    pub fn rename_noreplace(&self, source: &OsStr, dest: &OsStr) -> Result<()> {
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let a = name(source)?;
+            let b = name(dest)?;
+            let fd = self.file.as_raw_fd();
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: fd は生きているフォルダ・a / b は NUL 終端の 1 区画の名前
+                if unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+                    self.file.sync_all()?;
+                    return Ok(());
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+            }
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: 生きている fd・NUL 終端の名前・成功したときだけ値を読む（ここでは有無だけ）
+            if unsafe { libc::fstatat(fd, b.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            // SAFETY: 同じ fd の中の rename・どちらも 1 区画の名前
+            if unsafe { libc::renameat(fd, a.as_ptr(), fd, b.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            self.file.sync_all()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (source, dest);
+            Err(changed())
+        }
+    }
     /// Inspect without opening the file: even closing a rejected DB alias fd
     /// could release this process's SQLite record locks.
     pub fn file_identity(&self, value: &OsStr) -> Result<Option<(String, String)>> {

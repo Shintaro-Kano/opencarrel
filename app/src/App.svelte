@@ -13,6 +13,7 @@
   import FolderModals from "./lib/FolderModals.svelte";
   import ImportModal from "./lib/ImportModal.svelte";
   import MigrationModal from "./lib/MigrationModal.svelte";
+  import CarrelModal from "./lib/CarrelModal.svelte";
   import PurgeModal from "./lib/PurgeModal.svelte";
   import StyleModal from "./lib/StyleModal.svelte";
   import LabelBadge from "./lib/LabelBadge.svelte";
@@ -68,6 +69,8 @@
     modalOpen,
     openEditorNew,
     openMigration,
+    openCarrel,
+    maybeOpenCarrelFirstRun,
     openTabInMode,
     pollDataVersion,
     refreshList,
@@ -320,6 +323,15 @@
         sh.menu = null;
       }
     }).then((fn) => (unlistenMigration = fn));
+    // Settings › Library › 置き場（OpenCarrel フォルダ）…・PDF の保存先 › Google Drive（Rust の "carrel-open"）。起動時は新しい利用者だけ最初の 1 回
+    let unlistenCarrel: (() => void) | undefined;
+    listen("carrel-open", () => {
+      if (openCarrel()) {
+        wk.menu = null;
+        sh.menu = null;
+      }
+    }).then((fn) => (unlistenCarrel = fn));
+    void maybeOpenCarrelFirstRun();
     let unlisten: (() => void) | undefined;
     const stopWiki = initWiki();
     const stopRecent = initRecent(); // Note の最近開いたページの記録
@@ -375,6 +387,7 @@
       unlistenUpdateOff?.();
       unlistenMenuToast?.();
       unlistenMigration?.();
+      unlistenCarrel?.();
     };
   });
 </script>
@@ -513,6 +526,7 @@
   <FolderModals />
   <ImportModal />
   <MigrationModal />
+  <CarrelModal />
   <PurgeModal />
   <StyleModal />
   {#if app.editorOpen}<ReferenceEditor />{/if}

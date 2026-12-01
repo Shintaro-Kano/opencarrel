@@ -135,24 +135,22 @@ fn set_tag_color(db: &Db, id: i64, color: Option<&str>) -> Result<()> {
 /// ラベルの改名と色の変更を 1 トランザクションで行う（`None` = 変えない）。検証（存在・名前・色）をすべて済ませてから書くので、
 /// 色が不正なら改名も残らない。両方 `None` は存在確認だけ。色を消す（NULL に戻す）操作は無い（試験用の `set_tag_color` だけ）
 pub fn update_tag(db: &Db, id: i64, new_name: Option<&str>, color: Option<&str>) -> Result<()> {
+    // DB を読まない検査（名前の空・色）は書きのロックの前（別の書き手が長く握っていても、不正な入力は待たずに返る）
+    let new_name = new_name.map(tag_name).transpose()?;
+    check_color(color)?;
+    // 存在・同名の確認と書き込みを同じ IMMEDIATE の中で
+    let tx = db.write_tx()?;
     let exists: bool = db.conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", [id], |r| r.get(0))?;
     if !exists {
         return Err(CoreError::NotFound(format!("tag {id}")));
     }
-    let new_name = match new_name {
-        Some(n) => {
-            let n = tag_name(n)?;
-            if let Some((other, _)) = tag_by_name(&db.conn, n)? {
-                if other != id {
-                    return Err(CoreError::BadInput(format!("タグ '{n}' は既に存在します")));
-                }
+    if let Some(n) = new_name {
+        if let Some((other, _)) = tag_by_name(&db.conn, n)? {
+            if other != id {
+                return Err(CoreError::BadInput(format!("タグ '{n}' は既に存在します")));
             }
-            Some(n)
         }
-        None => None,
-    };
-    check_color(color)?;
-    let tx = db.conn.unchecked_transaction()?;
+    }
     if let Some(n) = new_name {
         tx.execute("UPDATE tags SET name = ?1 WHERE id = ?2", rusqlite::params![n, id])?;
     }
@@ -179,8 +177,10 @@ pub fn merge_tags(db: &Db, sources: &[i64], target: i64) -> Result<i64> {
     if sources.is_empty() {
         return Err(CoreError::BadInput("統合するラベルを 2 つ以上選んでください".into()));
     }
+    // 存在の確認と書き込みを同じ IMMEDIATE の中で
+    let tx = db.write_tx()?;
     let exists = |id: i64| -> Result<bool> {
-        Ok(db.conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", [id], |r| r.get(0))?)
+        Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", [id], |r| r.get(0))?)
     };
     if !exists(target)? {
         return Err(CoreError::NotFound(format!("tag {target}")));
@@ -190,7 +190,6 @@ pub fn merge_tags(db: &Db, sources: &[i64], target: i64) -> Result<i64> {
             return Err(CoreError::NotFound(format!("tag {s}")));
         }
     }
-    let tx = db.conn.unchecked_transaction()?;
     for &s in &sources {
         tx.execute(
             "INSERT OR IGNORE INTO item_tags (item_id, tag_id) SELECT item_id, ?1 FROM item_tags WHERE tag_id = ?2",
@@ -256,6 +255,8 @@ pub(crate) fn find_replace<S: Copy + Eq + std::hash::Hash>(
         .case_insensitive(true)
         .build()
         .map_err(|e| CoreError::BadInput(e.to_string()))?;
+    // 予定（今の名前の一覧）と書き込みを同じ IMMEDIATE の中で。dry_run は書かない = 開かない
+    let tx = if dry_run { None } else { Some(db.write_tx()?) };
     let all = rows()?;
     // 同名判定は DB の COLLATE NOCASE（ASCII だけ大小無視。ラベル = UNIQUE・フォルダ = 兄弟の照合）と同じ畳み方にする。
     // Unicode の小文字化だと "Äab" と "äab"（DB では別名）が 1 つに潰れ、予定と実行が食い違う
@@ -280,9 +281,8 @@ pub(crate) fn find_replace<S: Copy + Eq + std::hash::Hash>(
         }
         out.push(RenameOutcome { id: *id, old: name.clone(), new, status });
     }
-    if !dry_run {
+    if let Some(tx) = tx {
         let sql = format!("UPDATE {table} SET name = ?1 WHERE id = ?2");
-        let tx = db.conn.unchecked_transaction()?;
         for o in out.iter().filter(|o| o.status == "renamed" && o.old != o.new) {
             tx.execute(&sql, rusqlite::params![o.new, o.id])?;
         }
@@ -292,12 +292,20 @@ pub(crate) fn find_replace<S: Copy + Eq + std::hash::Hash>(
 }
 
 /// タグ id を item に付与（key 経由。存在しない組合せのみ挿入）
+/// item とラベルの確認と INSERT を同じ IMMEDIATE の中で（間に完全に削除・ラベルの削除が入っても外部キー違反を素で出さない）。
+/// 無い item は NotFound("item …")・無いラベルは NotFound("tag …")（delete_tag と同じ）
 pub fn attach_tag(db: &Db, item_key: &str, tag_id: i64) -> Result<()> {
+    let tx = db.write_tx()?;
     let item_id = crate::edit::item_id(db, item_key)?;
-    db.conn.execute(
+    let tag_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", [tag_id], |r| r.get(0))?;
+    if !tag_exists {
+        return Err(CoreError::NotFound(format!("tag {tag_id}")));
+    }
+    tx.execute(
         "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
         rusqlite::params![item_id, tag_id],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

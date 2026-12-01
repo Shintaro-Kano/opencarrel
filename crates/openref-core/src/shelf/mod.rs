@@ -2,11 +2,15 @@
 //! 履歴 `shelf_workspaces`・プロセス内の走査結果（Cache）。
 //!
 //! 正はディスクのフォルダ。本棚の root に何も書かない（表紙は `<app_dir>/shelf-thumbs/`・設定は DB の settings）。索引（DB）は持たない。
-//! 設定 `shelf_workspaces` の形 = `{ "<canonical な root>": { "last_used", "collapse_single", "aliases"?, "issue_titles"?, "name"? } }`。
+//! 設定 `shelf_workspaces` の形 = `{ "<canonical な root>": { "last_used", "collapse_single", "aliases"?, "issue_titles"?, "name"?, "keep_local"? } }`。
+//! `keep_local` = 「この Mac に全部置く」（この Mac の設定 = settings は同期しない・取り寄せは `hydrate`）。
+//! 設定 `opencarrel_root`（`OpenCarrel/` フォルダ・置き場の側が書く = ここは読むだけ）があれば、`<root>/Shelf/` の直下のフォルダは
+//! 開いた事が無くても本棚の一覧に出る（`Ctx::auto_roots`・履歴の上限 10 に数えない）
 //! 読み書きの純関数は `wiki::workspaces` を共用する（鍵を知らない）。鍵を足すのは GUI の開く / 切替だけ（agent が任意のフォルダを走査・登録して回らない）
 
 pub mod commands;
 pub mod epub;
+pub mod hydrate;
 pub mod scan;
 pub mod thumbs;
 
@@ -26,6 +30,10 @@ pub use workspaces::Map;
 pub const KEY: &str = "shelf_workspaces";
 /// 履歴の上限
 pub const MAX: usize = workspaces::MAX;
+/// settings の鍵: `OpenCarrel/` フォルダの絶対パス（置き場の側が書く・本棚は読むだけ）
+pub const OPENCARREL_ROOT: &str = "opencarrel_root";
+/// `OpenCarrel/` の中の本棚の置き場の名前
+pub const SHELF_DIR: &str = "Shelf";
 
 fn bad(msg: impl Into<String>) -> CoreError {
     CoreError::BadInput(msg.into())
@@ -45,6 +53,8 @@ pub struct Opts {
     pub issue_titles: bool,
     pub aliases: HashMap<String, String>,
     pub name: Option<String>,
+    /// この Mac に全部置く（棚の未ダウンロードの本を裏で取り寄せる）
+    pub keep_local: bool,
 }
 
 impl Opts {
@@ -59,6 +69,7 @@ impl Opts {
             issue_titles: flag("issue_titles"),
             aliases: aliases.unwrap_or_default(),
             name: v.and_then(|o| o.get("name")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            keep_local: flag("keep_local"),
         }
     }
 
@@ -80,6 +91,8 @@ pub struct Ctx {
     pub app_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub workspaces: Map,
+    /// 設定 `opencarrel_root`（無い・空 = None）
+    pub opencarrel: Option<PathBuf>,
 }
 
 impl Ctx {
@@ -91,17 +104,45 @@ impl Ctx {
     /// from_db の `shelf_workspaces` を解釈済みで渡す版（GUI が壊れた設定の判定で解釈した物を使い回す = 2 度解釈しない）。
     /// 読み書きのモジュールの fn `with_workspaces`（BEGIN IMMEDIATE の中で f を呼ぶ）とは別物
     pub fn from_parsed(db: &Db, workspaces: Map) -> Ctx {
+        let opencarrel = db.setting(OPENCARREL_ROOT).ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from);
         Ctx {
             app_dir: db.app_dir(),
             home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
             workspaces,
+            opencarrel,
         }
     }
 
-    /// root が履歴（`shelf_workspaces` の鍵）と文字列で等しいか。canonicalize しない = symlink・末尾 `/` 等の生の綴りと空文字は拒否
+    /// `<opencarrel_root>/Shelf`（canonical）。未設定・見えない・フォルダでない = None
+    fn shelf_dir(&self) -> Option<PathBuf> {
+        let oc = self.opencarrel.as_deref().filter(|p| p.is_absolute())?;
+        std::fs::canonicalize(oc.join(SHELF_DIR)).ok().filter(|p| p.is_dir())
+    }
+
+    /// 自動の一覧: `Shelf/` の直下のフォルダ（`.` / `_` 始まり・symlink は除く・名前順）。root の綴り = `Shelf/` の canonical + readdir の名前
+    pub fn auto_roots(&self) -> Vec<String> {
+        let Some(d) = self.shelf_dir() else { return vec![] };
+        let Ok(rd) = std::fs::read_dir(&d) else { return vec![] };
+        let mut v: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| !scan::hidden_name(&e.file_name().to_string_lossy()))
+            .map(|e| d.join(e.file_name()).to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// root が自動の一覧の物か = `auto_roots()` の返す綴りのどれかと文字列で完全に等しい（`Shelf/link/`・`Shelf/x/`・`Shelf/./x`・
+    /// `Shelf//x`・NFD の綴り・symlink を通さない = 履歴に別の鍵が書かれない。readdir 1 回 = 履歴の鍵に無い root のときだけ）
+    pub fn is_auto(&self, root: &str) -> bool {
+        !root.is_empty() && self.auto_roots().iter().any(|r| r == root)
+    }
+
+    /// root が履歴（`shelf_workspaces` の鍵）と文字列で等しいか・自動の一覧の物か。canonicalize しない = symlink・末尾 `/` 等の生の綴りと空文字は拒否
     /// （agent が任意のフォルダを走査して回らない = wiki::Ctx::pin と同型）
     pub fn known(&self, root: &str) -> Result<()> {
-        if self.workspaces.contains_key(root) {
+        if self.workspaces.contains_key(root) || self.is_auto(root) {
             Ok(())
         } else {
             Err(unknown(root))
@@ -136,7 +177,24 @@ pub fn check_root(path: &Path, ctx: &Ctx) -> Result<PathBuf> {
 
 /// 履歴の last_used を now に（無ければ作る・他の項目は保つ）。上限で落ちた root を古い順に返す
 pub fn touch(m: &mut Map, root: &str, now: i64) -> Vec<String> {
-    let evicted = workspaces::touch(m, root, now, MAX);
+    touch_with(m, root, now, &[])
+}
+
+/// touch の本体。auto = 自動の一覧の root（`Ctx::auto_roots`）は上限に数えない・押し出さない（開いた後も `Shelf/` にある限り一覧に出る）
+pub fn touch_with(m: &mut Map, root: &str, now: i64, auto: &[String]) -> Vec<String> {
+    let mut held = Map::new();
+    for r in auto {
+        if let Some(v) = m.remove(r) {
+            held.insert(r.clone(), v);
+        }
+    }
+    let evicted = if auto.iter().any(|r| r == root) {
+        workspaces::touch(&mut held, root, now, usize::MAX);
+        vec![]
+    } else {
+        workspaces::touch(m, root, now, MAX)
+    };
+    m.extend(held);
     if let Some(o) = m.get_mut(root).and_then(Value::as_object_mut) {
         o.entry("collapse_single").or_insert(json!(false));
     }
@@ -170,17 +228,22 @@ pub struct Scanned {
     pub books: HashMap<String, (PathBuf, i64)>,
     /// この結果を作ったときの設定（変わったら読み直す）
     pub opts: Opts,
+    /// 走査を始めた時刻（unix ミリ秒）= 画面が「この走査は取り寄せの後か」を比べる（表の結果は古い走査のことがある）。
+    /// 終わりの時刻にすると、走査の途中で揃った本を「揃った後の走査」と誤認する
+    pub at_ms: i64,
 }
 
 impl Scanned {
     /// canon（check_root の戻り）を走査する。木の名前は本棚の表示名
     pub fn at(canon: &Path, opts: &Opts) -> Result<Scanned> {
+        // 時刻は走査を始める前に取る（走査の途中 = 本を stat した後に取り寄せが終わった本を、「揃った後の走査」と誤認させない）
+        let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         let s = scan::scan(canon, &opts.scan_opts())?;
         let mut tree = s.tree;
         tree.name = opts.display_name(canon);
         let mut books = HashMap::new();
         scan::collect_books(&tree, &mut books);
-        Ok(Scanned { root: canon.to_path_buf(), tree, unreadable: s.unreadable, used_find: s.used_find, books, opts: opts.clone() })
+        Ok(Scanned { root: canon.to_path_buf(), tree, unreadable: s.unreadable, used_find: s.used_find, books, opts: opts.clone(), at_ms })
     }
 
     /// 履歴にある root を走査する
@@ -288,7 +351,7 @@ mod tests {
         let key = root.to_string_lossy().into_owned();
         let mut workspaces = Map::new();
         touch(&mut workspaces, &key, 100);
-        let ctx = Ctx { app_dir: Some(base.join("home/app")), home: Some(base.join("home")), workspaces };
+        let ctx = Ctx { app_dir: Some(base.join("home/app")), home: Some(base.join("home")), workspaces, opencarrel: None };
         Fix { base, root: key, ctx }
     }
 
@@ -406,6 +469,30 @@ mod tests {
         assert!(e.contains("設定 shelf_workspaces を解釈できません"), "{e}");
         assert_eq!(db.setting(KEY).unwrap().as_deref(), Some("not json"));
         assert!(Ctx::from_db(&db).is_err(), "壊れた設定を黙って空にしない");
+    }
+
+    /// Scanned::at_ms は走査を始める前の時刻: 走査の前半で stat した本が、走査の終わるまでに取り寄せを終えても、
+    /// 画面が「揃った後の走査」と誤認しない（揃った時刻 > at_ms）。走査の途中 = 本の stat の時刻を試験の口で記録する
+    #[test]
+    fn scanned_at_is_taken_before_the_scan() {
+        let f = fix("scanat");
+        let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let first = std::rc::Rc::new(std::cell::Cell::new(None::<i64>));
+        let f2 = first.clone();
+        scan::DATALESS_OF.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                if f2.get().is_none() {
+                    f2.set(Some(now_ms()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30)); // 走査に時間がかかる棚（クラウド）の代わり
+                false
+            }))
+        });
+        let s = Scanned::of(&f.ctx, &f.root);
+        scan::DATALESS_OF.with(|h| *h.borrow_mut() = None);
+        let s = s.unwrap();
+        let first = first.get().expect("走査が本を stat しなかった");
+        assert!(s.at_ms <= first, "走査の時刻が、走査の途中で stat した本より後（at_ms = {}・最初の stat = {first}）", s.at_ms);
     }
 
     /// Scanned: 木の名前 = 本棚の表示名・表に全部の本・設定を持つ

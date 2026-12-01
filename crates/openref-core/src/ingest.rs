@@ -256,7 +256,7 @@ pub fn reindex_item(
 pub fn reindex_keys(db: &mut Db, keys: &[String]) -> Result<usize> {
     use rusqlite::OptionalExtension;
     let keys: std::collections::BTreeSet<&String> = keys.iter().collect();
-    let tx = db.conn.transaction()?;
+    let tx = db.write_tx()?;
     for key in &keys {
         let (id, csl_s): (i64, String) = tx
             .query_row("SELECT id, csl FROM items WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -312,12 +312,35 @@ const AUTHORITATIVE_FIELDS: &[&str] = &[
 /// 混入した「キメラレコード」が黙って生まれる（live 検証で実際に発生）。title 類似度で照合し、
 /// 一致しない場合は enrich を拒否する（捏造データを作らない = 誠実性ポリシー）。
 pub fn merge_enrichment(db: &mut Db, id: i64, resolved: &Resolved) -> Result<bool> {
-    let richer = &resolved.csl;
-    let csl_s: String = db
-        .conn
-        .query_row("SELECT csl FROM items WHERE id = ?1", [id], |r| r.get(0))?;
-    let mut csl: serde_json::Value = serde_json::from_str(&csl_s)?;
+    // 書かずに決まる結果（title の照合で拒む・何も変わらない）は書きのロックを取らずに返す（別の書き手が長く握っていても待たない）。
+    // この読みは tx の外 = 読んだ時点で決まった結果を返すだけで、書くときは下の IMMEDIATE の中で読み直して合成し直す
+    let csl_s: String = db.conn.query_row("SELECT csl FROM items WHERE id = ?1", [id], |r| r.get(0))?;
+    let (_, changed) = merged(serde_json::from_str(&csl_s)?, resolved)?;
+    if !changed && resolved.retracted.is_none() {
+        return Ok(false);
+    }
+    // 今の CSL の読み・合成・書き込みを同じ IMMEDIATE の中で（取得 = ネットワークは呼び手 = この外。
+    // 間に入った書き込みを古い CSL で上書きしない）。書かずに戻れば rollback
+    let tx = db.write_tx()?;
+    let csl_s: String = tx.query_row("SELECT csl FROM items WHERE id = ?1", [id], |r| r.get(0))?;
+    let (csl, mut changed) = merged(serde_json::from_str(&csl_s)?, resolved)?;
+    let flagged = resolved.retracted.is_some();
+    if changed || flagged {
+        if changed {
+            replace_csl(&tx, id, &csl)?; // enrich は author / container-title / ISSN も差し替えうる
+        }
+        if let Some(detail) = &resolved.retracted {
+            changed |= upsert_retraction(&tx, id, detail, resolved.source)?;
+        }
+        tx.commit()?;
+    }
+    Ok(changed)
+}
 
+/// merge_enrichment の合成（DB を読まない）: 今の CSL に取得した書誌を重ねる。戻り値 = (合成後の CSL, 変わったか)。
+/// title が一致しなければ BadInput（キメラレコード防止）
+fn merged(mut csl: serde_json::Value, resolved: &Resolved) -> Result<(serde_json::Value, bool)> {
+    let richer = &resolved.csl;
     let existing_title = model::s(&csl, "title").unwrap_or("");
     let richer_title = model::s(richer, "title").unwrap_or("");
     if !titles_match(existing_title, richer_title) {
@@ -331,7 +354,7 @@ pub fn merge_enrichment(db: &mut Db, id: i64, resolved: &Resolved) -> Result<boo
     let mut changed = false;
     {
         let Some(obj) = csl.as_object_mut() else {
-            return Ok(false);
+            return Ok((csl, false));
         };
         for k in AUTHORITATIVE_FIELDS {
             let Some(v) = richer.get(*k) else { continue };
@@ -366,18 +389,7 @@ pub fn merge_enrichment(db: &mut Db, id: i64, resolved: &Resolved) -> Result<boo
             }
         }
     }
-    let flagged = resolved.retracted.is_some();
-    if changed || flagged {
-        let tx = db.conn.transaction()?;
-        if changed {
-            replace_csl(&tx, id, &csl)?; // enrich は author / container-title / ISSN も差し替えうる
-        }
-        if let Some(detail) = &resolved.retracted {
-            changed |= upsert_retraction(&tx, id, detail, resolved.source)?;
-        }
-        tx.commit()?;
-    }
-    Ok(changed)
+    Ok((csl, changed))
 }
 
 pub(crate) fn find_duplicate(

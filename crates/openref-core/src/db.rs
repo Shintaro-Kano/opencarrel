@@ -49,6 +49,16 @@ pub fn reject_connection_file(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 蔵書の DB に書くトランザクションの入口 = `BEGIN IMMEDIATE`（書きのロックを先に取る）。
+/// 4 つのプロセス（.app・connectd・MCP・CLI）が同じ DB を書く。deferred（`BEGIN` = 読んでから書きに上げる）は、WAL では
+/// 中で先に読むと、別の書き手がいるとき busy_timeout が効かずに即 SQLITE_BUSY になる（相手が先に commit していれば BUSY_SNAPSHOT）。
+/// IMMEDIATE は始めの時点で busy_timeout まで待つ。書かずに snapshot を揃えるだけの読みは deferred のままでよい
+/// （行に「読むだけのトランザクション」と書く = tests/write_tx_contention.rs の検査が通す）。
+/// 入れ子にはできない（外で開いていれば Err）。戻り値を commit せずに落とすと rollback
+pub fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    Ok(rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?)
+}
+
 pub struct Db {
     pub conn: Connection,
     /// DB ファイルパス（in-memory は None）。managed storage の位置決めに使う。
@@ -102,6 +112,11 @@ impl Db {
         Ok(())
     }
 
+    /// 蔵書の DB に書くトランザクションを開く（`BEGIN IMMEDIATE`）。fn [`write_tx`] の Db 版
+    pub fn write_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        write_tx(&self.conn)
+    }
+
     /// PDF 添付の書込先モード。'drive' = Drive 互換レイアウト / それ以外（未設定を含む）= managed storage。
     /// 読めなければ Err（黙って managed に倒すと、drive の利用者の添付が気づかれずに storage/ へ行く）
     pub fn pdf_write_mode(&self) -> Result<String> {
@@ -112,9 +127,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if current > SCHEMA_VERSION {
-            return Err(crate::CoreError::BadInput(
-                "この DB は新しい OpenCarrel で作成されています。対応する版を使ってください".into(),
-            ));
+            return Err(too_new());
         }
         let db = Db { conn, path };
         // Preserve the old schema before any journal-mode or schema changes.
@@ -123,7 +136,19 @@ impl Db {
         }
         let Db { conn, path } = db;
         // journal_mode は行を返すので query で実行する（pragma_update は不可）
-        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        // 新しい DB を 2 つのプロセスが同時に初めて開くと、WAL への切替は busy_timeout を待たずに即 BUSY になる → 5 秒まで取り直す
+        let t0 = std::time::Instant::now();
+        loop {
+            match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+                Ok(_) => break,
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy && t0.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut db = Db { conn, path };
@@ -136,7 +161,15 @@ impl Db {
         for (i, sql) in MIGRATIONS.iter().enumerate() {
             let v = (i + 1) as i64;
             if v > current {
-                let tx = self.conn.transaction()?;
+                let tx = write_tx(&self.conn)?;
+                // 同じ DB を同時に開いた別のプロセスが、ロックを待つ間に移行を済ませていたら飛ばす
+                let now: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                if now > SCHEMA_VERSION {
+                    return Err(too_new()); // 待つ間に新しい版のアプリが先に移行した
+                }
+                if now >= v {
+                    continue;
+                }
                 tx.execute_batch(sql)?;
                 if v == 2 {
                     backfill_fts_v2(&tx)?;
@@ -156,6 +189,10 @@ impl Db {
         }
         Ok(())
     }
+}
+
+fn too_new() -> crate::CoreError {
+    crate::CoreError::BadInput("この DB は新しい OpenCarrel で作成されています。対応する版を使ってください".into())
 }
 
 /// v2: FTS 再構築後の backfill（cjk 列は SQL では計算できないため Rust 側で全 item を再索引）
@@ -575,5 +612,95 @@ mod tests {
             .query_row("SELECT doi_check FROM attachments WHERE key = 'A1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mark, None);
+    }
+
+    fn tmp_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("openref-dbopen-{tag}-{}-{}", std::process::id(), crate::keys::new_key()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("openref.sqlite");
+        (dir, p)
+    }
+
+    /// WAL の DB を版 v まで作る（v = 0 は空）
+    fn make_at(path: &std::path::Path, v: usize) {
+        let c = Connection::open(path).unwrap();
+        let _: String = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for sql in &MIGRATIONS[..v] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", v as i64).unwrap();
+    }
+
+    /// N 本のスレッドが Barrier で揃って Db::open する。全部 Ok で、版は SCHEMA_VERSION
+    fn open_together(path: &std::path::Path, n: usize) {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let hs: Vec<_> = (0..n)
+            .map(|_| {
+                let (b, p) = (barrier.clone(), path.to_path_buf());
+                std::thread::spawn(move || {
+                    b.wait();
+                    Db::open(&p).map(|db| db.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap())
+                })
+            })
+            .collect();
+        for h in hs {
+            match h.join().unwrap() {
+                Ok(v) => assert_eq!(v, SCHEMA_VERSION),
+                Err(e) => panic!("同時に開いた Db::open が失敗した: {e:?}"),
+            }
+        }
+    }
+
+    /// 古い DB（版 0 / 途中の版 8）を複数のプロセスが同時に開いても、後の方は先の方の移行を待ち、移行し直さない
+    /// （tx の中の user_version の読み直しが無いと "table items already exists" などで落ちる）
+    #[test]
+    fn concurrent_open_migrates_once() {
+        for v in [0, 8] {
+            for round in 0..5 {
+                let (dir, p) = tmp_path(&format!("mig{v}-{round}"));
+                make_at(&p, v);
+                open_together(&p, 8); // 8 = 版 8 を見た各本が取る pre-schema の写しが剪定の keep 5 を超える
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// まだ無い DB を複数のプロセスが同時に初めて開いても、WAL への切替で BUSY にならない
+    /// （取り直しが無いと即 "database is locked"。窓が狭いので回数を重ねる。本数は 8 = 途中の版を見た各本が pre-schema の写しを取り、
+    /// 剪定の keep 5 を超える = 別の本の剪定が取ったばかりの写しを消しても、open は失敗しない）
+    #[test]
+    fn concurrent_first_open_of_new_file() {
+        for round in 0..150 {
+            let (dir, p) = tmp_path(&format!("new-{round}"));
+            open_together(&p, 8);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 移行のロックを待つ間に、新しい版のアプリが先に移行した DB は開かない（新しすぎる DB を拒む検査をすり抜けない）
+    #[test]
+    fn newer_migration_while_waiting_is_rejected() {
+        let (dir, p) = tmp_path("newer");
+        make_at(&p, 8);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = p.clone();
+        let h = std::thread::spawn(move || {
+            let c = Connection::open(&p2).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+            c.execute_batch("COMMIT").unwrap();
+        });
+        rx.recv().unwrap();
+        let r = Db::open(&p);
+        h.join().unwrap();
+        match r {
+            Err(crate::CoreError::BadInput(m)) => assert!(m.contains("新しい OpenCarrel"), "{m}"),
+            Err(e) => panic!("新しすぎる DB の Err のはず: {e:?}"),
+            Ok(_) => panic!("待つ間に新しい版へ移行された DB を開いてしまった"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

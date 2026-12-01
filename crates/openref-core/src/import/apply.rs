@@ -132,8 +132,63 @@ pub fn prepare_controlled(
     }
     super::decisions::describe(&mut plan, &library);
     plan.managed_storage = Some(storage_path(db_path)?);
+    // 置き場 `opencarrel_root` があり見えれば、コピーの書き先は `Library/All Papers/`（無ければ今までどおり storage/）
+    if let Some(root) = super::inventory::read_setting(db_path, crate::carrel_root::KEY_ROOT)?.filter(|v| !v.trim().is_empty()) {
+        match crate::carrel_root::target_for(Path::new(&root)) {
+            crate::carrel_root::Target::Library(lib) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                plan.library_display = Some(crate::carrel_root::display_path(&lib, &home));
+                plan.library_dir = Some(lib);
+            }
+            crate::carrel_root::Target::Unreachable { reason, .. } if plan.attachment_mode == AttachmentMode::Copy => {
+                plan.warnings.push(library_demoted(&reason));
+            }
+            _ => {}
+        }
+    }
     reuse_managed(input, &mut plan, saved, cancel)?;
     Ok(plan)
+}
+
+/// 置き場が使えないときの文（`carrel_root::target_for` の理由 = 「…ため、新しい PDF を Mac 内に保存しました」の前半を使う）
+fn library_demoted(reason: &str) -> String {
+    let why = reason.split("ため、").next().unwrap_or(reason);
+    format!("{why}ため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（置き場が戻ったら「既にある PDF をまとめる」で置き場へ移せます）")
+}
+
+/// 置き場の `All Papers/`（無ければ `Library/`）に書けるか（書いて確かめない = 利用者のフォルダに試しのファイルを作らない）
+fn library_writable(lib: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ap = lib.join("All Papers");
+        let probe = if ap.is_dir() { ap } else { lib.to_path_buf() };
+        let Ok(c) = std::ffi::CString::new(probe.as_os_str().as_bytes()) else { return false };
+        // SAFETY: NUL 終端のパス
+        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        lib.is_dir()
+    }
+}
+
+fn library_unwritable(lib: &Path) -> String {
+    let name = lib.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("置き場のフォルダ（{name}）に書けないため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（書けるようになったら「既にある PDF をまとめる」で置き場へ移せます）")
+}
+
+/// 再利用できる保存済み PDF の置き場（storage/ と置き場の Library/ のうち、今あるフォルダ）
+fn saved_roots(storage: &Path, library: Option<&Path>) -> Result<Option<AttachmentRoots>> {
+    let dirs: Vec<PathBuf> = std::iter::once(storage)
+        .chain(library)
+        .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()))
+        .map(Path::to_path_buf)
+        .collect();
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AttachmentRoots::new(&dirs)?))
 }
 
 fn reuse_managed(
@@ -143,11 +198,10 @@ fn reuse_managed(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let storage = plan.managed_storage.as_ref().unwrap();
-    if !std::fs::symlink_metadata(storage).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-    {
+    // storage/ の managed と、置き場の Library/ の linked（前の回の移行が置き場へコピーした物）を使い回す = 二重にコピーしない
+    let Some(roots) = saved_roots(storage, plan.library_dir.as_deref())? else {
         return Ok(());
-    }
-    let roots = AttachmentRoots::new(std::slice::from_ref(storage))?;
+    };
     let saved: HashMap<_, _> = saved
         .into_iter()
         .map(|a| ((a.scope.clone(), a.object_id.clone()), a))
@@ -556,6 +610,8 @@ struct PreparedPdf {
     sha256: String,
     md5: String,
     copied: bool,
+    /// 置き場の Library/ へのコピー（copied と一緒に立つ・行は linked）
+    library_copy: bool,
     bytes: u64,
     parent: Option<super::storage::Dir>,
     identity: Option<(String, String)>,
@@ -673,8 +729,104 @@ fn copy_pdf(
         sha256,
         md5,
         copied: true,
+        library_copy: false,
         bytes,
         parent: Some(dest_dir),
+        identity: file_identity,
+    })
+}
+
+/// 置き場の名前の規則の検査（cleanup 用）: `<…>/Library/All Papers/<頭文字>/<名前> [<key>].pdf` と、同じフォルダの
+/// `.<key>.openref-import.part`
+fn library_ledger_paths_ok(key: &str, path: &Path, staging: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let named = path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!(" [{key}].pdf")));
+    let all = dir.parent();
+    named
+        && all.and_then(Path::file_name).is_some_and(|n| n == "All Papers")
+        && all.and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "Library")
+        && staging == dir.join(format!(".{key}.openref-import.part"))
+}
+
+/// 置き場 `Library/All Papers/<頭文字>/<名前> [<key>].pdf` へコピーする（行は linked）。一時ファイルは同じフォルダ（クラウドの中でも
+/// 同じフォルダの rename は原子的）・控え（import_files）・指紋の照合・「無ければ置く」の rename は [`copy_pdf`] と同じ守り。
+/// `Library/` そのものは作らない（クラウドが外れたら NotFound = 空の殻を作らない）。移行元のフォルダは読むだけ
+fn copy_pdf_library(
+    db: &Db,
+    run: &str,
+    roots: &AttachmentRoots,
+    library: &Path,
+    csl: &Value,
+    id: &str,
+    path: &Path,
+    expected: &FileFingerprint,
+    cancel: &AtomicBool,
+    progress: &mut impl FnMut(&Progress),
+    completed: usize,
+    total: usize,
+) -> Result<PreparedPdf> {
+    let key = crate::keys::new_key();
+    let (initial, filename) = crate::drive_layout::library_target(csl, &key);
+    let dir_path = library.join("All Papers").join(&initial);
+    let dest = dir_path.join(&filename);
+    let staging_name = format!(".{key}.openref-import.part");
+    let staging = dir_path.join(&staging_name);
+    db.conn.execute("INSERT INTO import_files(run_id,key,path,staging_path,sha256,state) VALUES(?1,?2,?3,?4,?5,'planned')",params![run,key,dest.to_string_lossy(),staging.to_string_lossy(),expected.sha256])?;
+    let mut d = library.to_path_buf();
+    for seg in ["All Papers", initial.as_str()] {
+        d.push(seg);
+        match std::fs::create_dir(&d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let dir = super::storage::Dir::open(&dir_path)?;
+    db.conn.execute("UPDATE import_files SET owns_staging=1 WHERE key=?1", [&key])?;
+    let mut src = roots.open_selected_file(path)?;
+    let mut dst = dir.open_file(std::ffi::OsStr::new(&staging_name), true)?;
+    let file_identity = super::storage::identity(&dst.metadata()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = dst.metadata()?;
+        db.conn.execute(
+            "UPDATE import_files SET file_device=?1,file_inode=?2 WHERE key=?3",
+            params![m.dev().to_string(), m.ino().to_string(), key],
+        )?;
+    }
+    let FileFingerprint { bytes, sha256, md5 } = super::files::fingerprint_reader_controlled(
+        &mut Tee { src: &mut src, dst: &mut dst },
+        cancel,
+        &mut |bytes| progress(&Progress { phase: "copy", completed, total, bytes }),
+    )?;
+    if bytes != expected.bytes || sha256 != expected.sha256 {
+        return Err(CoreError::Conflict("事前確認後に PDF が変更されました。コピーを採用しません".into()));
+    }
+    dst.sync_all()?;
+    dir.verify()?;
+    use std::io::{Seek, SeekFrom};
+    dst.seek(SeekFrom::Start(0))?;
+    if super::files::fingerprint_reader(&mut dst)? != *expected {
+        return Err(CoreError::Conflict("コピー先 PDF のハッシュが一致しません".into()));
+    }
+    let current = dir.open_file(std::ffi::OsStr::new(&staging_name), false)?;
+    if super::storage::identity(&current.metadata()?) != file_identity {
+        return Err(CoreError::Conflict("staging ファイルが変更されました".into()));
+    }
+    dir.rename_noreplace(std::ffi::OsStr::new(&staging_name), std::ffi::OsStr::new(&filename))?;
+    dir.verify()?;
+    db.conn.execute("UPDATE import_files SET state='ready' WHERE key=?1", [&key])?;
+    Ok(PreparedPdf {
+        id: id.into(),
+        key,
+        path: dest,
+        sha256,
+        md5,
+        copied: true,
+        library_copy: true,
+        bytes,
+        parent: Some(dir),
         identity: file_identity,
     })
 }
@@ -696,17 +848,12 @@ fn cleanup(db: &mut Db, storage: &Path) -> Result<Vec<String>> {
         .query_map([],|r|Ok(Entry{key:r.get(0)?,run:r.get(1)?,path:PathBuf::from(r.get::<_,String>(2)?),staging:PathBuf::from(r.get::<_,String>(3)?),owns_staging:r.get(4)?,device:r.get(5)?,inode:r.get(6)?}))?.collect::<std::result::Result<_,_>>()?;
     for row in rows {
         let safe_id = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
-        if !safe_id(&row.key)
-            || !safe_id(&row.run)
-            || row.path.parent() != Some(storage.join(&row.key).as_path())
-            || row.path.file_name().is_none()
-            || row.staging
-                != storage
-                    .join(".imports")
-                    .join(&row.run)
-                    .join(&row.key)
-                    .join("file.part")
-        {
+        let storage_form = row.path.parent() == Some(storage.join(&row.key).as_path())
+            && row.path.file_name().is_some()
+            && row.staging == storage.join(".imports").join(&row.run).join(&row.key).join("file.part");
+        // 置き場へのコピー（今の置き場と違っても、名前の規則で確かめる = 置き場を選び直した後の回でも片付ける）
+        let library_form = library_ledger_paths_ok(&row.key, &row.path, &row.staging);
+        if !safe_id(&row.key) || !safe_id(&row.run) || !(storage_form || library_form) {
             warnings.push(format!("清掃対象パスを検証できません: {}", row.key));
             continue;
         }
@@ -873,6 +1020,7 @@ fn attachment_hashes(
 
 fn apply_pdfs(
     conn: &Connection,
+    root_library: Option<&Path>,
     input: &ImportInput,
     item: &ImportItem,
     item_id: i64,
@@ -948,13 +1096,40 @@ fn apply_pdfs(
             });
             continue;
         }
-        let (target, status) = if let Some((key, _, mode)) = same.or(repair) {
-            if (pdf.copied && mode == "linked") || repair.is_some() {
+        let new_mode = if pdf.copied && !pdf.library_copy { "managed" } else { "linked" };
+        let (target, status) = if let Some((key, path, mode)) = same.or(repair) {
+            // 元を指す linked の行（コピーした行・repair の行）は新しいコピーへ繋ぎ直す。
+            // 例外 = 置き場の Library/ の中を指す行は、置き場が見えない間（一時的に外れている）か、今のファイルがあるときは付け替えない
+            // （見えない間に storage/ のコピーへ移さない・置き場の中の物を別のコピーへ付け替えて孤児を作らない
+            // = 使われない新しいコピーは cleanup が消す）。置き場が見えていて今のファイルが無い（利用者が消した）ときは、
+            // repair と同じく新しいコピーへ付け替える。in_library = 今の置き場の Library/ か、このコピーの置き場の Library/ の中
+            // library_visible = 今の置き場の Library/ がフォルダとして見える
+            let in_library = root_library.is_some_and(|lib| Path::new(path).starts_with(lib))
+                || (pdf.library_copy && pdf.path.parent().and_then(Path::parent).and_then(Path::parent).is_some_and(|lib| Path::new(path).starts_with(lib)));
+            let library_visible = root_library.is_some_and(Path::is_dir);
+            let keep_library_row = in_library && (!library_visible || std::fs::symlink_metadata(path).is_ok());
+            if ((pdf.copied && mode == "linked") || repair.is_some()) && !keep_library_row {
+                // 置き場のコピーへ付け替えるときは、名前の末尾を付け替える行の key に（名前の末尾は添付の key・完全に削除が
+                // その添付のファイルと判る）。同じフォルダの「無ければ置く」の rename = inode は変わらず控えの照合も効く
+                let mut dest = pdf.path.clone();
+                if pdf.library_copy && key != &pdf.key {
+                    let (Some(parent), Some(old)) = (&pdf.parent, pdf.path.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+                        return Err(CoreError::Conflict("置き場のコピーの名前を確かめられません".into()));
+                    };
+                    let tail = format!(" [{}].pdf", pdf.key);
+                    let new = match old.strip_suffix(&tail) {
+                        Some(stem) => format!("{stem} [{key}].pdf"),
+                        None => return Err(CoreError::Conflict("置き場のコピーの名前が規則と違います".into())),
+                    };
+                    parent.rename_noreplace(std::ffi::OsStr::new(&old), std::ffi::OsStr::new(&new))?;
+                    dest = pdf.path.with_file_name(&new);
+                    conn.execute("UPDATE import_files SET path=?1 WHERE key=?2", params![dest.to_string_lossy(), pdf.key])?;
+                }
                 conn.execute(
                     "UPDATE attachments SET mode=?1,path=?2,md5=?3 WHERE key=?4",
                     params![
-                        if pdf.copied { "managed" } else { "linked" },
-                        pdf.path.to_string_lossy(),
+                        new_mode,
+                        dest.to_string_lossy(),
                         pdf.md5,
                         key
                     ],
@@ -964,7 +1139,7 @@ fn apply_pdfs(
                 (key.clone(), "existing")
             }
         } else {
-            conn.execute("INSERT INTO attachments(key,item_id,kind,mode,path,md5) VALUES(?1,?2,'pdf',?3,?4,?5)",params![pdf.key,item_id,if pdf.copied{"managed"}else{"linked"},pdf.path.to_string_lossy(),pdf.md5])?;
+            conn.execute("INSERT INTO attachments(key,item_id,kind,mode,path,md5) VALUES(?1,?2,'pdf',?3,?4,?5)",params![pdf.key,item_id,new_mode,pdf.path.to_string_lossy(),pdf.md5])?;
             (
                 pdf.key.clone(),
                 if pdf.copied { "copied" } else { "linked" },
@@ -1120,7 +1295,7 @@ fn apply_existing(
             scope(input, item.stable_id && att.stable_id),
             &child_id(&item.id, id),
         )?;
-        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attachments WHERE key=?1 AND item_id=?2 AND mode='managed' AND path=?3)",params![target_key,item_id,path.to_string_lossy()],|r|r.get(0))?;
+        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attachments WHERE key=?1 AND item_id=?2 AND mode IN ('managed','linked') AND path=?3)",params![target_key,item_id,path.to_string_lossy()],|r|r.get(0))?;
         if !valid || mapped.as_ref().is_none_or(|v| &v.0 != target_key) {
             results.push(AttachmentResult {
                 id: id.clone(),
@@ -1193,14 +1368,14 @@ pub fn execute(
             .any(|a| matches!(a, AttachmentPlan::Existing { .. }))
     });
     let managed = if has_existing {
-        if !std::fs::symlink_metadata(&storage)
-            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        {
-            return Err(CoreError::Conflict(
-                "事前確認した保存先が変更されました".into(),
-            ));
+        match saved_roots(&storage, approved.library_dir.as_deref())? {
+            Some(r) => Some(r),
+            None => {
+                return Err(CoreError::Conflict(
+                    "事前確認した保存先が変更されました".into(),
+                ))
+            }
         }
-        Some(AttachmentRoots::new(std::slice::from_ref(&storage))?)
     } else {
         None
     };
@@ -1273,6 +1448,26 @@ pub fn execute(
     )?;
     db.conn.execute("UPDATE import_runs SET state='interrupted',date_finished=datetime('now') WHERE state='running'",[])?;
     let mut warnings = cleanup(&mut db, &storage)?;
+    // コピーの書き先 = 今の置き場（実行のときに見直す）。置き場が使えなければ storage/ へ降格して、その事実を報告に書く
+    let mut notices = input.notices.clone();
+    let mut library = if approved.attachment_mode == AttachmentMode::Copy {
+        match crate::carrel_root::write_target(&db)? {
+            crate::carrel_root::Target::Library(lib) if library_writable(&lib) => Some(lib),
+            crate::carrel_root::Target::Library(lib) => {
+                notices.push(library_unwritable(&lib));
+                None
+            }
+            crate::carrel_root::Target::Unreachable { reason, .. } => {
+                notices.push(library_demoted(&reason));
+                None
+            }
+            crate::carrel_root::Target::Unset => None,
+        }
+    } else {
+        None
+    };
+    // 置き場の Library/（見えなくても設定から）= ここを指す行は、移行のコピーへ付け替えない
+    let root_library = crate::carrel_root::root(&db)?.map(|r| r.join("Library"));
     let existing_format: Option<String> = db
         .conn
         .query_row(
@@ -1303,7 +1498,7 @@ pub fn execute(
         total: input.items.len(),
         results: Vec::new(),
         warnings,
-        notices: input.notices.clone(),
+        notices,
         complete: false,
         fulltext_pending: 0,
     };
@@ -1376,7 +1571,34 @@ pub fn execute(
                             path,
                             fingerprint,
                         } => {
-                            let prepared = if approved.attachment_mode == AttachmentMode::Copy {
+                            let mut prepared = match (approved.attachment_mode, library.clone()) {
+                                (AttachmentMode::Copy, Some(lib)) => Some(copy_pdf_library(
+                                    &db,
+                                    &run,
+                                    roots,
+                                    &lib,
+                                    &item.csl,
+                                    id,
+                                    path,
+                                    fingerprint,
+                                    cancel,
+                                    &mut progress,
+                                    ordinal,
+                                    input.items.len(),
+                                )),
+                                _ => None,
+                            };
+                            // 実行の途中で置き場が見えなくなった・書けなくなった → これからの分は storage/ へ降格（この 1 件も storage/ へ）
+                            if let (Some(Err(CoreError::Io(e))), Some(lib)) = (&prepared, library.as_ref()) {
+                                if !lib.is_dir() || !library_writable(lib) || e.kind() == std::io::ErrorKind::PermissionDenied {
+                                    report.notices.push(if lib.is_dir() { library_unwritable(lib) } else { library_demoted(&format!("置き場のフォルダ（{}）が見えないため、", lib.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())) });
+                                    library = None;
+                                    prepared = None;
+                                }
+                            }
+                            let prepared = if let Some(p) = prepared {
+                                p
+                            } else if approved.attachment_mode == AttachmentMode::Copy {
                                 copy_pdf(
                                     &db,
                                     &run,
@@ -1407,6 +1629,7 @@ pub fn execute(
                                             sha256: fresh.sha256,
                                             md5: fresh.md5,
                                             copied: false,
+                                            library_copy: false,
                                             bytes: fresh.bytes,
                                             parent: None,
                                             identity: None,
@@ -1566,6 +1789,7 @@ pub fn execute(
                         )?;
                         apply_pdfs(
                             &tx,
+                            root_library.as_deref(),
                             input,
                             item,
                             id,
@@ -2327,7 +2551,7 @@ pub fn run_report(conn: &Connection, run: &str) -> Result<Option<Value>> {
         return Ok(None);
     }
     // 行・文献単位の結果・索引待ちを同じ時点で読む（開いている GUI の接続で読んでも途中の書込が混ざらない）
-    let tx = conn.unchecked_transaction()?;
+    let tx = conn.unchecked_transaction()?; // 読むだけのトランザクション（書かない）
     let Some(row) = tx
         .query_row(
             &format!("SELECT json_object({HISTORY_COLUMNS},'report',json(report_json)) FROM import_runs WHERE id=?1"),

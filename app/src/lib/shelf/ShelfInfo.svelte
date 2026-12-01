@@ -3,7 +3,7 @@
      本の読み手の右ペインの「情報」の切替（ShelfViewer / ShelfEpub = 情報 / 目次 / 検索を右ペイン 1 つで切り替える） */
   import { t } from "../i18n.svelte";
   import { openExternal, revealBook } from "./shelf.svelte";
-  import { fmtSize, type ShelfBookTab } from "./tree";
+  import { bookPlace, fmtSize, type ShelfBookTab } from "./tree";
 
   let { book }: { book: ShelfBookTab | null } = $props();
 
@@ -16,7 +16,7 @@
     <h2 class="sh-info-title">{b.title}</h2>
     <dl>
       <dt>{t("パス")}</dt>
-      <dd class="sh-info-path">{b.path}</dd>
+      <dd class="sh-info-path">{bookPlace(b.root, b.path)}</dd>
       <dt>{t("サイズ")}</dt>
       <dd>{fmtSize(b.size)}</dd>
       <dt>{t("更新日")}</dt>

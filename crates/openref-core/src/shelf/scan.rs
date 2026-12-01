@@ -23,6 +23,8 @@ pub struct ShelfBook {
     pub mtime: i64,
     /// 親フォルダ名（検索・検索結果の所属の表示に使う）
     pub folder: String,
+    /// 未ダウンロード（クラウドの同期フォルダの本で、中身が手元に無い = `st_flags` の SF_DATALESS）。走査の stat の値から（本を読まない）
+    pub dataless: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -63,6 +65,7 @@ struct RawPdf {
     path: PathBuf,
     size: u64,
     mtime: i64,
+    dataless: bool,
 }
 
 /// 列挙の 1 フォルダ（畳み込みの前）
@@ -79,8 +82,24 @@ impl RawDir {
 }
 
 /// 隠す名前（`.` 隠し・`_` 内部資産）
-fn hidden_name(name: &str) -> bool {
+pub(crate) fn hidden_name(name: &str) -> bool {
     name.starts_with('.') || name.starts_with('_')
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 試験用: 本の未ダウンロードの判定を差し替える（実物の SF_DATALESS は作れない = 真の側を押さえる）
+    pub(super) static DATALESS_OF: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 本の未ダウンロードの判定（走査の stat の値から = 本を読まない）
+fn book_dataless(path: &Path, m: &std::fs::Metadata) -> bool {
+    #[cfg(test)]
+    if let Some(v) = DATALESS_OF.with(|h| h.borrow().as_ref().map(|f| f(path))) {
+        return v;
+    }
+    let _ = path;
+    super::hydrate::dataless(m)
 }
 
 /// 本の拡張子（大小無視）。PDF と EPUB を同じに数える（並び・検索・最近開いた本・1 冊として表示の判定）
@@ -165,7 +184,7 @@ fn read_tree(dir: &Path, unreadable: &mut usize) -> std::io::Result<RawDir> {
             match entry.metadata() {
                 Ok(m) => {
                     let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-                    out.pdfs.push(RawPdf { path: entry.path(), size: m.len(), mtime });
+                    out.pdfs.push(RawPdf { path: entry.path(), size: m.len(), mtime, dataless: book_dataless(&entry.path(), &m) });
                 }
                 Err(_) => failed = true,
             }
@@ -192,7 +211,9 @@ fn tree_of_found(root: &Path, found: &Found) -> RawDir {
             cur = cur.dirs.entry((*d).to_string()).or_insert_with(|| RawDir::new(&path));
         }
         let path = cur.path.join(file);
-        cur.pdfs.push(RawPdf { path, size: e.size.max(0) as u64, mtime: e.mtime_ns / 1_000_000_000 });
+        // find の列挙は st_flags を持たない = 本だけ stat し直す（readdir が拒否されたときだけの道・stat は通る）
+        let dataless = std::fs::symlink_metadata(&path).map(|m| book_dataless(&path, &m)).unwrap_or(false);
+        cur.pdfs.push(RawPdf { path, size: e.size.max(0) as u64, mtime: e.mtime_ns / 1_000_000_000, dataless });
     }
     top
 }
@@ -213,6 +234,7 @@ fn fold(raw: RawDir, opts: &ScanOpts) -> Option<ShelfFolder> {
                 size: p.size,
                 mtime: p.mtime,
                 folder: name.clone(),
+                dataless: p.dataless,
             }
         })
         .collect();
@@ -574,5 +596,28 @@ mod tests {
         assert_eq!(m.len(), 2);
         let b = &f.books[0];
         assert_eq!(m[&b.id], (PathBuf::from(&b.path), b.mtime));
+    }
+
+    /// 走査の印: 判定が真の本だけ dataless（readdir の道と find の退路の両方）。本物の判定は手元のファイルを未ダウンロードと見ない
+    #[test]
+    fn dataless_flag_follows_the_judgement() {
+        let d = mktree("dataless");
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::write(d.join("a/cloud.pdf"), "%PDF-1.4").unwrap();
+        std::fs::write(d.join("a/local.pdf"), "%PDF-1.4").unwrap();
+        let flags = |s: &Scan| -> Vec<(String, bool)> {
+            let mut v: Vec<(String, bool)> = s.tree.children[0].books.iter().map(|b| (b.title.clone(), b.dataless)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(flags(&scan(&d, &plain()).unwrap()), vec![("cloud".into(), false), ("local".into(), false)]);
+        DATALESS_OF.with(|h| *h.borrow_mut() = Some(Box::new(|p: &Path| p.file_name().is_some_and(|n| n == "cloud.pdf"))));
+        assert_eq!(flags(&scan(&d, &plain()).unwrap()), vec![("cloud".into(), true), ("local".into(), false)]);
+        let found = find(&d);
+        let t = fold(tree_of_found(&d, &found), &plain()).unwrap();
+        let mut v: Vec<(String, bool)> = t.children[0].books.iter().map(|b| (b.title.clone(), b.dataless)).collect();
+        v.sort();
+        assert_eq!(v, vec![("cloud".into(), true), ("local".into(), false)], "find の退路");
+        DATALESS_OF.with(|h| *h.borrow_mut() = None);
     }
 }

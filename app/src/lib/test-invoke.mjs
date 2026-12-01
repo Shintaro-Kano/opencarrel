@@ -34,6 +34,11 @@ export const INVOKE_DEFAULTS = {
   // ライブラリ移行: job なし・履歴なし
   migration_status: () => null,
   migration_history: () => [],
+  // 置き場（OpenCarrel フォルダ・carrel_gui.rs）: 未設定・初回の案内は出さない（蔵書のある利用者の形）・候補なし
+  carrel_status: () => ({ root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: "managed", first_run: false }),
+  carrel_candidates: () => [],
+  // 既にある PDF をまとめる（窓を開くと様子を 1 回読む）: 走っていない
+  carrel_consolidate_status: () => ({ running: false, progress: null, report: null, error: null, unseen: false }),
   // Note・チャット: OFF
   // ワークスペースが未設定のときの形（enabled は常に true・root は null・status は error に未設定の文）
   wiki_settings: () => ({ enabled: true, root: null }),
@@ -76,6 +81,11 @@ export const INVOKE_DEFAULTS = {
   }),
   shelf_thumb: (a) => ({ path: `/thumbs/${a.id}.png` }),
   shelf_reveal: () => null,
+  // 取り寄せ（shelf_gui.rs の本の取り寄せの節）: 既定 = 手元にある本・何も取り寄せていない
+  shelf_pull_book: () => ({ dataless: false, size: 1, local: 1 }),
+  shelf_pull_close: () => null,
+  shelf_keep_local: () => null,
+  shelf_pull_status: () => ({ book: null, shelves: [] }),
   shelf_open_external: () => null,
 };
 
