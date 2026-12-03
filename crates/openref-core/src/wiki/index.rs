@@ -1,4 +1,4 @@
-//! 索引 `<app_dir>/wiki-index/<root の sha256 先頭 16>.sqlite`（ワークスペースごと = `index_path`。以前は
+//! 索引 `<app_dir>/wiki-index/<root の sha256 先頭 16>.sqlite`（ワークスペースごと = `index_path`。旧形式は
 //! `<app_dir>/wiki-index.sqlite` の 1 本 = `INDEX_FILE`）。`openref.sqlite` とは別ファイル・消しても再構築で戻るキャッシュ。
 //! 所有者は core: GUI・CLI・MCP のどの入口も同じ鮮度規則（`refresh_if_stale`）で更新する。
 //!

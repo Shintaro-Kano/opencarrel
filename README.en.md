@@ -12,12 +12,13 @@ OpenCarrel was called OpenRef until 4.0.0. Only the app name and the on-screen l
 
 ## What it does
 
-- Keeps your library on your Mac: bibliographic records (CSL-JSON), PDFs, highlights and notes, and a full-text index (with Japanese support) live in `~/Library/Application Support/OpenRef/`. No account, no telemetry.
+- Keeps your library on your Mac: bibliographic records (CSL-JSON), PDFs, highlights and notes, and a full-text index (with Japanese support) live in `~/Library/Application Support/OpenRef/`. No account, no telemetry. If you choose a storage location (an OpenCarrel folder) or turn on library sync, PDFs and change records are also written to that folder; OpenCarrel itself sends nothing to a cloud service.
 - Fills in bibliographic data from PubMed and Crossref (PMID, DOI, PDF drop, or one click in the Chrome extension) and flags retracted papers.
 - Reads and annotates PDFs in tabs (highlight, underline, comments).
 - Inserts citations and bibliographies in Microsoft Word from an **OpenRef** ribbon tab (bundled styles such as Vancouver, AMA and Radiology; other CSL styles can be added).
 - Lets Claude Code or Claude Desktop search and edit your library through the local MCP server `openref-mcp` (a backup is taken before the first write).
 - Note (a pages space with an optional Claude chat, off by default) and Shelf (a bookshelf for PDF and EPUB books).
+- Library sync (off by default; Settings › Library › Sync…): Macs that use the same OpenCarrel folder keep papers, folders, labels, annotations, notes and saved searches in step. Each Mac writes its changes inside the folder's `Library/_sync/`, and only PDFs inside that Library folder reach other Macs. A copy of the library is made before starting.
 
 ## Install
 

@@ -455,6 +455,98 @@ export interface ConsolidateReport {
 /** = carrel_gui::ConsolidateView */
 export interface ConsolidateView { running: boolean; progress: ConsolidateProgress | null; report: ConsolidateReport | null; error: string | null; unseen: boolean }
 
+/** 蔵書の同期（core dbsync）。件数は手元の表の数 */
+export type SyncCounts = { items: number; collections: number; tags: number; attachments: number; annotations: number; notes: number; searches: number };
+export type SyncDevice = { id: string; name: string; me: boolean; last_seq: number | null; read_by_me: number; updated_at: string | null; sleeping: boolean };
+export type SyncStatus = {
+  enabled: boolean;
+  sync_id: string | null;
+  reachable: boolean;
+  /** 止まっている・待っている理由（置き場が見えない等） */
+  stopped: string | null;
+  last_ok_at: string | null;
+  devices_visible: boolean;
+  devices: SyncDevice[];
+  held: number;
+  held_until: string | null;
+  /** 上書きされた変更（後で揃った行は数えない = 一覧の件数と同じ） */
+  conflicts: number;
+  /** 重複の候補の組の数（同じ DOI / PMID・ゴミ箱の中は除く） */
+  duplicates: number;
+  skipped: number;
+  quarantined: number;
+  stuck: number;
+  missing_pdfs: number;
+  outbox: number;
+  unpublished: number;
+  clock_ahead_ms: number;
+  tag_duplicates: string[];
+  /** 保留の行の出どころ（Mac の ID → [行の数, いちばん先の時刻]） */
+  held_by: Record<string, [number, string]>;
+  waiting: [string, string, string][];
+};
+/** 同期の窓の表示（置き場はフォルダ名から先だけ） */
+export type SyncView = { carrel: string | null; status: SyncStatus };
+export type SyncPreview = {
+  local: SyncCounts;
+  /** counted = 件数と組を数えられた（最新の pack・pack が無ければ log を上限まで） */
+  remote: { id: string; name: string; pack: number | null; counts: Record<string, number>; counted: boolean }[];
+  duplicates: { local_key: string; remote_key: string; by: string; value: string }[];
+  /** 置き場に既に _sync/ がある = 既にある蔵書に繋ぐ */
+  sync_exists: boolean;
+  /** 手元の添付のうち Library/ の外にある物（他の Mac には PDF が出ない）。置き場が見えなければ null */
+  outside_library: number | null;
+  /** 置き換えて繋ぐを選べない理由の符号（null = 選べる）: enabled / synced_before / no_other_mac / remote_unknown / no_library / no_backup */
+  replace_block: string | null;
+};
+export type SyncCycle = { outcome: "off" | "waiting" | "ok" | "error"; reason: string | null; applied: number; published: number; state: string };
+/** 重複の候補（core dbsync::lists） */
+export type SyncDupItem = { key: string; title: string; first_author: string | null; author_count: number; year: number | null; date_added: string; has_pdf: boolean };
+export type SyncDupGroup = { by: "doi" | "pmid"; value: string; items: SyncDupItem[] };
+/** 上書きされた変更の 1 行。label.kind = csl（name = CSL の鍵）/ field（name = 項目）/ tag・col（name = タグ・フォルダの名前）。
+    restore_blocked = 戻せない理由の符号（null = 戻せる） */
+export type SyncConflict = {
+  id: number;
+  kind: string;
+  key: string;
+  object: string;
+  item_key: string | null;
+  field: string;
+  label: { kind: "csl" | "field" | "tag" | "col"; name: string };
+  lost: unknown;
+  current: unknown;
+  device: string;
+  device_me: boolean;
+  at: string;
+  restore_blocked: string | null;
+};
+/** 止まった物（見るだけ）。reason / hint は符号 */
+export type SyncStoppedObj = { kind: string; key: string; name: string; reason: string; detail: string | null; lines: number | null; hint: string | null };
+export type SyncSkipRow = { device: string; device_me: boolean; file: string; line: number | null; reason: string; at: string };
+export type SyncSkipGroup = { reason: string; count: number; hint: string | null; rows: SyncSkipRow[] };
+export type SyncStopped = { quarantined: SyncStoppedObj[]; stuck: SyncStoppedObj[]; skipped: SyncSkipGroup[]; skipped_total: number };
+
+export const syncApi = {
+  status: () => invoke<SyncView>("dbsync_status"),
+  /** 始める前の下見（何も書かない） */
+  preview: () => invoke<SyncPreview>("dbsync_preview"),
+  /** 始める（画面が下見を見せて確かめてから）。backup = 始める前の蔵書の写しのファイル名 */
+  enable: () => invoke<{ backup: string | null }>("dbsync_enable"),
+  /** この Mac の蔵書を外して置き場の蔵書に置き換えて始める（画面が 2 段で確かめてから）。写し → 外す → 入 → 1 回取り込む。
+      reject = 外す前の失敗（何も変えていない）・stopped = 外した後で同期を始められなかった（蔵書は空・同期は切・run は null） */
+  enableReplace: () => invoke<{ backup: string | null; removed: SyncCounts; run: SyncCycle | null; stopped: string | null }>("dbsync_enable_replace"),
+  /** やめる（画面が確かめてから・置き場のファイルは消さない） */
+  disable: () => invoke<void>("dbsync_disable"),
+  runNow: () => invoke<SyncCycle>("dbsync_run_now"),
+  duplicates: () => invoke<SyncDupGroup[]>("dbsync_duplicates"),
+  conflicts: () => invoke<SyncConflict[]>("dbsync_conflicts"),
+  /** 負けた値に戻す（core がその項目を普段書く口で書く = 普通の編集として相手に届く） */
+  restoreConflict: (id: number) => invoke<void>("dbsync_restore_conflict", { id }),
+  /** 片付ける（ids = null は全部。記録を消すだけ） */
+  dismissConflicts: (ids: number[] | null) => invoke<number>("dbsync_dismiss_conflicts", { ids }),
+  stopped: () => invoke<SyncStopped>("dbsync_stopped"),
+};
+
 export const carrelApi = {
   status: () => invoke<CarrelStatus>("carrel_status"),
   candidates: () => invoke<CarrelCandidate[]>("carrel_candidates"),

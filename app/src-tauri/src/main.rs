@@ -12,6 +12,7 @@ use wiki_asset::*;
 use wiki_chat_gui::*;
 use wiki_gui::*;
 mod carrel_gui;
+mod dbsync_gui;
 mod migration;
 mod shelf_gui;
 mod wiki_chat;
@@ -1161,6 +1162,74 @@ async fn open_external(url: String) -> Result<(), String> {
     blocking(move || open_with_default_app(&url)).await
 }
 
+// ── 蔵書の同期（core dbsync・包みは dbsync_gui.rs）。入 / 切は GUI と CLI（openref dbsync）だけ ──
+
+/// 同期の窓の様子（置き場はフォルダ名から先だけ）
+#[tauri::command]
+async fn dbsync_status(app: tauri::AppHandle) -> Result<dbsync_gui::View, String> {
+    blocking(move || dbsync_gui::status(&app.state::<AppState>().db)).await
+}
+
+/// 始める前の下見（手元と置き場の各 Mac の件数・同じ DOI / PMID の組・Library/ の外の添付の数）
+#[tauri::command]
+async fn dbsync_preview(app: tauri::AppHandle) -> Result<openref_core::dbsync::Preview, String> {
+    blocking(move || dbsync_gui::preview(&app.state::<AppState>().db)).await
+}
+
+/// 同期を始める（画面が下見を見せて確かめてから呼ぶ・前に DB の写し）
+#[tauri::command]
+async fn dbsync_enable(app: tauri::AppHandle) -> Result<dbsync_gui::Enabled, String> {
+    blocking(move || dbsync_gui::enable(&app.state::<AppState>().db)).await
+}
+
+/// この Mac の蔵書を置き場の蔵書に置き換えて同期を始める（画面が 2 段で確かめてから呼ぶ・前に DB の写し・PDF のファイルは消さない）
+#[tauri::command]
+async fn dbsync_enable_replace(app: tauri::AppHandle) -> Result<dbsync_gui::Replaced, String> {
+    blocking(move || dbsync_gui::enable_replace(&app.state::<AppState>().db)).await
+}
+
+/// 同期をやめる（画面が確かめてから呼ぶ・置き場のファイルは消さない）
+#[tauri::command]
+async fn dbsync_disable(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || dbsync_gui::disable(&app.state::<AppState>().db)).await
+}
+
+/// 今すぐ 1 回回す（自分の接続で・裏のスレッド）
+#[tauri::command]
+async fn dbsync_run_now(app: tauri::AppHandle) -> Result<openref_core::dbsync::cycle::CycleReport, String> {
+    blocking(move || dbsync_gui::run_now(&app.state::<AppState>().db)).await
+}
+
+/// 重複の候補（同じ DOI / PMID の文献の組。自動では統合しない = 画面は片方をゴミ箱へ移す既存の操作だけ）
+#[tauri::command]
+async fn dbsync_duplicates(app: tauri::AppHandle) -> Result<Vec<openref_core::dbsync::DupGroup>, String> {
+    blocking(move || dbsync_gui::duplicates(&app.state::<AppState>().db)).await
+}
+
+/// 上書きされた変更の一覧
+#[tauri::command]
+async fn dbsync_conflicts(app: tauri::AppHandle) -> Result<Vec<openref_core::dbsync::ConflictRow>, String> {
+    blocking(move || dbsync_gui::conflicts(&app.state::<AppState>().db)).await
+}
+
+/// 上書きされた変更の負けた値に戻す（その項目を普段書く口で書く）
+#[tauri::command]
+async fn dbsync_restore_conflict(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+    blocking(move || dbsync_gui::restore_conflict(&app.state::<AppState>().db, id)).await
+}
+
+/// 上書きされた変更を片付ける（ids = null は全部。行を消すだけ）
+#[tauri::command]
+async fn dbsync_dismiss_conflicts(app: tauri::AppHandle, ids: Option<Vec<i64>>) -> Result<usize, String> {
+    blocking(move || dbsync_gui::dismiss_conflicts(&app.state::<AppState>().db, ids)).await
+}
+
+/// 止まった物（隔離・表に書けない物・飛ばした行。見るだけ）
+#[tauri::command]
+async fn dbsync_stopped(app: tauri::AppHandle) -> Result<openref_core::dbsync::Stopped, String> {
+    blocking(move || dbsync_gui::stopped(&app.state::<AppState>().db)).await
+}
+
 /// メニューの題名「Settings」「Language」（サブメニューの id = 文言を MENU_TEXT から取る = 日本語の表示では「設定」「言語」）。
 /// Edit / View / Window の題名と中の定義済みの項目も MENU_TEXT から取る（英語の表示 = muda の既定の字）
 const SETTINGS_MENU_ID: &str = "settings_menu";
@@ -1182,6 +1251,9 @@ const PDF_REVEAL_STORAGE_ID: &str = "pdf_reveal_storage";
 /// Settings › Library › 置き場（OpenCarrel フォルダ）…（MenuItem）。webview へ "carrel-open" を emit し、App が CarrelModal を開く
 const CARREL_OPEN_ID: &str = "carrel_open";
 const CARREL_OPEN_EVENT: &str = "carrel-open";
+/// Settings › Library › 同期…（MenuItem）。webview へ "dbsync-open" を emit し、App が SyncModal を開く
+const DBSYNC_OPEN_ID: &str = "dbsync_open";
+const DBSYNC_OPEN_EVENT: &str = "dbsync-open";
 /// Settings › Library › 他の文献管理ソフトから移行…（MenuItem）。webview へ "migration-open" を emit し、App が MigrationModal を開く
 /// （参照エディタ・モーダル・PDF 取込の間は開かない = state.svelte.ts の openMigration）
 const MIGRATION_OPEN_ID: &str = "migration_open";
@@ -1227,6 +1299,7 @@ const MENU_TEXT: &[(&str, &str, &str)] = &[
     (LANG_EN_ID, "English", "English"),
     (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
     (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
+    (DBSYNC_OPEN_ID, "同期…", "Sync…"),
     // macOS の定義済みの項目とメニューの題名。ja = macOS の標準の日本語の表記（Finder ほか）・en = muda 0.19.3 が text 無しで出す字
     // （predefined.rs の text() から & を除いた物・About / Hide はアプリ名 = 配布の .app の名 OpenCarrel）。英語で起動したときは text を渡さない
     // = muda の既定の字のまま（build_node）。押したときの働き（selector）とショートカットは種類で決まり、文言では変わらない
@@ -1415,6 +1488,7 @@ fn menu_spec(init: &MenuInit) -> Vec<Node> {
                             ],
                         },
                         item(CARREL_OPEN_ID),
+                        item(DBSYNC_OPEN_ID),
                         item(PDF_MIGRATE_DRIVE_ID),
                         item(PDF_REVEAL_STORAGE_ID),
                         Sep,
@@ -1775,6 +1849,11 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
         CARREL_OPEN_ID => {
             if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
                 eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
+            }
+        }
+        DBSYNC_OPEN_ID => {
+            if let Err(e) = app.emit(DBSYNC_OPEN_EVENT, ()) {
+                eprintln!("openref-app: dbsync-open を webview へ送れません: {e}");
             }
         }
         // 画面を開くのは webview（App の listen → openMigration）。開けない間（エディタ・モーダル・取込）は何もしない
@@ -3004,6 +3083,8 @@ fn main() {
             // 本棚: 表紙の置き場を asset scope へ（root は開いたとき）
             let h = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || shelf_startup(&h));
+            // 蔵書の同期: 開いている間は周期で回す（起動時にすぐ 1 回・自分の接続・切なら DB を 1 回読むだけ）
+            dbsync_gui::start(&app.state::<AppState>().db);
             Ok(())
         })
         .manage(AppState {
@@ -3149,7 +3230,18 @@ fn main() {
             carrel_consolidate_status,
             carrel_consolidate_cancel,
             carrel_consolidate_reveal,
-            carrel_consolidate_reveal_ledger
+            carrel_consolidate_reveal_ledger,
+            dbsync_status,
+            dbsync_preview,
+            dbsync_enable,
+            dbsync_enable_replace,
+            dbsync_disable,
+            dbsync_run_now,
+            dbsync_duplicates,
+            dbsync_conflicts,
+            dbsync_restore_conflict,
+            dbsync_dismiss_conflicts,
+            dbsync_stopped
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 起動に失敗しました")
@@ -3165,6 +3257,8 @@ fn main() {
                 event: tauri::WindowEvent::CloseRequested { api, .. },
                 ..
             } => wiki_exit_event(app, ExitKind::Close(label), || api.prevent_close()),
+            // 前面に戻ったら同期を早めに 1 回（前の周期から間を空ける = 切り替えを繰り返しても回りすぎない）
+            tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::Focused(true), .. } => dbsync_gui::wake(),
             // チャットの子プロセスを残さない（⌘Q・窓の × は保留の後にここへ来る・Dock の終了・ログアウトは直接ここへ来る）
             tauri::RunEvent::Exit => {
                 if let Some(c) = app.try_state::<wiki_chat::Chat>() {
@@ -3260,6 +3354,17 @@ mod parity {
         ("carrel_consolidate_cancel", "GUI のまとめるを止める（画面の段取り）"),
         ("carrel_consolidate_reveal_ledger", "Finder で開く = ホストの open -R（控えは <app_dir>/consolidate-ledger.jsonl）"),
         ("carrel_consolidate_reveal", "Finder で開く = ホストの open（元の置き場は sql の attachments の path で読める）"),
+        ("dbsync_status", "同期の窓の表示用。agent は CLI の openref dbsync status か sql の sync_state で読む"),
+        ("dbsync_preview", "同期を始める前に利用者へ見せる下見（CLI は openref dbsync enable が始めた後に同じ件数を出す）。始めるのは利用者"),
+        ("dbsync_enable", "同期を始めるのは利用者が GUI か CLI（openref dbsync enable）で下見を見てから（蔵書が他の Mac と混ざる = agent から始めない）"),
+        ("dbsync_enable_replace", "この Mac の蔵書を外して置き場の蔵書に置き換えるのは利用者が GUI か CLI（openref dbsync enable --replace）で確かめてから（蔵書の行を外す = agent から始めない）"),
+        ("dbsync_disable", "同期をやめるのは利用者が GUI か CLI（openref dbsync disable）で確かめてから"),
+        ("dbsync_run_now", "今すぐ同期（画面の段取り）。常駐が周期で回す・CLI は openref dbsync run"),
+        ("dbsync_duplicates", "同期の窓の重複の候補（画面の表示用）。agent は sql で items の doi / pmid を引ける・統合はしない"),
+        ("dbsync_conflicts", "同期の窓の上書きされた変更（画面の表示用）。agent は sql の sync_conflict で読む"),
+        ("dbsync_restore_conflict", "負けた値に戻すのは利用者が同期の窓で選んでから（戻す書き込みは登録表の既存の編集と同じ口）"),
+        ("dbsync_dismiss_conflicts", "上書きされた変更を片付けるのは利用者が同期の窓で（記録を消すだけ）"),
+        ("dbsync_stopped", "同期の窓の止まった物（画面の表示用）。agent は sql の sync_quarantine / sync_obj / sync_skipped で読む"),
     ];
 
     fn tauri_commands() -> Vec<String> {
@@ -3474,6 +3579,7 @@ mod menu {
         (LANG_EN_ID, "English", "English"),
         (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
         (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
+        (DBSYNC_OPEN_ID, "同期…", "Sync…"),
         (EDIT_MENU_ID, "編集", "Edit"),
         (VIEW_MENU_ID, "表示", "View"),
         (tauri::menu::WINDOW_SUBMENU_ID, "ウインドウ", "Window"),
@@ -3692,6 +3798,7 @@ mod menu {
       [x] pdf_storage_managed
       [ ] pdf_storage_drive
     carrel_open
+    dbsync_open
     pdf_migrate_drive
     pdf_reveal_storage
     —

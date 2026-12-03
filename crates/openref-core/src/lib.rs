@@ -7,6 +7,7 @@ pub mod collections;
 pub mod commands;
 pub mod consolidate;
 pub mod datadir;
+pub mod dbsync;
 pub mod db;
 pub mod drive_layout;
 pub mod edit;

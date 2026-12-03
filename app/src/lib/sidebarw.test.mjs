@@ -28,7 +28,7 @@
       main の --sb-w を 230 → 420 → 180 → 230 と変え、詳細ペインあり / なし（main.lib-nodetail・aside.detail を外す）で測る
    4) あるべき位置（窓 1280・ヘッダーの下）: 左バー（nav.ls-nav / nav.wk-sidebar）の右端 = .list の左端 = 列の幅（180 / 230 / 420）・行の .cb の左端 = .list の左端 + 32.5・
       全選択（.lb-checkbtn .cb）= .list の左端 + 33・.sbw-grip の左端 = 列の幅 − 1・高さ = main の高さ
-      直す前の CSS は、どの幅でも LIBRARY の左バーの右端 = 239（pdf.js の --sidebar-width）だった。
+      LIBRARY の左バーの右端は pdf.js の --sidebar-width（239）に引きずられず、列の幅に従う。
       外形: 3 つとも border-radius 8px・box-shadow = --side-shadow・4 辺とも 1px solid var(--border)・background var(--panel)・
       padding 8px 6px・position relative（ライト / ダークとも・本棚の幅 = 列の 230 = はみ出しなし） */
 import assert from "node:assert/strict";

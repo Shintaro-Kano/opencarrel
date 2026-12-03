@@ -113,7 +113,7 @@ check("lint rejects a command built in a variable", "ShQ" in lint_error([shell_m
 check("lint rejects popen outside RunShell", "popen" in lint_error([shell_mod('out = popen(p, "r")')]))
 check("lint rejects MacScript / AppleScriptTask / Shell",
       all("MacScript" in lint_error([shell_mod(l)]) for l in ("out = MacScript(p)", 'out = AppleScriptTask("a", "b", p)', "code = Shell(p)")))
-# 対照: 今の ORIpc は通る・直す前の形（値を '…' で包んで素で埋める）に戻した写しは止まる
+# 対照: 今の ORIpc は通る・値を '…' で包んで素で埋める形にした写しは止まる
 ipc_src = open(os.path.join(ROOT, "word", "dotm", "ORIpc.bas"), encoding="utf-8").read()
 check("lint passes the current ORIpc (control)", lint_error([("ORIpc", B.preprocess("ORIpc.bas", ipc_src, B.Strings()))]) == "")
 old_ipc = ipc_src.replace("\" & ShQ(BaseUrl() & path) & \"", "'\" & BaseUrl() & path & \"'", 1)

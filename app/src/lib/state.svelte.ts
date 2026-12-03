@@ -171,7 +171,8 @@ export const app = $state({
     | "deleteFolder"
     | "manageFolders"
     | "migration"
-    | "carrel",
+    | "carrel"
+    | "sync",
   /** 置き場の窓（modal === "carrel"）を新しい利用者の最初の 1 回として開いたか（「後で」を出す・覆いの押しで閉じない） */
   carrelFirstRun: false,
   /** フォルダのモーダルの対象（Rename / Delete = id、New folder = parentId（null = root）） */
@@ -549,6 +550,29 @@ export function openCarrel(firstRun = false): boolean {
 export function closeCarrel() {
   if (app.modal === "carrel") app.modal = null;
   app.carrelFirstRun = false;
+}
+
+/** 同期の窓を開く前に焦点のあった要素（窓を閉じたら戻す） */
+let syncReturn: HTMLElement | null = null;
+export function takeSyncReturn(): HTMLElement | null {
+  const r = syncReturn;
+  syncReturn = null;
+  return r;
+}
+
+/** 蔵書の同期の窓を開く（Rust の event "dbsync-open"）。開けない間（覆いの下）は何もしない = 戻り値 false */
+export function openSync(): boolean {
+  if (covered()) return false;
+  app.newMenu = false;
+  const a = document.activeElement;
+  syncReturn = a instanceof HTMLElement && a !== document.body ? a : null;
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  app.modal = "sync";
+  return true;
+}
+
+export function closeSync() {
+  if (app.modal === "sync") app.modal = null;
 }
 
 /** 起動時: 新しい利用者（蔵書が空・置き場も pdf_write_mode も未設定）なら置き場の窓を最初の 1 回として開く。読めなければ何もしない */

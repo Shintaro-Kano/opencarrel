@@ -716,7 +716,7 @@ mod tests {
         assert!(!s.contains("CREATE TABLE 'items_fts_data'") && !s.contains("CREATE TABLE \"items_fts_data\""));
         assert!(s.contains(SCHEMA_NOTES) && s.contains(RESTORE_TEXT));
         assert!(s.contains("`search_library`") && s.contains("`create_collection_in`"));
-        assert!(s.contains("user_version` 10") && s.contains("pre-agent-"));
+        assert!(s.contains(&format!("user_version` {}", openref_core::db::SCHEMA_VERSION)) && s.contains("pre-agent-"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -774,7 +774,7 @@ mod tests {
         let q = |s: &Server, q: &str| -> i64 { s.db.conn.query_row(q, [], |r| r.get(0)).unwrap() };
         assert_eq!(q(&srv, "SELECT count(*) FROM items"), 1);
         assert_eq!(q(&srv, "SELECT count(*) FROM tags"), 0);
-        assert_eq!(q(&srv, "PRAGMA user_version"), 10);
+        assert_eq!(q(&srv, "PRAGMA user_version"), openref_core::db::SCHEMA_VERSION);
         assert_eq!(q(&srv, "SELECT starred FROM items"), 0);
         // 書込のコマンドでないので スナップショットも作らない
         assert!(!dir.join("backup").exists());

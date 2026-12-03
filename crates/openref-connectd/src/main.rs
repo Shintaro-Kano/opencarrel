@@ -8,6 +8,7 @@
 
 #[cfg(test)]
 mod capture_contract;
+mod dbsync_loop;
 mod guard;
 mod jsc;
 mod word;
@@ -75,6 +76,8 @@ async fn main() {
     let st = Arc::new(St {
         db: Mutex::new(db),
     });
+    // 蔵書の同期（別の接続・別の糸。切の間は DB を 1 回読むだけ）
+    dbsync_loop::start(db_path.clone());
 
     // 検証用: OPENREF_CONNECTD_PORT / OPENREF_WORD_PORT で待受ポートを変えられる（既定 23119 / 23120）。
     // 稼働中のデーモンを止めずに scratch DB で新しいビルドを試すためのもの（拡張・Word は既定ポート固定）
@@ -124,6 +127,7 @@ fn connector_router(st: Arc<St>, port: u16) -> Router {
         .route("/capture/fetch-oa", post(capture_fetch_oa))
         .route("/capture/pdf", post(capture_pdf))
         .fallback(fallback)
+        .layer(axum::middleware::from_fn(dbsync_loop::wake_after_write))
         .layer(DefaultBodyLimit::max(CONNECTOR_BODY_LIMIT))
         .with_state(st)
         .layer(axum::middleware::from_fn_with_state(guard::Guard::capture(port), guard::layer))

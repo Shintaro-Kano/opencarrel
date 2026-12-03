@@ -563,7 +563,7 @@ fn schema_upgrade_saves_v9_snapshot_and_backup_failure_leaves_v9_intact() {
         db.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        openref_core::db::SCHEMA_VERSION
     );
     drop(db);
     let backup = std::fs::read_dir(f.db.parent().unwrap().join("backup"))

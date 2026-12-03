@@ -227,8 +227,247 @@ fn backfill_journal_keys_v6(conn: &rusqlite::Connection) -> Result<()> {
 
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11,
 ];
+
+/// v11: 蔵書の同期（`dbsync`）の控えと、蔵書の表のトリガー。トリガーは同期が入（`sync_gate.enabled = 1`）で、取り込みの印
+/// （`applying`）が立っていないときだけ outbox に「変わったかもしれない物」（種類と key）を積む = 切の間は 1 行も積まない。
+/// 中間表は親の item の key を引いて積む。既にある表は作り直さない（`IF NOT EXISTS`）
+const SCHEMA_V11: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_gate (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled  INTEGER NOT NULL DEFAULT 0,
+  applying INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO sync_gate (id, enabled, applying) VALUES (1, 0, 0);
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind   TEXT NOT NULL,
+  key    TEXT NOT NULL,
+  at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  enable INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  sync_id        TEXT,
+  incarnation    TEXT,
+  hlc            TEXT NOT NULL DEFAULT '0000000000000000',
+  next_seq       INTEGER NOT NULL DEFAULT 1,
+  published_seq  INTEGER NOT NULL DEFAULT 0,
+  pack_seq       INTEGER NOT NULL DEFAULT 0,
+  pending_pack   INTEGER NOT NULL DEFAULT 0,
+  last_ok_at     TEXT,
+  dev_written    TEXT,
+  dev_written_at TEXT,
+  stopped        TEXT,
+  app_version    TEXT
+);
+INSERT OR IGNORE INTO sync_state (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS sync_obj (
+  kind        TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  creator     TEXT,
+  born        TEXT,
+  tomb_clock  TEXT,
+  tomb_device TEXT,
+  local       INTEGER NOT NULL DEFAULT 0,
+  stuck       INTEGER NOT NULL DEFAULT 0,
+  stuck_row   TEXT,
+  PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_field (
+  kind   TEXT NOT NULL,
+  key    TEXT NOT NULL,
+  field  TEXT NOT NULL,
+  value  TEXT NOT NULL CHECK (json_valid(value)),
+  clock  TEXT NOT NULL,
+  device TEXT NOT NULL,
+  prev   TEXT,
+  PRIMARY KEY (kind, key, field)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sync_field_ref ON sync_field(field, value);
+CREATE TABLE IF NOT EXISTS sync_out (
+  seq  INTEGER NOT NULL,
+  line INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  PRIMARY KEY (seq, line)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_read (
+  device  TEXT PRIMARY KEY,
+  seq     INTEGER NOT NULL DEFAULT 0,
+  retired INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sync_wait (
+  device TEXT PRIMARY KEY,
+  file   TEXT NOT NULL,
+  since  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_badfile (
+  path  TEXT PRIMARY KEY,
+  size  INTEGER NOT NULL,
+  mtime INTEGER NOT NULL,
+  why   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_held (
+  id     INTEGER PRIMARY KEY,
+  clock  TEXT NOT NULL,
+  body   TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS sync_conflict (
+  id          INTEGER PRIMARY KEY,
+  kind        TEXT NOT NULL,
+  key         TEXT NOT NULL,
+  field       TEXT NOT NULL,
+  lost_value  TEXT NOT NULL,
+  lost_clock  TEXT NOT NULL,
+  lost_device TEXT NOT NULL,
+  won_clock   TEXT NOT NULL,
+  won_device  TEXT NOT NULL,
+  at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS sync_skipped (
+  id     INTEGER PRIMARY KEY,
+  device TEXT NOT NULL,
+  file   TEXT NOT NULL,
+  line   INTEGER,
+  reason TEXT NOT NULL,
+  head   TEXT,
+  raw    TEXT,
+  raw_sha TEXT,
+  at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_skipped_raw ON sync_skipped(raw_sha) WHERE raw_sha IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_skipped_at ON sync_skipped(device, file, line, reason);
+CREATE TABLE IF NOT EXISTS sync_quarantine (
+  id      INTEGER PRIMARY KEY,
+  kind    TEXT NOT NULL,
+  key     TEXT NOT NULL,
+  creator TEXT NOT NULL,
+  body    TEXT NOT NULL UNIQUE,
+  at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_quarantine_key ON sync_quarantine(kind, key);
+CREATE TRIGGER IF NOT EXISTS sync_items_ai AFTER INSERT ON items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('item', new.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_items_au AFTER UPDATE ON items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('item', new.key);
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', old.key WHERE old.key IS NOT new.key;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_items_ad AFTER DELETE ON items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('item', old.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collections_ai AFTER INSERT ON collections WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('collection', new.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collections_au AFTER UPDATE ON collections WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('collection', new.key);
+  INSERT INTO sync_outbox (kind, key) SELECT 'collection', old.key WHERE old.key IS NOT new.key;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collections_ad AFTER DELETE ON collections WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('collection', old.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_attachments_ai AFTER INSERT ON attachments WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('attachment', new.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_attachments_au AFTER UPDATE ON attachments WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('attachment', new.key);
+  INSERT INTO sync_outbox (kind, key) SELECT 'attachment', old.key WHERE old.key IS NOT new.key;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_attachments_ad AFTER DELETE ON attachments WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('attachment', old.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_annotations_ai AFTER INSERT ON annotations WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('annotation', new.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_annotations_au AFTER UPDATE ON annotations WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('annotation', new.key);
+  INSERT INTO sync_outbox (kind, key) SELECT 'annotation', old.key WHERE old.key IS NOT new.key;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_annotations_ad AFTER DELETE ON annotations WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('annotation', old.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_notes_ai AFTER INSERT ON notes WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('note', new.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_notes_au AFTER UPDATE ON notes WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('note', new.key);
+  INSERT INTO sync_outbox (kind, key) SELECT 'note', old.key WHERE old.key IS NOT new.key;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_notes_ad AFTER DELETE ON notes WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('note', old.key);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collection_items_ai AFTER INSERT ON collection_items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = new.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collection_items_au AFTER UPDATE ON collection_items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = new.item_id;
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = old.item_id AND old.item_id IS NOT new.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_collection_items_ad AFTER DELETE ON collection_items WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = old.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_item_tags_ai AFTER INSERT ON item_tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = new.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_item_tags_au AFTER UPDATE ON item_tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = new.item_id;
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = old.item_id AND old.item_id IS NOT new.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_item_tags_ad AFTER DELETE ON item_tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) SELECT 'item', key FROM items WHERE id = old.item_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_tags_ai AFTER INSERT ON tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('tag', new.name);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_tags_au AFTER UPDATE ON tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('tag', new.name);
+  INSERT INTO sync_outbox (kind, key) SELECT 'tag', old.name WHERE old.name IS NOT new.name;
+  INSERT INTO sync_outbox (kind, key)
+    SELECT 'item', i.key FROM item_tags it JOIN items i ON i.id = it.item_id
+    WHERE it.tag_id = new.id AND old.name IS NOT new.name;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_tags_ad AFTER DELETE ON tags WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('tag', old.name);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_saved_searches_ai AFTER INSERT ON saved_searches WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('search', new.name);
+END;
+CREATE TRIGGER IF NOT EXISTS sync_saved_searches_au AFTER UPDATE ON saved_searches WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('search', new.name);
+  INSERT INTO sync_outbox (kind, key) SELECT 'search', old.name WHERE old.name IS NOT new.name;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_saved_searches_ad AFTER DELETE ON saved_searches WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_gate)
+BEGIN
+  INSERT INTO sync_outbox (kind, key) VALUES ('search', old.name);
+END;
+"#;
 
 /// Import provenance stays outside CSL/FTS. Target keys deliberately have no FK:
 /// a purged target leaves a tombstone, preventing accidental resurrection.
@@ -588,7 +827,7 @@ mod tests {
         assert!(!cols(&conn).iter().any(|c| c == "doi_check"), "v8 には無い列");
         let db = Db::init(conn, None).unwrap();
         let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, SCHEMA_VERSION);
         let c = cols(&db.conn);
         assert!(c.iter().any(|x| x == "doi_check"));
         for keep in ["id", "key", "item_id", "kind", "mode", "path", "md5", "page_count", "edition", "date_added"] {
@@ -612,6 +851,111 @@ mod tests {
             .query_row("SELECT doi_check FROM attachments WHERE key = 'A1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mark, None);
+    }
+
+
+    /// v10 の DB（旧バイナリの形）から開くと v11 で同期の表とトリガーが増え、同期は切・何も積まない・蔵書の行はそのまま
+    #[test]
+    fn migration_v10_to_v11_adds_sync_tables_off() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for sql in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        conn.execute("INSERT INTO items (key, csl) VALUES ('K1', '{\"title\":\"t\"}')", []).unwrap();
+        let db = Db::init(conn, None).unwrap();
+        let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 11);
+        let (en, ap): (i64, i64) = db.conn.query_row("SELECT enabled, applying FROM sync_gate", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((en, ap), (0, 0));
+        db.conn.execute("UPDATE items SET starred = 1 WHERE key = 'K1'", []).unwrap();
+        db.conn.execute("INSERT INTO tags (name) VALUES ('x')", []).unwrap();
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "同期が切の間は積まない");
+        let title: String = db.conn.query_row("SELECT title FROM items WHERE key = 'K1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, "t");
+        // 入にすると積む・取り込みの印が立つと積まない
+        db.conn.execute("UPDATE sync_gate SET enabled = 1", []).unwrap();
+        db.conn.execute("UPDATE items SET starred = 0 WHERE key = 'K1'", []).unwrap();
+        db.conn.execute("UPDATE sync_gate SET applying = 1", []).unwrap();
+        db.conn.execute("UPDATE items SET starred = 1 WHERE key = 'K1'", []).unwrap();
+        let rows: Vec<(String, String)> = db
+            .conn
+            .prepare("SELECT kind, key FROM sync_outbox ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows, vec![("item".to_string(), "K1".to_string())]);
+        let idx: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_sync_skipped_raw', 'idx_sync_skipped_at')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(idx, 2, "飛ばした行の重複の検査の索引");
+        // 重複の検査の 2 つ（場所・字の sha256）が、どちらも表を走査しない（値は実際と同じく束ねて渡す）
+        for (what, sql) in [
+            ("場所", "SELECT 1 FROM sync_skipped WHERE device = ?1 AND file = ?2 AND line IS ?3 AND reason = ?4"),
+            ("字の sha256", "SELECT 1 FROM sync_skipped WHERE raw_sha = ?1"),
+        ] {
+            let mut st = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let n = st.parameter_count();
+            let args: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let plan: Vec<String> = st
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(plan.iter().all(|p| !p.starts_with("SCAN")), "重複の検査（{what}）が表を走査する: {plan:?}");
+            assert!(plan.iter().any(|p| p.contains("idx_sync_skipped")), "重複の検査（{what}）が索引を使わない: {plan:?}");
+        }
+    }
+
+    /// 最新の版の DB で、同期する表の全部に AFTER INSERT / UPDATE / DELETE のトリガーがある（表を作り直して黙って消えない）
+    #[test]
+    fn sync_triggers_cover_every_synced_table() {
+        let db = Db::open_in_memory().unwrap();
+        for t in crate::dbsync::SYNCED_TABLES {
+            for ev in ["INSERT", "UPDATE", "DELETE"] {
+                let n: i64 = db
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1
+                         AND sql LIKE '%AFTER ' || ?2 || ' ON%' AND sql LIKE '%INTO sync_outbox%'",
+                        [t, ev],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(n >= 1, "{t} に AFTER {ev} の同期のトリガーが無い");
+            }
+        }
+    }
+
+    /// 外部キーの連鎖で消える子の行もトリガーが走る（item を消すと所属・添付・注釈・ノートが積まれる）
+    #[test]
+    fn cascade_delete_fires_child_triggers() {
+        let db = Db::open_in_memory().unwrap();
+        let c = &db.conn;
+        c.execute_batch(
+            "INSERT INTO items (key, csl) VALUES ('I1', '{}');
+             INSERT INTO attachments (key, item_id, mode, path) VALUES ('A1', 1, 'linked', '/x.pdf');
+             INSERT INTO annotations (key, attachment_id, author, kind) VALUES ('N1', 1, 'me', 'note');
+             INSERT INTO notes (key, item_id, author, content_md) VALUES ('M1', 1, 'me', 'x');
+             UPDATE sync_gate SET enabled = 1;
+             DELETE FROM items WHERE key = 'I1';",
+        )
+        .unwrap();
+        let mut got: Vec<String> = c
+            .prepare("SELECT kind || ':' || key FROM sync_outbox")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, vec!["annotation:N1", "attachment:A1", "item:I1", "note:M1"]);
     }
 
     fn tmp_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {

@@ -14,6 +14,7 @@
   import ImportModal from "./lib/ImportModal.svelte";
   import MigrationModal from "./lib/MigrationModal.svelte";
   import CarrelModal from "./lib/CarrelModal.svelte";
+  import SyncModal from "./lib/SyncModal.svelte";
   import PurgeModal from "./lib/PurgeModal.svelte";
   import StyleModal from "./lib/StyleModal.svelte";
   import LabelBadge from "./lib/LabelBadge.svelte";
@@ -70,6 +71,7 @@
     openEditorNew,
     openMigration,
     openCarrel,
+    openSync,
     maybeOpenCarrelFirstRun,
     openTabInMode,
     pollDataVersion,
@@ -331,6 +333,14 @@
         sh.menu = null;
       }
     }).then((fn) => (unlistenCarrel = fn));
+    // Settings › Library › 同期…（Rust の "dbsync-open"）
+    let unlistenSync: (() => void) | undefined;
+    listen("dbsync-open", () => {
+      if (openSync()) {
+        wk.menu = null;
+        sh.menu = null;
+      }
+    }).then((fn) => (unlistenSync = fn));
     void maybeOpenCarrelFirstRun();
     let unlisten: (() => void) | undefined;
     const stopWiki = initWiki();
@@ -388,6 +398,7 @@
       unlistenMenuToast?.();
       unlistenMigration?.();
       unlistenCarrel?.();
+      unlistenSync?.();
     };
   });
 </script>
@@ -527,6 +538,7 @@
   <ImportModal />
   <MigrationModal />
   <CarrelModal />
+  <SyncModal />
   <PurgeModal />
   <StyleModal />
   {#if app.editorOpen}<ReferenceEditor />{/if}

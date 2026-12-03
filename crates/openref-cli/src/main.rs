@@ -52,6 +52,11 @@ enum Cmd {
     },
     /// フォルダ（collection）ツリー表示
     Collections,
+    /// 蔵書の同期（置き場の Library/_sync/ に Mac ごとの変更ログを出し、他の Mac の分を混ぜる。既定は切）
+    Dbsync {
+        #[command(subcommand)]
+        action: DbsyncAction,
+    },
     /// Drive mount と DB の差分スキャン（報告のみ）
     Sync {
         #[arg(long)]
@@ -119,6 +124,36 @@ enum Cmd {
         /// 引数の JSON（例: '{"root": "/path", "collapse_single": true}'）。省略 = {}
         args: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum DbsyncAction {
+    /// 状態（最後に揃った時刻・繋がっている Mac・保留・上書きされた変更・飛ばした行・止まっている理由）
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 同期を 1 回回す（切なら何もしない）
+    Run {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 自分の分の pack を出して片付ける
+    Pack {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 同期を入にする（置き場が要る・前に DB の写しを取る）。置き場の他の Mac と手元の件数を出す
+    Enable {
+        #[arg(long)]
+        json: bool,
+        /// この Mac の蔵書を外し、置き場の蔵書に置き換えて繋ぐ（一度も同期していない DB で、置き場に他の Mac があるときだけ。
+        /// 写しを取ってから外す・PDF のファイルは消さない）。外した後に 1 回同期して取り込む
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 同期を切にする（控えと置き場のファイルは残す）
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -467,6 +502,7 @@ fn main() -> anyhow::Result<()> {
         },
         Cmd::Fulltext { action } => cmd_fulltext(&db, action)?,
         Cmd::Collections => cmd_collections(&db)?,
+        Cmd::Dbsync { action } => cmd_dbsync(&db, action)?,
         Cmd::Sync { mount } => {
             let m = mount
                 .or_else(openref_core::mount::detect)
@@ -924,6 +960,153 @@ fn cmd_refresh(
         }
     }
     println!("更新 {upd} / 変化なし {same} / 対象外・失敗 {skip}");
+    Ok(())
+}
+
+fn cmd_dbsync(db: &Db, action: DbsyncAction) -> anyhow::Result<()> {
+    use openref_core::dbsync;
+    let print_run = |r: &dbsync::RunReport, json: bool| -> anyhow::Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(r)?);
+            return Ok(());
+        }
+        println!("状態: {}{}", r.state, r.reason.as_deref().map(|x| format!("（{x}）")).unwrap_or_default());
+        if let Some(why) = &r.rekeyed {
+            println!("同期用の ID を採り直した: {why}");
+        }
+        println!(
+            "出した log {:?} / pack {:?} / 読んだファイル {} / 混ぜた行 {} / 保留 {} / 飛ばした {} / 隔離 {} / 上書き {} / 片付け {} / 書きの最長 {} ms",
+            r.published, r.packs, r.files_read, r.merged.applied, r.merged.held, r.merged.skipped, r.merged.quarantined, r.merged.conflicts, r.cleaned, r.max_lock_ms
+        );
+        Ok(())
+    };
+    match action {
+        DbsyncAction::Run { json } => {
+            let r = dbsync::run(db)?;
+            print_run(&r, json)?;
+            // 入なのに回せなかった（未設定・見えない・止まっている）= 0 でない終了コード。切・別のプロセスが同期中・変化なしは 0
+            if matches!(r.state.as_str(), "unset" | "unreachable" | "stopped") {
+                std::process::exit(1);
+            }
+        }
+        DbsyncAction::Pack { json } => print_run(&dbsync::pack(db)?, json)?,
+        DbsyncAction::Disable => {
+            dbsync::disable(db)?;
+            println!("同期を切にしました（控えと置き場のファイルは残しています）");
+        }
+        DbsyncAction::Enable { json, replace: true } => {
+            let r = dbsync::enable_replace(db)?;
+            if !json {
+                let x = &r.removed;
+                println!(
+                    "この Mac の蔵書を外しました: 文献 {} / フォルダ {} / タグ {} / 添付 {} / 注釈 {} / ノート {} / 保存した検索 {}（PDF のファイルは消していません）",
+                    x.items, x.collections, x.tags, x.attachments, x.annotations, x.notes, x.searches
+                );
+                println!("外す前の DB の写し: {}", r.backup.display());
+            }
+            // 外した後で同期を始められなかった = 蔵書は空・同期は切（もう一度繋げば済む）
+            if let Some(why) = &r.stopped {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "replace": &r }))?);
+                } else {
+                    println!("蔵書を外した後で止まりました。同期は始まっていません（この Mac の蔵書は今は空です）。");
+                    println!("もう一度 openref dbsync enable --replace（または enable）で繋げます。");
+                    println!("原因: {why}");
+                }
+                std::process::exit(1);
+            }
+            if let Some(e) = &r.enable {
+                if !json {
+                    println!("同期を入にしました（ID {}）", e.sync_id);
+                }
+            }
+            // 最初の取り込み。失敗しても外した事と写しの場所は先に出した（次の回の run・常駐が取り込む）
+            let run = dbsync::run(db);
+            if json {
+                let run_v = match &run {
+                    Ok(x) => serde_json::to_value(x)?,
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                };
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "replace": &r, "run": run_v }))?);
+            } else if let Ok(x) = &run {
+                print_run(x, false)?;
+                let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+                println!("取り込んだ文献: {n}");
+            }
+            if let Err(e) = run {
+                eprintln!("最初の取り込みに失敗しました（openref dbsync run でやり直せます）: {e}");
+                std::process::exit(1);
+            }
+        }
+        DbsyncAction::Enable { json, replace: false } => {
+            let r = dbsync::enable(db)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("同期を入にしました（ID {}）", r.sync_id);
+                if let Some(b) = &r.backup {
+                    println!("DB の写し: {}", b.display());
+                }
+                let l = &r.preview.local;
+                println!("手元: 文献 {} / フォルダ {} / タグ {} / 添付 {} / 注釈 {} / ノート {}", l.items, l.collections, l.tags, l.attachments, l.annotations, l.notes);
+                for d in &r.preview.remote {
+                    println!("置き場の Mac {}（{}）: pack {:?} {:?}", d.name, d.id, d.pack, d.counts);
+                }
+                if !r.preview.duplicates.is_empty() {
+                    println!("重複の候補 {} 組（自動では統合しません）", r.preview.duplicates.len());
+                }
+            }
+        }
+        DbsyncAction::Status { json } => {
+            let s = dbsync::status(db)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+                return Ok(());
+            }
+            println!("同期: {}", if s.enabled { "入" } else { "切" });
+            if let Some(l) = &s.library {
+                println!("置き場: {}（{}）", l.display(), if s.reachable { "見える" } else { "見えない" });
+            }
+            if let Some(why) = &s.stopped {
+                println!("止まっている理由: {why}");
+            }
+            println!("最後に揃った時刻: {}", s.last_ok_at.as_deref().unwrap_or("(まだ)"));
+            for d in &s.devices {
+                println!(
+                    "  {}{} {} 最後の番号 {:?} / 読んだ番号 {}{}",
+                    if d.me { "* " } else { "  " },
+                    d.id,
+                    d.name,
+                    d.last_seq,
+                    d.read_by_me,
+                    if d.sleeping && !d.me { "（眠っている）" } else { "" }
+                );
+            }
+            println!(
+                "保留 {}{} / 上書きされた変更 {} / 飛ばした行 {} / 止めた物 {} / 届いていない PDF {} / 出していない変更 {} / 控え {}",
+                s.held,
+                s.held_until.as_deref().map(|t| format!("（{t} まで）")).unwrap_or_default(),
+                s.conflicts,
+                s.skipped,
+                s.quarantined,
+                s.missing_pdfs,
+                s.unpublished,
+                s.outbox
+            );
+            for (d, (n, t)) in &s.held_by {
+                println!("時計がずれている Mac {d}: 保留 {n} 行（{t} まで）");
+            }
+            for (d, f, since) in &s.waiting {
+                println!("届ききっていないファイル {d} {f}（{since} から）");
+            }
+            if s.clock_ahead_ms > 0 {
+                println!("この Mac の時計が {} 秒先に進んでいます", s.clock_ahead_ms / 1000);
+            }
+            if !s.tag_duplicates.is_empty() {
+                println!("同期で同じ名前になるタグが複数あるため出していません: {:?}", s.tag_duplicates);
+            }
+        }
+    }
     Ok(())
 }
 

@@ -561,8 +561,8 @@ fn enriched(csl: serde_json::Value) -> Resolved {
     Resolved { csl, retracted: None, source: "pubmed", warnings: vec![] }
 }
 
-/// refresh / enrich（merge_enrichment）が resolver の撤回情報を印に写す（以前は取込時の add_item しか書かず、
-/// 登録後に撤回された論文は refresh しても印が付かなかった）。None は「分からない」なので既存の印を消さない
+/// refresh / enrich（merge_enrichment）が resolver の撤回情報を印に写す（取込時の add_item だけでなく、
+/// 登録後に撤回された論文も refresh で印が付く）。None は「分からない」なので既存の印を消さない
 #[test]
 fn refresh_writes_retraction_flag() {
     let mut db = Db::open_in_memory().unwrap();
@@ -1375,8 +1375,8 @@ fn enrich_replaces_scraped_type_with_registry_type() {
     assert_eq!(item.csl["type"], "article-journal");
 }
 
-/// enrich が著者を差し替えたら creators_index（著者チップの絞り込み）も追随する（以前は FTS と
-/// journal_keys だけを貼り替え、creators_index は connector の壊れた姓名分割のまま残っていた）。
+/// enrich が著者を差し替えたら creators_index（著者チップの絞り込み）も追随する（FTS と
+/// journal_keys だけでなく、connector の姓名分割から作った creators_index も貼り替える）。
 #[test]
 fn enrich_reindexes_creators() {
     let mut db = Db::open_in_memory().unwrap();

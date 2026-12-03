@@ -39,6 +39,31 @@ export const INVOKE_DEFAULTS = {
   carrel_candidates: () => [],
   // 既にある PDF をまとめる（窓を開くと様子を 1 回読む）: 走っていない
   carrel_consolidate_status: () => ({ running: false, progress: null, report: null, error: null, unseen: false }),
+  // 蔵書の同期（dbsync_gui.rs）: 切・置き場は未設定・繋がっている Mac なし
+  dbsync_status: () => ({
+    carrel: null,
+    status: {
+      enabled: false, sync_id: null, library: null, reachable: false, stopped: "置き場が未設定です", last_ok_at: null, devices_visible: false, devices: [],
+      held: 0, held_until: null, conflicts: 0, duplicates: 0, skipped: 0, quarantined: 0, stuck: 0, missing_pdfs: 0, outbox: 0, unpublished: 0, clock_ahead_ms: 0,
+      tag_duplicates: [], held_by: {}, waiting: [],
+    },
+  }),
+  dbsync_preview: () => ({ local: { items: 0, collections: 0, tags: 0, attachments: 0, annotations: 0, notes: 0, searches: 0 }, remote: [], duplicates: [], sync_exists: false, outside_library: null, replace_block: "no_other_mac" }),
+  dbsync_enable: () => ({ backup: null }),
+  dbsync_enable_replace: () => ({
+    backup: null,
+    removed: { items: 0, collections: 0, tags: 0, attachments: 0, annotations: 0, notes: 0, searches: 0 },
+    run: { outcome: "ok", reason: null, applied: 0, published: 0, log: null, state: "ok" },
+    stopped: null,
+  }),
+  dbsync_disable: () => null,
+  dbsync_run_now: () => ({ outcome: "off", reason: null, applied: 0, published: 0, log: null, state: "off" }),
+  // 同期の窓の一覧（dbsync::lists）: どれも空
+  dbsync_duplicates: () => [],
+  dbsync_conflicts: () => [],
+  dbsync_restore_conflict: () => null,
+  dbsync_dismiss_conflicts: () => 0,
+  dbsync_stopped: () => ({ quarantined: [], stuck: [], skipped: [], skipped_total: 0 }),
   // Note・チャット: OFF
   // ワークスペースが未設定のときの形（enabled は常に true・root は null・status は error に未設定の文）
   wiki_settings: () => ({ enabled: true, root: null }),
