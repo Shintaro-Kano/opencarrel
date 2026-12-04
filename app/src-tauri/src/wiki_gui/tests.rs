@@ -3826,3 +3826,181 @@ fn every_ui_iframe_passes_nav_and_csp() {
     }
     let _ = std::fs::remove_file(&pdf);
 }
+
+/// 隠しフォルダの配信の場: ワークスペース（隠しフォルダの画像・PDF・`.` 始まりのファイル・symlink）・別のワークスペース・参照フォルダ・外
+struct HiddenFix {
+    base: PathBuf,
+    root: PathBuf,
+    other: PathBuf,
+    refd: PathBuf,
+}
+impl Drop for HiddenFix {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+/// tag = 試験ごとの名前（並行に走る試験が同じフォルダを作らない = 時刻だけの名前は重なりうる）
+fn hidden_fix(tag: &str) -> HiddenFix {
+    let base = std::env::temp_dir().join(format!("openref-wiki-hidden-{tag}-{}-{}", std::process::id(), fastrand_u64()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let root = base.join("vault");
+    let other = base.join("other");
+    let refd = base.join("ref");
+    for p in [
+        root.join(".github/img.png"),
+        root.join(".github/doc.pdf"),
+        root.join(".github/.env"),
+        root.join(".github/sub/deep.png"),
+        root.join(".env"),
+        root.join("sub/b.png"),
+        other.join(".h/z.png"),
+        refd.join(".h/r.png"),
+        base.join("out/.x/y.png"),
+    ] {
+        put_file(&p);
+    }
+    std::fs::write(root.join(".github/doc.pdf"), b"%PDF-1.7\n").unwrap();
+    std::os::unix::fs::symlink(root.join(".env"), root.join(".github/link.png")).unwrap();
+    std::os::unix::fs::symlink(base.join("out/.x/y.png"), root.join(".github/out.png")).unwrap();
+    std::os::unix::fs::symlink(base.join("out/.x"), root.join(".gx")).unwrap();
+    HiddenFix { base, root, other, refd }
+}
+
+/// 隠しフォルダの配信の判定（wiki_hidden_asset_ok）: 入のときだけ、配信中のワークスペースの root の中の隠しフォルダの中の `.` で始まらない
+/// 通常のファイル。切・`.` 始まりのファイル・普通の場所・別の root・参照フォルダ・外・symlink は通さない
+#[test]
+fn hidden_asset_ok_rules() {
+    let f = hidden_fix("hidden_asset_ok_rules");
+    let roots = vec![f.root.clone()];
+    let r = &f.root;
+    for (p, want) in [
+        (r.join(".github/img.png"), true),
+        (r.join(".github/sub/deep.png"), true),
+        (r.join(".github/doc.pdf"), true),
+        (r.join(".github/.env"), false),
+        (r.join(".env"), false),
+        (r.join("sub/b.png"), false),
+        (r.join(".github/link.png"), false),
+        (r.join(".github/out.png"), false),
+        (r.join(".gx/y.png"), false),
+        (r.join(".github/nope.png"), false),
+        (r.join(".github"), false),
+        (f.other.join(".h/z.png"), false),
+        (f.refd.join(".h/r.png"), false),
+        (f.base.join("out/.x/y.png"), false),
+    ] {
+        assert_eq!(wiki_hidden_asset_ok(true, &roots, &p), want, "on: {}", p.display());
+        assert!(!wiki_hidden_asset_ok(false, &roots, &p), "off: {}", p.display());
+    }
+    // 別の root も配信中なら、その root の隠しフォルダも同じ規則で通る（参照フォルダは roots に入れない = 通らない）
+    assert!(wiki_hidden_asset_ok(true, &[f.root.clone(), f.other.clone()], &f.other.join(".h/z.png")));
+    assert!(!wiki_hidden_asset_ok(true, &[], &r.join(".github/img.png")));
+}
+
+/// asset:// の応答（実際の asset_reply）で、入 / 切 × 隠しフォルダの中 / `.` 始まりのファイル / symlink / `..` / 外 / 別の root / 参照フォルダ の組み合わせ。
+/// scope は Tauri の asset scope と同じく `.` 始まりの区画に当たらない物（ワークスペースと参照フォルダを allow_directory した形）
+#[test]
+fn asset_reply_hidden_matrix() {
+    use openref_core::wiki::{scan, strip_root};
+    use tauri::http::{header, Request, StatusCode};
+    let f = hidden_fix("asset_reply_hidden_matrix");
+    let dirs = [f.root.clone(), f.refd.clone()];
+    let scope = |p: &Path| dirs.iter().any(|d| strip_root(d, p).is_some_and(|rel| !rel.is_empty() && !scan::hidden(&rel)));
+    let roots = vec![f.root.clone()];
+    let req = |p: &str| Request::builder().uri(format!("asset://localhost/{p}")).header(header::ORIGIN, "tauri://localhost").body(Vec::new()).unwrap();
+    let status = |on: bool, p: &str| {
+        let allowed = |q: &Path| scope(q) || wiki_hidden_asset_ok(on, &roots, q);
+        asset_reply("main", &allowed, &req(p)).status()
+    };
+    let r = f.root.to_string_lossy().to_string();
+    let b = f.base.to_string_lossy().to_string();
+    let ok = StatusCode::OK;
+    let no = StatusCode::FORBIDDEN;
+    for (p, on_want, off_want) in [
+        (format!("{r}/.github/img.png"), ok, no),
+        (format!("{r}/.github/sub/deep.png"), ok, no),
+        (format!("{r}/.github/doc.pdf"), ok, no),
+        (format!("{r}/.github/.env"), no, no),
+        (format!("{r}/.env"), no, no),
+        (format!("{r}/.github/link.png"), no, no),
+        (format!("{r}/.github/out.png"), no, no),
+        (format!("{r}/.gx/y.png"), no, no),
+        (format!("{r}/.github/../.env"), no, no),
+        (format!("{r}/.github/%2E%2E/.env"), no, no),
+        (format!("{r}/sub/../.github/img.png"), no, no),
+        (format!("{b}/out/.x/y.png"), no, no),
+        (format!("{b}/other/.h/z.png"), no, no),
+        (format!("{b}/ref/.h/r.png"), no, no),
+        (format!("{r}/sub/b.png"), ok, ok),
+        (format!("{r}/.github/nope.png"), no, no),
+    ] {
+        assert_eq!(status(true, &p), on_want, "on: {p}");
+        assert_eq!(status(false, &p), off_want, "off: {p}");
+    }
+    // 遷移（PDF の iframe）も同じ判定 = 入のときだけ隠しフォルダの本物の PDF へ
+    let url = tauri::Url::parse(&format!("asset://localhost/{r}/.github/doc.pdf")).unwrap();
+    for on in [true, false] {
+        let in_scope = |p: &Path| wiki_under_roots(&dirs, p) && (scope(p) || wiki_hidden_asset_ok(on, &roots, p));
+        assert_eq!(wiki_nav_allowed(&url, None, &in_scope), on, "nav on={on}");
+    }
+}
+
+/// wiki_open_path の隠しフォルダの枝: 入のときだけ、隠しフォルダの中のファイル・フォルダ。開き方は普通のフォルダの中と同じ（reveal = Finder で表示・
+/// 文書の拡張子は開く・許可一覧の外 / 実行ビットは Finder で表示・ただのフォルダは拒否）。切・普通の場所・`.` 始まりのファイル・symlink・外は None
+/// （普通の枝 = core の resolve_entry が隠しを拒む）
+#[test]
+fn open_hidden_branch() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = hidden_fix("open_hidden_branch");
+    let r = &f.root;
+    std::fs::write(r.join(".github/run.sh"), b"x").unwrap();
+    std::fs::set_permissions(r.join(".github/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let got = |p: &str, reveal: bool| wiki_open_hidden(r, p, true, reveal, false);
+    assert_eq!(got(".github/doc.pdf", false), Some(Ok((r.join(".github/doc.pdf"), false))), "文書は開く");
+    assert_eq!(got(".github/run.sh", false), Some(Ok((r.join(".github/run.sh"), true))), "実行ビット = Finder で表示");
+    assert_eq!(got(".github/img.png", true), Some(Ok((r.join(".github/img.png"), true))));
+    assert_eq!(got(".github", true), Some(Ok((r.join(".github"), true))));
+    assert_eq!(got(".github/sub", true), Some(Ok((r.join(".github/sub"), true))));
+    assert!(matches!(got(".github/sub", false), Some(Err(_))), "ただのフォルダは開かない（普通の枝と同じ）");
+    assert_eq!(got(&r.join(".github/doc.pdf").to_string_lossy(), false), Some(Ok((r.join(".github/doc.pdf"), false))), "中の絶対パス");
+    for p in [".github/.env", ".env", "sub/b.png", ".github/link.png", ".gx/y.png", "../out/.x/y.png", ".github/../.env"] {
+        assert_eq!(got(p, false), None, "{p}");
+        assert_eq!(got(p, true), None, "{p}");
+    }
+    assert_eq!(wiki_open_hidden(r, ".github/img.png", false, true, false), None);
+    // 普通の枝は隠しを拒んだまま
+    assert!(wiki_open_resolve(r, ".github/img.png", true, false).is_err());
+    assert!(wiki_open_resolve(r, ".github/doc.pdf", false, false).is_err());
+}
+
+/// 隠しフォルダの口（wiki_hidden_now）: 設定が切なら code hidden_off（core の関数を呼ばない）・入なら wiki_run_now へ進む
+/// （この試験の root は本物の HOME の外 = ready で落ちる = 門を通った印）
+#[test]
+fn hidden_commands_gate() {
+    let (base, home, _app, db) = ws_env("hidden-gate");
+    let notes = home.join("Documents/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    {
+        let g = db.lock().unwrap();
+        g.set_setting("wiki_root", &notes.to_string_lossy()).unwrap();
+    }
+    let live = WikiLive::default();
+    fn must_not_run(_: &openref_core::wiki::Ctx, _: &serde_json::Value, _: openref_core::wiki::hidden::On) -> openref_core::Result<serde_json::Value> {
+        panic!("切なのに core の関数を呼んだ")
+    }
+    for v in [None, Some("0"), Some("true")] {
+        if let Some(v) = v {
+            db.lock().unwrap().set_setting(openref_core::wiki::hidden::KEY, v).unwrap();
+        }
+        let e = wiki_hidden_now(&db, &live, None, must_not_run).unwrap_err();
+        let j: serde_json::Value = serde_json::from_str(&e).unwrap();
+        assert_eq!(j["code"], "hidden_off", "{v:?}: {e}");
+        assert!(!wiki_show_hidden_db(&db.lock().unwrap()));
+    }
+    db.lock().unwrap().set_setting(openref_core::wiki::hidden::KEY, "1").unwrap();
+    assert!(wiki_show_hidden_db(&db.lock().unwrap()));
+    let e = wiki_hidden_now(&db, &live, None, openref_core::wiki::hidden::list).unwrap_err();
+    assert!(e.contains("ワークスペースのフォルダに notes は使えません"), "{e}");
+    let _ = std::fs::remove_dir_all(&base);
+}

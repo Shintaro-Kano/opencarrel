@@ -4,16 +4,18 @@
      クリック = 前面の Wiki タブで開く・⌘クリック / 中クリック = 新しいタブ。木の読み直しは wiki.svelte.ts（wiki-changed）。
      索引から除いたフォルダ（wk.excluded = wiki_list の excluded）は薄い行で出す: 中身は持たない・クリックでは開かない・右クリックで
      「索引に入れる」「Finder で表示」。
+     隠しフォルダ（設定 › Note ▸ 隠しフォルダを表示 が入のときだけ = wk.hiddenDirs / wk.hiddenKids）は薄い色の行で出す: 開いたときに直下を読む
+     （wiki_hidden_list {dir}）・中のファイルは読むだけで開く・右クリックは「Finder で表示」だけ。中は索引の外（検索・バックリンクに出ない）。
      検索欄はヘッダー（WikiSearch）→ 中央に結果一覧（WikiResults）。
      木の下に Ingest 箱（ingest/ の未処理の素材。OpenCarrel は処理しない = 開く・改名・ゴミ箱だけ）と Chat log 箱（chat-log/ = チャットの記録）と Tags 箱（件数の多い順・クリックで AND の絞込） */
   import { t } from "../i18n.svelte";
   import { covered, frontWiki } from "../state.svelte";
   import { composing } from "../input";
-  import type { WikiListEntry } from "./types";
+  import type { WikiHiddenEntry, WikiListEntry } from "./types";
   import { baseName } from "./render/asset";
   import { fmtSize } from "./size";
   import ModeSegment from "../ModeSegment.svelte";
-  import { openWikiPage, vaultName, wk, workspaceList } from "./wiki.svelte";
+  import { isHiddenPath, loadHiddenDir, openWikiPage, vaultName, wk, workspaceList } from "./wiki.svelte";
   import { toggleTag } from "./search.svelte";
 
   /** Tags 箱を畳んだときに出す数 */
@@ -33,8 +35,15 @@
     files: WikiListEntry[];
     /** 索引から除いたフォルダ（中身は持たない・開けない） */
     excluded?: boolean;
+    /** 隠しフォルダ（とその中のフォルダ）= 開いたときに直下を読む */
+    hidden?: boolean;
+    /** 直下が多くて一部だけ出している（出している件数・名前の先頭からとは限らない） */
+    truncated?: number;
   }
-  type Row = { dir: Dir; depth: number } | { file: WikiListEntry; depth: number };
+  type Row = { dir: Dir; depth: number } | { file: WikiListEntry; depth: number } | { note: string; key: string; depth: number };
+
+  /** 隠しフォルダの直下のファイル → 木の行の形（索引に無い = タグ・文献は無い） */
+  const hiddenEntry = (e: WikiHiddenEntry): WikiListEntry => ({ path: e.path, kind: e.kind ?? "other", title: e.title ?? baseName(e.path), tags: [], items: [], mtime: e.mtime ?? 0, size: e.size ?? 0 });
 
   const tree = $derived.by(() => {
     const root: Dir = { name: "", path: "", dirs: new Map(), files: [] };
@@ -58,6 +67,19 @@
     for (const d of wk.newDirs) if (d) dirAt(d.split("/"));
     // 索引から除いたフォルダ（走査はその中へ降りない = 中のページは来ない）
     for (const d of wk.excluded) if (d) dirAt(d.split("/")).excluded = true;
+    // 隠しフォルダ（表示が入のときだけ）: いちばん上の物と、開いて読んだ物の直下
+    if (wk.showHidden) {
+      for (const d of wk.hiddenDirs) if (d) dirAt(d.split("/")).hidden = true;
+      for (const [d, kids] of wk.hiddenKids) {
+        const at = dirAt(d.split("/"));
+        at.hidden = true;
+        if (kids.truncated) at.truncated = kids.entries.length;
+        for (const e of kids.entries) {
+          if (e.dir) dirAt(e.path.split("/")).hidden = true;
+          else at.files.push(hiddenEntry(e));
+        }
+      }
+    }
     return root;
   });
 
@@ -71,6 +93,7 @@
         if (!sub.excluded && wk.open.has(sub.path)) walk(sub, depth + 1);
       }
       for (const f of [...d.files].sort((a, b) => byName(baseName(a.path), baseName(b.path)))) out.push({ file: f, depth });
+      if (d.truncated) out.push({ note: t("件数が多いので {n} 件だけを表示しています").replace("{n}", String(d.truncated)), key: d.path, depth });
     };
     walk(tree, 0);
     return out;
@@ -90,6 +113,12 @@
     if (wk.open.has(path)) wk.open.delete(path);
     else wk.open.add(path);
   }
+
+  // 開いている隠しフォルダ（押して開いた・前面のページの祖先）の直下を読む（読んだ物は覚える = 開き直しでは読まない・木の読み直しで読み直す）
+  $effect(() => {
+    if (!wk.showHidden) return;
+    for (const p of wk.open) if (isHiddenPath(p) && !wk.hiddenKids.has(p)) void loadHiddenDir(p);
+  });
 
   function label(f: WikiListEntry): string {
     const b = baseName(f.path);
@@ -118,9 +147,9 @@
 
   /** 右クリック: ページ = 名前の変更・複製・ゴミ箱 / フォルダ = その中に新規ページ・新規フォルダ・フォルダをゴミ箱（WikiDialogs が出す）。
       y の上限 = メニューの高さの見積もり（フォルダは見出し + 3 項目） */
-  function menu(e: MouseEvent, kind: "file" | "dir" | "excluded", path: string) {
+  function menu(e: MouseEvent, kind: "file" | "dir" | "excluded" | "hidden", path: string) {
     e.preventDefault();
-    const h = kind === "dir" ? 180 : 110;
+    const h = kind === "dir" ? 180 : kind === "hidden" ? 70 : 110;
     wk.menu = { kind, path, x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - h) };
   }
 
@@ -151,8 +180,10 @@
     <p class="wk-msg">{t("ページがありません")}</p>
   {/if}
   <div class="wk-tree" role="tree" aria-label={t("ページの一覧")}>
-    {#each rows as r ("dir" in r ? "d:" + r.dir.path : "f:" + r.file.path)}
-      {#if "dir" in r && r.dir.excluded}
+    {#each rows as r ("note" in r ? "n:" + r.key : "dir" in r ? "d:" + r.dir.path : "f:" + r.file.path)}
+      {#if "note" in r}
+        <p class="wk-msg wk-trunc" style:padding-left="{18 + r.depth * 12}px">{r.note}</p>
+      {:else if "dir" in r && r.dir.excluded}
         <!-- 索引から除いたフォルダ = 薄い行。クリックでは開かない（中身は索引に無い）・右クリックで「索引に入れる」「Finder で表示」 -->
         <button
           class="wk-row wk-dir wk-excl"
@@ -166,15 +197,17 @@
           <span class="wk-name">{r.dir.name}</span>
         </button>
       {:else if "dir" in r}
+        <!-- 隠しフォルダ = 薄い色の行（開ける・右クリックは Finder で表示だけ） -->
         <button
           class="wk-row wk-dir"
+          class:wk-hid={r.dir.hidden}
           role="treeitem"
           aria-selected="false"
           aria-expanded={wk.open.has(r.dir.path)}
-          title={r.dir.path}
+          title={r.dir.hidden ? `${r.dir.path}\n${t("隠しフォルダ（読み取り専用・検索とバックリンクの外）")}` : r.dir.path}
           style:padding-left="{6 + r.depth * 12}px"
           onclick={() => toggle(r.dir.path)}
-          oncontextmenu={(e) => menu(e, "dir", r.dir.path)}>
+          oncontextmenu={(e) => menu(e, r.dir.hidden ? "hidden" : "dir", r.dir.path)}>
           <span class="wk-chev" class:wk-chev-open={wk.open.has(r.dir.path)} aria-hidden="true">▸</span>
           <span class="wk-name">{r.dir.name}</span>
         </button>
@@ -182,13 +215,14 @@
         <button
           class="wk-row wk-file wk-k-{r.file.kind}"
           class:wk-cur={current === r.file.path}
+          class:wk-hid={isHiddenPath(r.file.path)}
           role="treeitem"
           aria-selected={current === r.file.path}
           title={r.file.title && r.file.title !== label(r.file) ? `${r.file.title}\n${r.file.path}` : r.file.path}
           style:padding-left="{18 + r.depth * 12}px"
           onclick={(e) => pick(e, r.file.path)}
           onauxclick={(e) => pick(e, r.file.path)}
-          oncontextmenu={(e) => menu(e, "file", r.file.path)}>
+          oncontextmenu={(e) => menu(e, isHiddenPath(r.file.path) ? "hidden" : "file", r.file.path)}>
           <span class="wk-name">{label(r.file)}</span>
         </button>
       {/if}
@@ -309,6 +343,10 @@
   .wk-row.wk-excl { color: var(--dim); opacity: 0.55; font-weight: 400; cursor: default; }
   .wk-row.wk-excl:hover { background: transparent; opacity: 0.8; }
   .wk-excl-mark { text-align: center; }
+  /* 隠しフォルダとその中 = 薄い色の行（開ける = 手の形のまま） */
+  .wk-row.wk-hid { opacity: 0.7; }
+  .wk-row.wk-hid:hover { opacity: 1; }
+  .wk-trunc { margin: 2px 8px; font-size: 11.5px; }
   .wk-k-media, .wk-k-other { color: var(--dim); }
   .wk-box { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 6px; display: flex; flex-direction: column; gap: 1px; }
   .wk-box-t { flex: 1; }

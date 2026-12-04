@@ -116,7 +116,7 @@ pub(crate) fn wiki_run_now(
     live: &WikiLive,
     validate: Option<&'static str>,
     args: Option<serde_json::Value>,
-    f: WikiFn,
+    f: impl FnOnce(&openref_core::wiki::Ctx, &serde_json::Value) -> openref_core::Result<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     let args = args
         .filter(|a| !a.is_null())
@@ -163,6 +163,59 @@ fn wiki_prime(ctx: &openref_core::wiki::Ctx) -> bool {
         Ok(ix.refresh()? == openref_core::wiki::Fresh::Ok)
     })
     .unwrap_or(false)
+}
+
+// ---------- Note（隠しフォルダの表示） ----------
+// 設定 › Note ▸「隠しフォルダを表示」（設定 wiki_show_hidden・既定は切）。入のときだけ GUI 専用の 2 つの口（wiki_hidden_list・wiki_read_hidden）が
+// 隠しフォルダの中を読むだけで返し、asset の配信と遷移の判定（wiki_hidden_asset_ok）が隠しフォルダの中のファイルを通す。索引・登録表・書込には触れない
+
+/// 設定 › Note ▸ 隠しフォルダを表示 のメニューの id（設定の鍵 = openref_core::wiki::hidden::KEY と同じ綴り）
+pub(crate) const WIKI_SHOW_HIDDEN_ID: &str = "wiki_show_hidden";
+
+/// 設定 wiki_show_hidden の写し（asset の配信と遷移の判定は配信のプール・main thread で走る = Db のロックを取らない）。起動時とメニューの切替で書く
+pub(crate) static WIKI_SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// 設定 wiki_show_hidden（読めなければ切）
+pub(crate) fn wiki_show_hidden_db(db: &openref_core::Db) -> bool {
+    use openref_core::wiki::hidden;
+    hidden::on(db.setting(hidden::KEY).ok().flatten().as_deref())
+}
+
+/// 隠しフォルダの core 関数（core::wiki::hidden の list / read = 入の印 On を要る）
+pub(crate) type WikiHiddenFn = fn(
+    &openref_core::wiki::Ctx,
+    &serde_json::Value,
+    openref_core::wiki::hidden::On,
+) -> openref_core::Result<serde_json::Value>;
+
+/// 隠しフォルダの口の本体（AppHandle 無し = 試験はこれで通す）: 設定の値（DB = メニューが書いた物）を core の gate に渡し、切なら code hidden_off・
+/// 入なら印を持って wiki_run_now
+pub(crate) fn wiki_hidden_now(
+    db: &Mutex<openref_core::Db>,
+    live: &WikiLive,
+    args: Option<serde_json::Value>,
+    f: WikiHiddenFn,
+) -> Result<serde_json::Value, String> {
+    let setting = lock(db)?.setting(openref_core::wiki::hidden::KEY).ok().flatten();
+    let on = openref_core::wiki::hidden::gate(setting.as_deref()).map_err(wiki_err)?;
+    wiki_run_now(db, live, None, args, move |ctx, a| f(ctx, a, on))
+}
+
+pub(crate) async fn wiki_hidden_run(
+    state: &AppState,
+    args: Option<serde_json::Value>,
+    f: WikiHiddenFn,
+) -> Result<serde_json::Value, String> {
+    let db = state.db.clone();
+    let live = state.wiki_live.clone();
+    blocking(move || wiki_hidden_now(&db, &live, args, f)).await
+}
+
+/// 配信中のワークスペースの root（asset の配信と遷移の判定が隠しフォルダの中を許す範囲）
+pub(crate) fn wiki_served_roots(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    app.try_state::<WikiRuntime>()
+        .and_then(|rt| rt.allowed.lock().ok().map(|a| a.roots()))
+        .unwrap_or_default()
 }
 
 pub(crate) fn wiki_trash_core(
@@ -510,6 +563,11 @@ impl WikiAllowed {
     /// 配信中のフォルダ全部（遷移の判定 = root と参照フォルダの両方の中を許す）
     pub(crate) fn all(&self) -> Vec<PathBuf> {
         self.roots.iter().chain(&self.refs).cloned().collect()
+    }
+
+    /// 配信中のワークスペースの root だけ（参照フォルダは含めない = 隠しフォルダの配信を許すのはワークスペースの中だけ）
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
+        self.roots.clone()
     }
 
     /// 記録する。戻り値 = scope にまだ無かった（allow_directory を呼ぶ）。同じフォルダを root と参照フォルダの両方で記録してもよい

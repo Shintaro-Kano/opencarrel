@@ -930,6 +930,12 @@ export const en: Record<string, string> = {
   // 参照フォルダ
   "参照フォルダ": "Reference folders",
   "参照フォルダ（読み取り専用）": "Reference folder (read-only)",
+  "隠しフォルダ（読み取り専用）": "Hidden folder (read-only)",
+  "隠しフォルダ（読み取り専用・検索とバックリンクの外）": "Hidden folder (read-only; not in search or backlinks)",
+  "隠しフォルダの表示が切です（設定 › Note ▸ 隠しフォルダを表示）": "Hidden folders are turned off (Settings › Note ▸ Show Hidden Folders)",
+  "隠しフォルダの表示が切なので、隠しフォルダのページのタブをホームに戻しました": "Hidden folders are turned off, so tabs showing pages in hidden folders went back to Home",
+  "隠しフォルダを読めません": "Cannot read the hidden folder",
+  "件数が多いので {n} 件だけを表示しています": "Showing only {n} items (too many to list)",
   "ワークスペースの外のフォルダ。その中の PDF・html・画像へのリンクを内蔵の表示で開きます（読み取り専用・索引には入りません）":
     "Folders outside the workspace. Links to PDFs, html and images inside them open in OpenCarrel (read-only; not indexed)",
   "追加…": "Add…",

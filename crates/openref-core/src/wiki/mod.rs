@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod edit;
 pub mod frontmatter;
+pub mod hidden;
 pub mod index;
 pub mod links;
 pub mod parse_html;
@@ -27,6 +28,8 @@ pub mod codes {
     pub const FS: &str = "fs";
     /// 引数 root が最近のワークスペースの履歴（設定 wiki_workspaces の鍵）に無い（鍵と文字列で等しい root だけ受ける）
     pub const UNKNOWN_ROOT: &str = "unknown_root";
+    /// 隠しフォルダの表示が切（GUI 専用の隠しフォルダの口 = `hidden::gate`）
+    pub const HIDDEN_OFF: &str = "hidden_off";
 }
 pub use index::{with_index, Fresh, Index};
 

@@ -39,6 +39,25 @@ export interface WikiPageData {
   content?: string;
   /** 参照フォルダのファイル = そのフォルダの絶対パス（wiki_read_ref）。path は絶対・読み取り専用・索引に無い（バックリンクも編集も無い） */
   external?: string;
+  /** 隠しフォルダの中のファイル（wiki_read_hidden）。path はワークスペース相対・読み取り専用・索引に無い（バックリンクも編集も無い） */
+  hidden?: boolean;
+}
+
+/** wiki_hidden_list {dir} の 1 件（隠しフォルダの直下）。dir = フォルダ（kind 等は無い） */
+export interface WikiHiddenEntry {
+  path: string;
+  dir: boolean;
+  kind?: WikiKind;
+  media?: WikiMediaKind | null;
+  title?: string;
+  size?: number;
+  mtime?: number;
+}
+
+/** wiki_hidden_list {dir} の戻り値（直下だけ・上限を超えた分は出さず truncated） */
+export interface WikiHiddenDir {
+  entries: WikiHiddenEntry[];
+  truncated: boolean;
 }
 
 /** wiki_list の戻り値（excluded = 索引から除いたフォルダ = vault 相対・いちばん上の物・prefix の配下だけ） */

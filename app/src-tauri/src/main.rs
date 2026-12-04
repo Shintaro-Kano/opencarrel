@@ -1274,6 +1274,7 @@ struct SettingsItems {
     pdf_drive: tauri::menu::CheckMenuItem<tauri::Wry>,
     wiki_chat: tauri::menu::CheckMenuItem<tauri::Wry>,
     wiki_chat_log: tauri::menu::CheckMenuItem<tauri::Wry>,
+    wiki_show_hidden: tauri::menu::CheckMenuItem<tauri::Wry>,
     /// 文言を MENU_TEXT から取る項目の全部（Language で差し替える）
     labeled: Vec<(&'static str, tauri::menu::MenuItemKind<tauri::Wry>)>,
 }
@@ -1295,6 +1296,7 @@ const MENU_TEXT: &[(&str, &str, &str)] = &[
     (PDF_REVEAL_STORAGE_ID, "保存先のフォルダを Finder で開く", "Show Storage Folder in Finder"),
     (WIKI_CHAT_ID, "チャット", "Chat"),
     (WIKI_CHAT_LOG_ID, "チャットのログを chat-log/ に残す", "Keep chat logs in chat-log/"),
+    (WIKI_SHOW_HIDDEN_ID, "隠しフォルダを表示", "Show Hidden Folders"),
     (LANG_JA_ID, "日本語", "日本語"),
     (LANG_EN_ID, "English", "English"),
     (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
@@ -1353,6 +1355,8 @@ struct MenuInit {
     pdf_drive_mode: bool,
     wiki_chat: bool,
     wiki_chat_log: bool,
+    /// 設定 › Note ▸ 隠しフォルダを表示（設定 wiki_show_hidden = "1"）
+    wiki_show_hidden: bool,
     /// 置き場 opencarrel_root が設定されている（PDF の保存先の 2 つのチェックはどちらも外す = 置き場が書き先）
     carrel_root: bool,
 }
@@ -1504,6 +1508,7 @@ fn menu_spec(init: &MenuInit) -> Vec<Node> {
                     items: vec![
                         check(WIKI_CHAT_ID, init.wiki_chat),
                         check(WIKI_CHAT_LOG_ID, init.wiki_chat_log),
+                        check(WIKI_SHOW_HIDDEN_ID, init.wiki_show_hidden),
                     ],
                 },
                 Sub {
@@ -1615,6 +1620,7 @@ fn app_menu(app: &tauri::AppHandle, init: MenuInit) -> tauri::Result<tauri::menu
         pdf_drive: check(PDF_STORAGE_DRIVE_ID)?,
         wiki_chat: check(WIKI_CHAT_ID)?,
         wiki_chat_log: check(WIKI_CHAT_LOG_ID)?,
+        wiki_show_hidden: check(WIKI_SHOW_HIDDEN_ID)?,
         labeled,
     };
     app.manage(items);
@@ -1875,6 +1881,13 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
                 c.set_log(on);
             }
         }
+        // 隠しフォルダの表示: 書けたら配信の判定の写しを揃えてから画面に知らせる（wiki-state = 画面は wiki_settings を読み直して木を組み直す）
+        WIKI_SHOW_HIDDEN_ID => {
+            if let Some(on) = toggle_setting(&items.wiki_show_hidden, |v| save_setting(app, openref_core::wiki::hidden::KEY, v)) {
+                WIKI_SHOW_HIDDEN.store(on, std::sync::atomic::Ordering::Relaxed);
+                wiki_emit(app, "wiki-state", ());
+            }
+        }
         _ => {}
     }
 }
@@ -1967,6 +1980,24 @@ async fn wiki_read_gui(
     args: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     wiki_run(&state, None, args, openref_core::wiki::commands::read).await
+}
+
+/// 隠しフォルダの一覧（{dir?, root?} = いちばん上の隠しフォルダ / その直下）。設定 › Note ▸ 隠しフォルダを表示 が切なら code hidden_off
+#[tauri::command]
+async fn wiki_hidden_list(
+    state: tauri::State<'_, AppState>,
+    args: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    wiki_hidden_run(&state, args, openref_core::wiki::hidden::list).await
+}
+
+/// 隠しフォルダの中のファイルを読む（{path, max_chars?, root?}・読むだけ・索引に書かない）。設定が切なら code hidden_off
+#[tauri::command]
+async fn wiki_read_hidden(
+    state: tauri::State<'_, AppState>,
+    args: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    wiki_hidden_run(&state, args, openref_core::wiki::hidden::read).await
 }
 
 #[tauri::command]
@@ -2120,8 +2151,9 @@ fn wiki_exit_ready(app: tauri::AppHandle, proceed: bool) {
 /// `enabled` は常に true（読み手の互換のために残す）
 #[tauri::command]
 fn wiki_settings(state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
-    let ctx = openref_core::wiki::Ctx::from_db(&*lock(&state.db)?).map_err(err)?;
-    Ok(serde_json::json!({"enabled": true, "root": ctx.root}))
+    let db = lock(&state.db)?;
+    let ctx = openref_core::wiki::Ctx::from_db(&db).map_err(err)?;
+    Ok(serde_json::json!({"enabled": true, "root": ctx.root, "show_hidden": wiki_show_hidden_db(&db)}))
 }
 
 /// 左の木の vault 名のメニューと、ワークスペースが未設定のときの画面の [フォルダを選ぶ] → フォルダ選択ダイアログ → 検査・保存・適用
@@ -2268,7 +2300,18 @@ async fn wiki_open_path(
     }; // ここでロックを外す
     let ctx = wiki_pin(ctx, root.as_deref())?;
     let en = ui_en(&app);
+    let hidden = WIKI_SHOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
     blocking(move || {
+        // 隠しフォルダの中の物（設定が入のときだけ）= 普通のフォルダの中と同じ開き方（普通の枝の resolve_entry は隠しを拒む）
+        if hidden {
+            if let Some(r) = wiki_open_hidden(&wiki_ready(&ctx)?.root, &path, hidden, reveal == Some(true), en) {
+                let (abs, reveal) = r?;
+                if reveal {
+                    return reveal_in_finder(&abs).map(|()| true);
+                }
+                return open_file(&abs.to_string_lossy()).map(|()| false);
+            }
+        }
         let (abs, reveal) = wiki_open_resolve(&wiki_ready(&ctx)?.root, &path, reveal == Some(true), en)?;
         // open / open -R の失敗の文は前から drop_dir_part（ディレクトリ部分を落とす）
         if reveal {
@@ -3000,6 +3043,8 @@ fn main() {
     let wiki_root_set = pref("wiki_root").is_some_and(|r| !r.trim().is_empty());
     let wiki_chat = pref(WIKI_CHAT_KEY).as_deref() == Some("1");
     let wiki_chat_log = wiki_chat_log_on(pref(WIKI_CHAT_LOG_KEY).as_deref());
+    let wiki_show_hidden = openref_core::wiki::hidden::on(pref(openref_core::wiki::hidden::KEY).as_deref());
+    WIKI_SHOW_HIDDEN.store(wiki_show_hidden, std::sync::atomic::Ordering::Relaxed);
     WIKI_ROOT_SET.store(wiki_root_set, std::sync::atomic::Ordering::Relaxed);
     let wiki_live = Arc::new(WikiLive::default());
     tauri::Builder::default()
@@ -3009,9 +3054,15 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("asset", |ctx, req, responder| {
             let label = ctx.webview_label().to_string();
             let scope = ctx.app_handle().asset_protocol_scope();
+            let app = ctx.app_handle().clone();
             // ファイル IO は blocking のプール（上限付き）で = 画像の多いページ・動画のシークで要求ごとに OS スレッドを作らない
             tauri::async_runtime::spawn_blocking(move || {
-                let r = asset_reply(&label, &|p| scope.is_allowed(p), &req);
+                // scope（allow_directory したフォルダ）に加えて、設定が入なら配信中のワークスペースの隠しフォルダの中のファイル
+                let hidden = |p: &Path| {
+                    let on = WIKI_SHOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+                    on && wiki_hidden_asset_ok(on, &wiki_served_roots(&app), p)
+                };
+                let r = asset_reply(&label, &|p| scope.is_allowed(p) || hidden(p), &req);
                 responder.respond(r);
             });
         })
@@ -3033,8 +3084,14 @@ fn main() {
                         .try_state::<WikiRuntime>()
                         .and_then(|rt| rt.allowed.lock().ok().map(|a| a.all()))
                         .unwrap_or_default();
+                    let on = WIKI_SHOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+                    let ws: Vec<PathBuf> = if on {
+                        webview.try_state::<WikiRuntime>().and_then(|rt| rt.allowed.lock().ok().map(|a| a.roots())).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let ok = wiki_nav_allowed(url, dev.as_ref(), &|p| {
-                        wiki_under_roots(&roots, p) && scope.is_allowed(p)
+                        wiki_under_roots(&roots, p) && (scope.is_allowed(p) || wiki_hidden_asset_ok(on, &ws, p))
                     });
                     if !ok {
                         eprintln!(
@@ -3056,6 +3113,7 @@ fn main() {
                     pdf_drive_mode,
                     wiki_chat,
                     wiki_chat_log,
+                    wiki_show_hidden,
                     carrel_root,
                 },
             )
@@ -3167,6 +3225,8 @@ fn main() {
             wiki_status,
             wiki_list,
             wiki_read_gui,
+            wiki_hidden_list,
+            wiki_read_hidden,
             wiki_backlinks,
             wiki_search,
             wiki_tags,
@@ -3314,6 +3374,8 @@ mod parity {
         ("wiki_trash", "macOS のゴミ箱へ（Finder の「戻す」）は利用者の操作。agent に消す口は出さない"),
         ("wiki_save_blob", "エディタへの画像の貼付（クリップボードの中身 = base64）。agent はファイルを直接ワークスペースに置ける"),
         ("wiki_import_file", "OS からのドロップ（Tauri の onDragDropEvent が渡す絶対パス）を attachments へコピー。agent はファイルを直接置ける"),
+        ("wiki_hidden_list", "設定 › Note ▸ 隠しフォルダを表示 の木（隠しフォルダは索引の外）。画面の設定で agent の読める範囲を広げない = .git・.env の類を LLM の道具に見せない"),
+        ("wiki_read_hidden", "隠しフォルダの中を読むだけで開く画面の口（索引の外・設定が入のときだけ）。agent の wiki_read は隠しを拒む = 画面の設定で agent の範囲を広げない"),
         ("wiki_read_gui", "画像・PDF は asset protocol で直接描くので base64 も抽出もしない read。登録表の wiki_read は read_agent（画像の base64・PDF の抽出テキスト）"),
         ("wiki_save", "エディタの保存: if_sha256 一致の自動保存は退避しない・競合ダイアログの force を受ける。登録表の wiki_write（write_agent）は上書きを必ず退避し force を持たない別の関数"),
         ("wiki_exit_ready", "⌘Q・窓の × の保留への GUI の応答（未保存の編集を保存してから終了）。agent には終了の段取りが無い"),
@@ -3525,6 +3587,33 @@ mod parity {
         assert!(sync.contains(&squash("items.wiki_chat.set_checked(on)")) && !sync.contains("set_enabled"), "{sync}");
     }
 
+    /// Settings › Note › 隠しフォルダを表示: 反転後の値を toggle_setting で hidden::KEY に書き、書けたら配信の判定の写し（WIKI_SHOW_HIDDEN）を
+    /// 揃えてから wiki-state（画面が wiki_settings を読み直す）。起動時は設定の値で写しとメニューのチェックを揃える。
+    /// 書く値と書けないときにチェックを戻すことは menu::toggle_* が挙動で確かめる
+    #[test]
+    fn show_hidden_menu_stays_wired() {
+        let code = code_squashed();
+        for want in [
+            "WIKI_SHOW_HIDDEN_ID => {
+                if let Some(on) = toggle_setting(&items.wiki_show_hidden, |v| save_setting(app, openref_core::wiki::hidden::KEY, v)) {
+                    WIKI_SHOW_HIDDEN.store(on, std::sync::atomic::Ordering::Relaxed);
+                    wiki_emit(app, \"wiki-state\", ());
+                }
+            }",
+            "let wiki_show_hidden = openref_core::wiki::hidden::on(pref(openref_core::wiki::hidden::KEY).as_deref());
+            WIKI_SHOW_HIDDEN.store(wiki_show_hidden, std::sync::atomic::Ordering::Relaxed);",
+            "check(WIKI_SHOW_HIDDEN_ID, init.wiki_show_hidden),",
+            "wiki_show_hidden: check(WIKI_SHOW_HIDDEN_ID)?,",
+            "let r = asset_reply(&label, &|p| scope.is_allowed(p) || hidden(p), &req);",
+            "wiki_under_roots(&roots, p) && (scope.is_allowed(p) || wiki_hidden_asset_ok(on, &ws, p))",
+            "async fn wiki_hidden_list( state: tauri::State<'_, AppState>, args: Option<serde_json::Value>, ) -> Result<serde_json::Value, String> { wiki_hidden_run(&state, args, openref_core::wiki::hidden::list).await }",
+            "async fn wiki_read_hidden( state: tauri::State<'_, AppState>, args: Option<serde_json::Value>, ) -> Result<serde_json::Value, String> { wiki_hidden_run(&state, args, openref_core::wiki::hidden::read).await }",
+        ] {
+            assert!(code.contains(&squash(want)), "配線が無い: {want}");
+        }
+        assert_eq!(crate::WIKI_SHOW_HIDDEN_ID, openref_core::wiki::hidden::KEY, "メニューの id と設定の鍵は同じ綴り");
+    }
+
     /// shelf_reveal は args の id を本体へ渡す（常に None にすると本のカードの「Finder で表示」が本棚のフォルダを出す）
     #[test]
     fn shelf_reveal_passes_the_id() {
@@ -3575,6 +3664,7 @@ mod menu {
         (PDF_REVEAL_STORAGE_ID, "保存先のフォルダを Finder で開く", "Show Storage Folder in Finder"),
         (WIKI_CHAT_ID, "チャット", "Chat"),
         (WIKI_CHAT_LOG_ID, "チャットのログを chat-log/ に残す", "Keep chat logs in chat-log/"),
+        (WIKI_SHOW_HIDDEN_ID, "隠しフォルダを表示", "Show Hidden Folders"),
         (LANG_JA_ID, "日本語", "日本語"),
         (LANG_EN_ID, "English", "English"),
         (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
@@ -3806,6 +3896,7 @@ mod menu {
   Note ▸
     [ ] wiki_chat
     [ ] wiki_chat_log
+    [ ] wiki_show_hidden
   <表の文言> ▸ #language_menu
     [x] lang_ja
     [ ] lang_en
@@ -3821,6 +3912,7 @@ mod menu {
             pdf_drive_mode: true,
             wiki_chat: true,
             wiki_chat_log: true,
+            wiki_show_hidden: true,
             carrel_root: false,
         };
         let want = all_off
@@ -3830,6 +3922,7 @@ mod menu {
             .replace("[ ] pdf_storage_drive", "[x] pdf_storage_drive")
             .replace("[ ] wiki_chat\n", "[x] wiki_chat\n")
             .replace("[ ] wiki_chat_log", "[x] wiki_chat_log")
+            .replace("[ ] wiki_show_hidden", "[x] wiki_show_hidden")
             .replace("[x] lang_ja", "[ ] lang_ja")
             .replace("[ ] lang_en", "[x] lang_en");
         assert_eq!(outline_of(all_on), want);
@@ -3846,9 +3939,9 @@ mod menu {
             let root = outline_of(MenuInit { pdf_drive_mode: drive, carrel_root: true, ..MenuInit::default() });
             assert!(root.contains("[ ] pdf_storage_managed") && root.contains("[ ] pdf_storage_drive"), "{root}");
         }
-        // 設定 › Note の中身は 2 項目だけ = Note を切る項目（wiki_enabled）は無い・押せない項目も無い
+        // 設定 › Note の中身は 3 項目だけ = Note を切る項目（wiki_enabled）は無い・押せない項目も無い
         let note: Vec<&str> = all_off.lines().skip_while(|l| *l != "  Note ▸").skip(1).take_while(|l| l.starts_with("    ")).collect();
-        assert_eq!(note, ["    [ ] wiki_chat", "    [ ] wiki_chat_log"]);
+        assert_eq!(note, ["    [ ] wiki_chat", "    [ ] wiki_chat_log", "    [ ] wiki_show_hidden"]);
         for init in [MenuInit::default(), all_on] {
             let got = outline_of(init);
             assert!(!got.contains("wiki_enabled") && !got.contains("押せない"), "{got}");

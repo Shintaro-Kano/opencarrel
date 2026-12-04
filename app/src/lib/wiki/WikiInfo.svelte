@@ -15,7 +15,9 @@
   // 読み直しの鍵: wk.page は保存のたびに新しい物に置き換わる（本文・hash だけが変わる）ので、
   // 文献カードとバックリンクの effect は page の同一性ではなく path と items の中身だけに依存させる
   const pagePath = $derived(page?.path ?? null);
-  const pageExternal = $derived(!!page?.external);
+  // 参照フォルダ・隠しフォルダのファイルは索引に無い = バックリンクも無い
+  const pageExternal = $derived(!!page?.external || !!page?.hidden);
+  const pageHidden = $derived(!!page?.hidden);
   const itemKeys = $derived((page?.items ?? []).join("\0"));
 
   // ---- リンク先の文献 ----
@@ -85,7 +87,7 @@
     seenStamp = s;
     untrack(() => {
       const p = pagePath;
-      if (p && touchedAny([p, ...back.map((b) => b.path)])) void loadBack(p);
+      if (p && !pageHidden && touchedAny([p, ...back.map((b) => b.path)])) void loadBack(p);
     });
   });
 
@@ -158,6 +160,9 @@
       {#if page.external}
         <p class="wk-dim" title={page.abs_path}>{t("参照フォルダ（読み取り専用）")}: {page.external}</p>
       {/if}
+      {#if page.hidden}
+        <p class="wk-dim" title={page.path}>{t("隠しフォルダ（読み取り専用・検索とバックリンクの外）")}</p>
+      {/if}
       {#if page.tags?.length}
         <div class="wk-tags">{#each page.tags as tag (tag)}<span class="wk-tag">#{tag}</span>{/each}</div>
       {/if}
@@ -195,7 +200,7 @@
       </div>
     {/if}
 
-    {#if !page.external}
+    {#if !page.external && !page.hidden}
     <div class="wk-sec">
       <h3>{t("バックリンク")}{#if backTotal}<span class="wk-n">{backTotal}</span>{/if}</h3>
       {#if backErr}

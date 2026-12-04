@@ -18,6 +18,7 @@ OpenCarrel was called OpenRef until 4.0.0. Only the app name and the on-screen l
 - Inserts citations and bibliographies in Microsoft Word from an **OpenRef** ribbon tab (bundled styles such as Vancouver, AMA and Radiology; other CSL styles can be added).
 - Lets Claude Code or Claude Desktop search and edit your library through the local MCP server `openref-mcp` (a backup is taken before the first write).
 - Note (a pages space with an optional Claude chat, off by default) and Shelf (a bookshelf for PDF and EPUB books).
+- Hidden folders in Note (off by default; Settings › Note › Show Hidden Folders): folders whose names start with `.` inside the workspace appear in the sidebar, read-only. They stay out of search, backlinks and the MCP tools; files whose names start with `.` and symbolic links are not shown.
 - Library sync (off by default; Settings › Library › Sync…): Macs that use the same OpenCarrel folder keep papers, folders, labels, annotations, notes and saved searches in step. Each Mac writes its changes inside the folder's `Library/_sync/`, and only PDFs inside that Library folder reach other Macs. A copy of the library is made before starting.
 
 ## Install

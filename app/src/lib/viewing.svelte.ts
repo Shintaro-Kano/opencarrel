@@ -10,7 +10,7 @@
 import { untrack } from "svelte";
 import { app, frontKind, frontViewer } from "./state.svelte";
 import { inPage, selectionText } from "./wiki/selection";
-import { wk } from "./wiki/wiki.svelte";
+import { isHiddenPath, wk } from "./wiki/wiki.svelte";
 
 /** 見ている物: Note のタブなら表示中のページ・PDF のタブなら開いている文献・一覧のタブなら選んでいる文献 */
 export type ViewingSource = { kind: "page"; path: string } | { kind: "item"; key: string; title: string };
@@ -40,8 +40,14 @@ export function viewingSource(): ViewingSource | null {
     const d = app.detail;
     return d && d.key === app.selected ? { kind: "item", key: d.key, title: d.csl?.title ?? "" } : null;
   }
-  const p = wk.page?.path ?? null;
+  const p = pagePath();
   return p ? { kind: "page", path: p } : null;
+}
+
+/** 表示中のページのうち文脈にしてよい物の path。隠しフォルダのページは元にしない（画面の設定で AI の道具に見える範囲を広げない = 選択も拾わない） */
+function pagePath(): string | null {
+  const pg = wk.page;
+  return pg?.path && !pg.hidden && !isHiddenPath(pg.path) ? pg.path : null;
 }
 
 /** 元の鍵（viewing.sel.key・チャットの ctxOff と比べる）: ページ = path・文献 = `item:<key>` */
@@ -87,7 +93,7 @@ export function viewingChanged(key: string | null) {
     listener ごとにマイクロタスクが処理されるのでマイクロタスクでは足りない） */
 export function readViewingSelection() {
   if (!wanted()) return; // 読み手がいなければ何もしない
-  const p = wk.page?.path;
+  const p = pagePath();
   const s = document.getSelection();
   if (!p || !s) return;
   const { text, node } = selectionText(s);

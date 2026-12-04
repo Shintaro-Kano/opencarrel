@@ -15,11 +15,20 @@
       （別の箱のスクロール = チャットの自動追従では閉じない）
    ⑦ 中クリック = 新しいタブ・右ボタンの auxclick では開かない
    ⑧ linkItems（項目の表）: md / md 以外 / 参照フォルダ / 外部で開くだけ / 文献 / URL / 見出し / 未解決
+   ⑨ 隠しフォルダ（設定 › Note ▸ 隠しフォルダを表示 = wiki_settings の show_hidden・実部品 WikiSidebar / WikiDialogs / WikiPage / WikiInfo）:
+      切 = 木に出ない・一覧も読まない・リンク / 最近 / 履歴から開こうとしても開かずに案内（readPage も読まずに断る）・
+      入（wiki-state で読み直す）= いちばん上の隠しフォルダが薄い色の行・開いたときに直下を読む・多すぎれば一言・右クリックは「Finder で表示」だけ
+      （除外フォルダの右クリックの 2 項目も、閉じた後に押した行の path で呼ぶ）・
+      ページは読むだけ（[編集] も [⋯] も無い・[外部で開く] はボタン・新規の場所は vault の直下・バックリンクを読まない・最近開いたページに記録しない）・
+      入 → 切 = 隠しフォルダのページのタブ（どれでも）はホームへ・戻る / 進むから外す・木から消える・知らせは 1 回・
+      起動時に戻したタブ（ui_tabs）が隠しフォルダのページで表示が切 = 状態の読みでホームへ
+   ⑨' 起動時に設定を読めない / 設定を読む前に wiki-state が届く = 切と決めない（戻した隠しフォルダのタブを片付けない・ページは読みに行く）・
+      読めた値が入ならタブはそのまま（この試験は設定を一度も読んでいない状態で走る = ⑨ より前に置く）
    出力 = `wiki nav: ok (N tests)`（N = 列 0 のブロックの数） */
 import assert from "node:assert/strict";
 import { setupHarness } from "./test-harness.mjs";
 
-const { calls, handlers, sleep, waitFor } = setupHarness();
+const { calls, handlers, emit, sleep, waitFor } = setupHarness();
 let tests = 0;
 
 const { mount, unmount, flushSync } = await import("svelte");
@@ -520,6 +529,231 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   assert.deepEqual(labels(LM.linkItems({ t: "none" }, "", c)), [], "コピーする物の無いリンクに空でないメニュー");
   // 書かれたままが空 = コピーを出さない（区切りも）
   assert.deepEqual(labels(LM.linkItems({ t: "ext", url: "https://e" }, "", c)), ["ブラウザで開く"]);
+  tests++;
+}
+
+// ---------- ⑨' 起動時に隠しフォルダの設定を読めない / 読む前に状態が届く ----------
+{
+  const stopWiki = W.initWiki();
+  let fail = true;
+  let release = null;
+  handlers.wiki_settings = () => {
+    if (fail) throw new Error("設定を読めない");
+    return new Promise((r) => (release = () => r({ enabled: true, root: "/v", show_hidden: true })));
+  };
+  handlers.wiki_status = () => ({ enabled: true, root: "/v", workspaces: [{ root: "/v", last_used: 1, exists: true, current: true }] });
+  handlers.wiki_ref_dirs_get = () => ({ dirs: [] });
+  handlers.wiki_front_root = () => ({ root: "/v" });
+  handlers.wiki_list = () => ({ total: 0, count: 0, pages: [], excluded: [] });
+  handlers.wiki_hidden_list = (a) => (a.dir ? { dir: a.dir, entries: [], truncated: false } : { dirs: [".github"] });
+  handlers.wiki_read_hidden = (a) => ({ ...page(a.path, "# 隠し\n"), hidden: true });
+  for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+  tab.wiki = { path: ".github/README.md", root: "/v", scrollTop: 0, editing: false }; // ui_tabs から戻したタブ
+  S.app.tab = tab.id;
+  // 起動の設定の読みが失敗 → 状態の読み: 切と決めない = タブを片付けない
+  await W.loadWikiSettings();
+  assert.equal(W.wk.showHidden, false);
+  await W.loadWikiStatus();
+  await sleep(10);
+  assert.equal(tab.wiki.path, ".github/README.md", "設定を読めないのに戻した隠しフォルダのタブをホームへ戻した");
+  // 読めない間はページを読みに行く（切かどうかは Rust の門 = code hidden_off に任せる）
+  calls.length = 0;
+  assert.equal((await W.readPage(".github/README.md")).hidden, true);
+  assert.ok(calls.some((c) => c.name === "wiki_read_hidden"), "設定を読めない間に隠しフォルダのページを読みに行かない");
+  // wiki-state が設定の読みより先に届いた（読みは遅れて、値は入）= その間も片付けない・読めた値が入ならタブはそのまま
+  fail = false;
+  emit("wiki-state");
+  assert.ok(await waitFor(() => !!release));
+  await sleep(10);
+  assert.equal(tab.wiki.path, ".github/README.md", "設定を読む前に届いた wiki-state で隠しフォルダのタブを片付けた");
+  release();
+  assert.ok(await waitFor(() => W.wk.showHidden), "遅れて読めた入の値が画面に入らない");
+  await sleep(10);
+  assert.equal(tab.wiki.path, ".github/README.md", "入なのに隠しフォルダのタブを片付けた");
+  stopWiki();
+  tests++;
+}
+
+// ---------- ⑨ 隠しフォルダ ----------
+{
+  const R = await import("./recent.svelte.ts");
+  const { default: WikiSidebar } = await import("./WikiSidebar.svelte");
+  const { default: WikiDialogs } = await import("./WikiDialogs.svelte");
+  const { default: WikiPage } = await import("./WikiPage.svelte");
+  const { default: WikiInfo } = await import("./WikiInfo.svelte");
+  const stopWiki = W.initWiki();
+  const stopRecent = R.initRecent();
+  const OFF = W.hiddenOffText();
+  let show = false;
+  const off = () => JSON.stringify({ code: "hidden_off", message: "切" });
+  const kids = {
+    ".github": {
+      dir: ".github",
+      truncated: false,
+      entries: [
+        { path: ".github/README.md", dir: false, kind: "md", media: null, title: "README", size: 10, mtime: 0 },
+        { path: ".github/img.png", dir: false, kind: "media", media: "image", title: "img.png", size: 3, mtime: 0 },
+        { path: ".github/workflows", dir: true },
+      ],
+    },
+    ".github/workflows": { dir: ".github/workflows", truncated: true, entries: [{ path: ".github/workflows/ci.yml", dir: false, kind: "other", media: null, title: "ci.yml", size: 1, mtime: 0 }] },
+    "a/.obsidian": { dir: "a/.obsidian", truncated: false, entries: [] },
+  };
+  const entry = (path) => ({ path, kind: "md", title: path, tags: [], items: [], mtime: 0, size: 1 });
+  handlers.wiki_settings = () => ({ enabled: true, root: "/v", show_hidden: show });
+  handlers.wiki_hidden_list = (a) => {
+    if (!show) throw off();
+    return a.dir ? kids[a.dir] : { dirs: [".github", "a/.obsidian"] };
+  };
+  handlers.wiki_read_hidden = (a) => {
+    if (!show) throw off();
+    return { ...page(a.path, "# 隠し\n[[index]]\n"), hidden: true, title: "隠し" };
+  };
+  handlers.wiki_read_gui = (a) => page(a.path, "# " + a.path + "\n");
+  handlers.wiki_list = () => ({ total: 2, count: 2, pages: [entry("index.md"), entry("a/x.md")], excluded: [] });
+  handlers.wiki_open_path = () => false;
+  handlers.wiki_status = () => ({ enabled: true, root: "/v", workspaces: [{ root: "/v", last_used: 1, exists: true, current: true }] });
+  handlers.wiki_ref_dirs_get = () => ({ dirs: [] });
+  handlers.wiki_front_root = () => ({ root: "/v" });
+  handlers.wiki_chat_status = () => ({ enabled: false });
+  for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+  tab.wiki = { path: null, root: "/v", scrollTop: 0, editing: false };
+  S.app.tab = tab.id;
+  W.applyShowHidden(false);
+  await sleep(10); // 前の場面（⑨'）の読みを済ませてから数える
+  calls.length = 0;
+  await W.loadTree();
+  const target = document.createElement("div");
+  document.body.append(target);
+  const side = mount(WikiSidebar, { target });
+  const dlg = mount(WikiDialogs, { target });
+  flushSync();
+  const rows = () => [...target.querySelectorAll(".wk-tree .wk-row")];
+  const row = (name) => rows().find((b) => b.querySelector(".wk-name")?.textContent.trim() === name);
+  const tick = async () => {
+    flushSync();
+    await sleep(0);
+    flushSync();
+  };
+
+  // 切: 木に出ない・一覧を読まない・開こうとしても開かずに案内・readPage も読まずに断る
+  assert.ok(row("index") && !row(".github"), "切なのに隠しフォルダが木に出た");
+  assert.ok(!calls.some((c) => c.name === "wiki_hidden_list"), "切なのに隠しフォルダの一覧を読んだ");
+  S.app.toast = "";
+  await W.openWikiPage(".github/README.md");
+  assert.deepEqual([tab.wiki.path, S.app.toast], [null, OFF], "切なのに隠しフォルダのページを開いた / 案内が無い");
+  await assert.rejects(W.readPage(".github/README.md"), (e) => e.message === OFF, "切の readPage が案内の文で断らない");
+  assert.ok(!calls.some((c) => c.name === "wiki_read_hidden"), "切なのに wiki_read_hidden を呼んだ");
+
+  // 入（メニュー → wiki-state）: いちばん上の隠しフォルダが薄い色の行・普通のフォルダの中の物はそのフォルダを開くと出る
+  show = true;
+  emit("wiki-state");
+  assert.ok(await waitFor(() => W.wk.showHidden && W.wk.hiddenDirs.length === 2), "入にしても一覧を読まない");
+  await tick();
+  assert.ok(row(".github")?.classList.contains("wk-hid"), "隠しフォルダが薄い色の行で出ない");
+  row("a").click();
+  await tick();
+  assert.ok(row(".obsidian")?.classList.contains("wk-hid"), "普通のフォルダの中の隠しフォルダが出ない");
+  // 開いたときに直下を読む（開かなければ読まない）・中のファイルも薄い色・直下が多ければ一言
+  assert.ok(!calls.some((c) => c.name === "wiki_hidden_list" && c.args.dir === ".github"), "開く前に直下を読んだ");
+  row(".github").click();
+  assert.ok(await waitFor(() => W.wk.hiddenKids.has(".github")), "開いても直下を読まない");
+  await tick();
+  assert.ok(row("README")?.classList.contains("wk-hid") && row("img.png") && row("workflows"), "直下が木に出ない");
+  row("workflows").click();
+  assert.ok(await waitFor(() => W.wk.hiddenKids.has(".github/workflows")));
+  await tick();
+  assert.ok(row("ci.yml") && target.querySelector(".wk-trunc")?.textContent.includes("1"), "多すぎる直下の一言が無い");
+  // 右クリック = 「Finder で表示」だけ（名前の変更・複製・ゴミ箱・新規は出さない）
+  row("README").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+  await tick();
+  assert.equal(W.wk.menu?.kind, "hidden");
+  const items = [...target.querySelectorAll(".wk-menu [role=menuitem]")].map((b) => b.textContent.trim());
+  assert.deepEqual(items, ["Finder で表示"], "隠しフォルダの物の右クリックに書く項目がある");
+  calls.length = 0;
+  target.querySelector(".wk-menu [role=menuitem]").click();
+  assert.ok(await waitFor(() => calls.some((c) => c.name === "wiki_open_path")));
+  assert.deepEqual(calls.find((c) => c.name === "wiki_open_path").args, { path: ".github/README.md", root: "/v", reveal: true });
+  // 除外フォルダの右クリック（同じ形）: 「索引に入れる」「Finder で表示」はメニューを閉じた後も押した行の path で呼ぶ
+  handlers.wiki_exclude_set = () => ({ ok: true });
+  for (const [label, name, want] of [
+    ["索引に入れる", "wiki_exclude_set", { dir: "node_modules", excluded: false, root: "/v" }],
+    ["Finder で表示", "wiki_open_path", { path: "node_modules", root: "/v", reveal: true }],
+  ]) {
+    W.wk.menu = { kind: "excluded", path: "node_modules", x: 0, y: 0 };
+    await tick();
+    calls.length = 0;
+    [...target.querySelectorAll(".wk-menu [role=menuitem]")].find((b) => b.textContent.trim() === label).click();
+    assert.ok(await waitFor(() => calls.some((c) => c.name === name)), `除外フォルダの「${label}」が何も呼ばない`);
+    assert.deepEqual(calls.find((c) => c.name === name).args, want, label);
+    assert.equal(W.wk.menu, null, `「${label}」でメニューが閉じない`);
+  }
+
+  // ページは読むだけ: wiki_read_hidden で読み・[編集] も [⋯] も無い・[外部で開く] はボタン・新規の場所は vault の直下・
+  // バックリンクを読まない・最近開いたページに記録しない（対照 = 普通のページは記録する）
+  const ptarget = document.createElement("div");
+  document.body.append(ptarget);
+  const pg = mount(WikiPage, { target: ptarget });
+  const info = mount(WikiInfo, { target: ptarget });
+  await W.openWikiPage("index.md");
+  assert.ok(await waitFor(() => W.wk.page?.path === "index.md"));
+  assert.ok(await waitFor(() => R.recent.map["/v"]?.[0] === "index.md"), "対照: 普通のページを最近開いたページに記録しない");
+  calls.length = 0;
+  row("README").click();
+  assert.ok(await waitFor(() => W.wk.page?.path === ".github/README.md" && W.wk.page.hidden), "隠しフォルダのページを読まない");
+  await tick();
+  assert.ok(calls.some((c) => c.name === "wiki_read_hidden" && c.args.path === ".github/README.md" && c.args.root === "/v"));
+  assert.ok(!calls.some((c) => c.name === "wiki_read_gui"), "隠しフォルダのページを普通の読み口で読んだ");
+  const ro = [...ptarget.querySelectorAll(".wk-ro")].map((e) => e.textContent.trim());
+  assert.ok(ro.includes("隠しフォルダ（読み取り専用）"), `読み取り専用の印が無い: ${ro}`);
+  assert.ok(!ptarget.querySelector(".wk-edit-btn") && !ptarget.querySelector(".wk-more"), "隠しフォルダのページに [編集] / [⋯] がある");
+  assert.ok([...ptarget.querySelectorAll(".wk-btn")].some((b) => b.textContent.trim() === "外部で開く"), "[外部で開く] が無い");
+  assert.ok(ptarget.textContent.includes("隠しフォルダ（読み取り専用・検索とバックリンクの外）"), "右ペインに隠しフォルダの一行が無い");
+  assert.ok(!calls.some((c) => c.name === "wiki_backlinks"), "隠しフォルダのページのバックリンクを読んだ");
+  assert.equal(FL.currentDir(), "", "隠しフォルダのページから新規を作る場所が vault の直下でない");
+  await sleep(20);
+  assert.equal(R.recent.map["/v"]?.[0], "index.md", "隠しフォルダのページを最近開いたページに記録した");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "e", metaKey: true, bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(tab.wiki.editing, false, "⌘E で隠しフォルダのページを編集にした");
+
+  // 入 → 切: 隠しフォルダのページのタブ（どれでも）はホームへ・戻る / 進むから外す・木から消える・知らせは 1 回
+  await W.openWikiPage("a/x.md");
+  await W.openWikiPage(".github/img.png", true); // 2 枚目のタブ = 隠しフォルダの画像
+  const second = S.app.tabs.find((x) => x.id === S.app.tab);
+  await S.activateTab(tab.id);
+  assert.deepEqual(hist(tab.wiki).back.map((h) => h[0]), [null, "index.md", ".github/README.md"]);
+  await W.goHistory(-1);
+  assert.equal(tab.wiki.path, ".github/README.md");
+  assert.deepEqual(hist(tab.wiki), { back: [[null, 0], ["index.md", 0]], fwd: [["a/x.md", 0]] });
+  S.app.toast = "";
+  show = false;
+  emit("wiki-state");
+  assert.ok(await waitFor(() => !W.wk.showHidden), "切にしても画面が切にならない");
+  await tick();
+  assert.deepEqual([tab.wiki.path, second.wiki.path], [null, null], "隠しフォルダのページのタブをホームに戻さない");
+  assert.deepEqual(hist(tab.wiki), { back: [[null, 0], ["index.md", 0]], fwd: [["a/x.md", 0]] }, "履歴を壊した");
+  assert.equal(S.app.toast, "隠しフォルダの表示が切なので、隠しフォルダのページのタブをホームに戻しました");
+  assert.ok(!row(".github") && !row(".obsidian") && !row("README"), "切にしても木に隠しフォルダが残った");
+  assert.equal(W.wk.hiddenKids.size, 0);
+  // 履歴に隠しフォルダのページがあった場合も外す（ホームに戻ったタブの戻る先に残さない）
+  tab.wiki.back = [{ path: "index.md", scrollTop: 0 }, { path: ".github/c.md", scrollTop: 0 }];
+  W.settleHidden();
+  assert.deepEqual(hist(tab.wiki).back, [["index.md", 0]], "履歴から隠しフォルダのページを外さない");
+  // 起動時に戻したタブ（ui_tabs）が隠しフォルダのページ・表示は切 = 状態の読みでホームへ
+  second.wiki.path = ".github/README.md";
+  await W.loadWikiStatus();
+  assert.equal(second.wiki.path, null, "起動時に戻した隠しフォルダのタブを切のまま残した");
+
+  unmount(info);
+  unmount(pg);
+  unmount(dlg);
+  unmount(side);
+  target.remove();
+  ptarget.remove();
+  stopRecent();
+  stopWiki();
+  await S.closeTab(second.id);
   tests++;
 }
 

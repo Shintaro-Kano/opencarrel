@@ -341,6 +341,28 @@ pub(crate) fn wiki_reveal_only(path: &Path, mode: u32) -> bool {
     mode & 0o111 != 0 || !WIKI_OPEN_EXT.contains(&ext.as_str())
 }
 
+/// 隠しフォルダの中のファイルを asset で配信 / 遷移してよいか（ファイルシステムを読むだけ）: 設定が入（on）で、p がこのプロセスで配信中の
+/// ワークスペースの root（参照フォルダは含めない）のどれかの中の、隠しフォルダの中の `.` で始まらない通常のファイル（paths::resolve_hidden が通る =
+/// symlink 越し・外・`..` は不可）。Tauri の asset scope は `.` 始まりの区画に当たらない = これが無いと隠しフォルダの画像・PDF は 403
+pub(crate) fn wiki_hidden_asset_ok(on: bool, roots: &[PathBuf], p: &Path) -> bool {
+    use openref_core::wiki::{paths::resolve_hidden, scan, strip_root};
+    on && roots.iter().any(|r| {
+        strip_root(r, p).is_some_and(|rel| !rel.is_empty() && scan::hidden(&rel) && resolve_hidden(r, &rel, false).is_ok())
+    })
+}
+
+/// wiki_open_path の隠しフォルダの枝: 設定が入（on）で、path が隠しフォルダの中のファイルかフォルダ（paths::resolve_hidden）なら
+/// Some(普通の枝と同じ戻り値 = (実体, Finder で表示する))。開き方は普通のフォルダの中と同じ（reveal = Finder で表示・他は wiki_open_verdict =
+/// 許可一覧の外の拡張子・実行ビット・「このアプリで開く」の指定は Finder で表示・フォルダはパッケージ形式だけ）。切・隠しフォルダの物でない = None（普通の枝）
+pub(crate) fn wiki_open_hidden(root: &Path, path: &str, on: bool, reveal: bool, en: bool) -> Option<Result<(PathBuf, bool), String>> {
+    use openref_core::wiki::paths::resolve_hidden;
+    if !on {
+        return None;
+    }
+    let (_, abs) = resolve_hidden(root, path, false).or_else(|_| resolve_hidden(root, path, true)).ok()?;
+    Some(if reveal { Ok((abs, true)) } else { wiki_open_verdict(abs, false, en) }.map_err(|e| crate::hide_paths(e, &[root])))
+}
+
 /// 「通常のファイルではありません: <パス>」（開く先・参照フォルダの実体の検査で共通）
 pub(crate) fn wiki_not_regular_file(en: bool, p: impl std::fmt::Display) -> String {
     format!(
@@ -373,7 +395,6 @@ pub(crate) fn wiki_open_resolve(root: &Path, path: &str, reveal: bool, en: bool)
 ///   バンドル・存在しない物は拒否）。`.` 始まりの区画を含むものは Finder で表示に落とす
 /// - どちらも許可一覧の外の拡張子・実行ビット付き（wiki_reveal_only）・「このアプリで開く」の拡張属性付きは Finder で表示に落とす
 pub(crate) fn wiki_open_target(root: &Path, path: &str, en: bool) -> Result<(PathBuf, bool), String> {
-    use std::os::unix::fs::PermissionsExt;
     let given = Path::new(path.trim());
     let outside = given.is_absolute() && openref_core::wiki::strip_root(root, given).is_none();
     let (abs, hidden) = if outside {
@@ -394,6 +415,13 @@ pub(crate) fn wiki_open_target(root: &Path, path: &str, en: bool) -> Result<(Pat
             false,
         )
     };
+    wiki_open_verdict(abs, hidden, en)
+}
+
+/// 開く先の実体 abs の扱い（wiki_open_target と隠しフォルダの枝が共用）: フォルダはパッケージ形式だけ Finder で表示・他のフォルダとファイルでない物は拒否・
+/// ファイルは hidden（外の文書の隠しフォルダ）・許可一覧の外の拡張子 / 実行ビット・「このアプリで開く」の指定なら Finder で表示
+pub(crate) fn wiki_open_verdict(abs: PathBuf, hidden: bool, en: bool) -> Result<(PathBuf, bool), String> {
+    use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(&abs).map_err(err)?;
     if meta.is_dir() {
         // iWork のパッケージ形式（ディレクトリ）は Finder で表示するだけ。それ以外のディレクトリ・バンドルは拒否

@@ -7,13 +7,13 @@ import { app, closeTab, frontWiki, toast } from "../state.svelte";
 import { baseName, dirOf } from "./render/asset.ts";
 import type { WikiCreateResult, WikiDuplicateResult, WikiMkdirResult, WikiRenamePreview, WikiRenameResult, WikiTrashResult } from "./types";
 import { dirty, discardEdit, ed, holdAutosave, renamed, resumeAutosave } from "./edit.svelte";
-import { canLeave, isRefPath, loadAll, onShown, openWikiPage, rewriteHistory, shownRoot, wikiArgs, wk } from "./wiki.svelte";
+import { canLeave, isHiddenPath, isRefPath, loadAll, onShown, openWikiPage, rewriteHistory, shownRoot, wikiArgs, wk } from "./wiki.svelte";
 import { errText } from "../err";
 
-/** 今のフォルダ（前面のページのフォルダ・ホームなら vault の直下 = ""・参照フォルダのページを見ているときも vault の直下） */
+/** 今のフォルダ（前面のページのフォルダ・ホームなら vault の直下 = ""・参照フォルダ / 隠しフォルダのページを見ているときも vault の直下 = 書けない所に作らない） */
 export function currentDir(): string {
   const p = frontWiki()?.path;
-  return isRefPath(p) ? "" : dirOf(p);
+  return isRefPath(p) || isHiddenPath(p) ? "" : dirOf(p);
 }
 
 /** ヘッダーの [＋ 新規]: 新規ページ… / 新規フォルダ… のメニュー（作る場所 = 今のフォルダ）。開いているときの再押下は閉じる

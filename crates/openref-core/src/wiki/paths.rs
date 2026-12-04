@@ -5,9 +5,13 @@
 //! - `scan::hidden`: vault 相対のどれかの区画が `.` 始まり（.git / .obsidian / .trash 等 = 走査が拾わない物）
 //! - app の `wiki_has_dot_segment`: 区画が `.` / `..` そのもの（字面で外へ出る形。遷移の許可リストの規則なので app に置いたまま）
 //! - `dot_component`: 絶対パスのどれかの区画が `.` 始まり（ワークスペースの外の文書の隠しフォルダ = Finder で表示に落とす）
+//!
+//! `resolve_hidden` は `scan::hidden` の物のうち、隠しフォルダの中の物だけを開ける別の口（GUI の隠しフォルダの表示 = `wiki::hidden`）。
+//! 上の検査は resolve_hidden と別（登録表・索引・書込は隠しを拒む）
 
 use super::{scan, strip_root};
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 /// p が root の中（root そのものは除く）で隠し区画（`scan::hidden`）を含まなければ vault 相対。字面で見る（ファイルシステムに
 /// 触らない）= symlink で外へ出ないことまで見るなら canonical なパスを渡す
@@ -97,6 +101,63 @@ pub fn resolve_existing(root: &Path, given: &Path, opts: Opts) -> Result<(String
     }
     if !(canon.is_file() || opts.allow_dir && canon.is_dir()) {
         return Err(Reject::NotFile(rel));
+    }
+    Ok((rel, canon))
+}
+
+/// `resolve_hidden` の拒否の理由（判定の順）
+#[derive(Debug)]
+pub enum HiddenReject {
+    /// 絶対パスがワークスペースの外（字面）
+    Outside,
+    /// 空・`.` / `..` / 空の区画・root そのもの（字面）
+    DotDot,
+    /// 名前が `.` で始まるファイル（隠しフォルダの中でも出さない）
+    DotFile,
+    /// 隠しフォルダ（`.` で始まるフォルダ）の中ではない = 普通のページは索引の口で読む
+    NotHidden,
+    /// 無い・辿れない
+    Missing(std::io::Error),
+    /// 種類が違う（ファイルを求めてフォルダ・フォルダを求めてファイル・その他）
+    NotKind,
+    /// 本体か途中が symlink（実体のワークスペース相対が字面と違う = ワークスペースの外・別の場所を指す）
+    ViaSymlink,
+}
+
+/// 隠しフォルダの中のエントリの解決: given（ワークスペース相対か中の絶対パス）→ (ワークスペース相対（NFC）, canonical)。
+/// dir = フォルダを求める（一覧）・false = 通常のファイル（読む・配信する）。この順に見る: 字面（外・`..`・空の区画）→ 名前が `.` 始まりの
+/// ファイル → 隠しフォルダの中か（ファイルは親のどれか・フォルダは自身を含むどれかの区画が `.` 始まり）→ lstat の種類（symlink は不可）→
+/// canonicalize したワークスペース相対が字面と同じ（途中に symlink が無い・大小の綴りも同じ）。root は canonical を渡す
+pub fn resolve_hidden(root: &Path, given: &str, dir: bool) -> Result<(String, PathBuf), HiddenReject> {
+    let given: String = given.trim().nfc().collect();
+    // ファイルを指すパスの末尾の `/` は空の区画（絶対パスの末尾の `/` は strip_root が落とすので先に見る）
+    if !dir && given.ends_with('/') {
+        return Err(HiddenReject::DotDot);
+    }
+    let rel = if Path::new(&given).is_absolute() { strip_root(root, Path::new(&given)).ok_or(HiddenReject::Outside)? } else { given.trim_end_matches('/').to_string() };
+    let segs: Vec<&str> = rel.split('/').collect();
+    if rel.is_empty() || segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err(HiddenReject::DotDot);
+    }
+    let last = segs[segs.len() - 1];
+    if !dir && last.starts_with('.') {
+        return Err(HiddenReject::DotFile);
+    }
+    let dirs = if dir { &segs[..] } else { &segs[..segs.len() - 1] };
+    if !dirs.iter().any(|s| s.starts_with('.')) {
+        return Err(HiddenReject::NotHidden);
+    }
+    let abs = root.join(&rel);
+    let md = std::fs::symlink_metadata(&abs).map_err(HiddenReject::Missing)?;
+    if md.file_type().is_symlink() {
+        return Err(HiddenReject::ViaSymlink);
+    }
+    if !(if dir { md.is_dir() } else { md.is_file() }) {
+        return Err(HiddenReject::NotKind);
+    }
+    let canon = std::fs::canonicalize(&abs).map_err(HiddenReject::Missing)?;
+    if strip_root(root, &canon).as_deref() != Some(rel.as_str()) {
+        return Err(HiddenReject::ViaSymlink);
     }
     Ok((rel, canon))
 }

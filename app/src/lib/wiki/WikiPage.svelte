@@ -521,15 +521,17 @@
           aria-pressed={editing}
           title={editing ? t("表示（⌘E で切替）") : t("編集（⌘E で切替）")}
           onclick={() => void setEditing(!editing)}>{shown?.kind === "html" ? t("ソース") : t("編集")}</button>
-      {:else if shown && !external && (shown.kind === "md" || shown.kind === "html")}
+      {:else if shown && !external && !shown.hidden && (shown.kind === "md" || shown.kind === "html")}
         <span class="wk-ro" title={shown.truncated ? t("長いページのため途中までしか読めていません（全体を書き戻せないので編集できません）") : t("UTF-8 でない文字を含むため編集できません（書き戻すと文字が壊れます）")}>{t("編集不可")}</span>
       {/if}
       {#if external}
         <span class="wk-ro" title={external}>{t("参照フォルダ（読み取り専用）")}</span>
+      {:else if shown?.hidden}
+        <span class="wk-ro" title={shown.path}>{t("隠しフォルダ（読み取り専用）")}</span>
       {/if}
       {#if shown}
-        {#if external}
-          <!-- 参照フォルダのページは [⋯] が無い（名前の変更・ゴミ箱をしない）= [外部で開く] はボタンのまま -->
+        {#if external || shown.hidden}
+          <!-- 参照フォルダ・隠しフォルダのページは [⋯] が無い（名前の変更・ゴミ箱をしない）= [外部で開く] はボタンのまま -->
           <button class="wk-btn" title={t("既定のアプリで開く")} onclick={() => void openPath(shown.abs_path)}>{t("外部で開く")}</button>
         {:else}
           <button class="wk-btn wk-more" title={t("ページの操作（外部で開く・分割・見出しの色・名前の変更 ほか）")} aria-label={t("ページの操作（外部で開く・分割・見出しの色・名前の変更 ほか）")} aria-haspopup="menu" aria-expanded={wk.menu?.kind === "page"} onclick={(e) => openMenu(e, e.detail === 0)} onkeydown={moreKey}>⋯</button>

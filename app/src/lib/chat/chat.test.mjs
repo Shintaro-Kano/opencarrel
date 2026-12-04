@@ -858,6 +858,21 @@ const enter = (o = {}) => ta().dispatchEvent(new KeyboardEvent("keydown", { key:
   flushSync();
   assert.equal(V.viewing.sel, null, "選択のチップの × で外れない");
   assert.deepEqual(CH.currentContext(), { path: "notes/a.md" }, "選択の × でページまで外した");
+  // 隠しフォルダのページ（wiki_read_hidden の hidden）= 見ている物にしない・選択も拾わない・文脈にもチップにも出さない
+  // （画面の設定で AI の道具に見える範囲を広げない。対照 = 上の普通のページは拾っている）
+  const shownPage = W.wk.page;
+  W.wk.page = { ...shownPage, path: ".git/config", abs_path: "/v/.git/config", hidden: true, title: "config" };
+  flushSync();
+  assert.equal(V.viewingSource(), null, "隠しフォルダのページを見ている物にした");
+  V.viewing.sel = null;
+  pick(pageEl.querySelector("p").firstChild, 0, 2);
+  await sleep(0);
+  assert.equal(V.viewing.sel, null, "隠しフォルダのページの選択を拾った");
+  assert.equal(CH.currentContext(), undefined, "隠しフォルダのページを文脈に添えた");
+  assert.ok(!$$(".wk-ch-ctx .wk-ch-chip-text").some((e) => e.textContent.includes(".git")), "隠しフォルダのページをチップに出した");
+  W.wk.page = shownPage;
+  flushSync();
+  assert.deepEqual(V.viewingSource(), { kind: "page", path: "notes/a.md" }, "普通のページに戻っても見ている物に戻らない");
   V.viewing.sel = null;
   pageEl.remove();
   out.remove();

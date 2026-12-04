@@ -92,8 +92,8 @@ const wroteFffd = new Set<string>();
 /** 編集できるページか（md / html の本文を全部読めた・照合の hash がある。途中までのページ・UTF-8 でない疑いのあるページ
     （core の read = wiki_read_gui に lossy の印が無いので U+FFFD で判定）を書き戻すと壊す） */
 export function editable(p: WikiPageData | null | undefined): boolean {
-  // 参照フォルダのファイルは読み取り専用（索引に無い・wiki_save はワークスペースの外を受けない）
-  if (!p || p.external || (p.kind !== "md" && p.kind !== "html") || p.content == null || !p.sha256) return false;
+  // 参照フォルダ・隠しフォルダのファイルは読み取り専用（索引に無い・wiki_save はワークスペースの外と隠しフォルダの中を受けない）
+  if (!p || p.external || p.hidden || (p.kind !== "md" && p.kind !== "html") || p.content == null || !p.sha256) return false;
   return !p.truncated && (!p.content.includes("\uFFFD") || wroteFffd.has(p.path));
 }
 

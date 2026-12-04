@@ -1125,7 +1125,7 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
 }
 
 // ---- ⑲ 写しの表（SHELF）は 1 つ: 表の項目は 退避 / 復元 / 初めての root / 未設定になったとき の全部に効く・wk の項目は「写す」か「写さない」のどちらかに分けてある ----
-// 22 項目は 1 つの表から作る（型・SHELF_KEYS・takeShelf・blankShelf・putShelf・初期化が同じ表を見る）
+// 24 項目は 1 つの表から作る（型・SHELF_KEYS・takeShelf・blankShelf・putShelf・初期化が同じ表を見る）
 {
   await reset([[null, "/ws/a"], [null, "/ws/b"]], 0);
   const W_ = W.wk;
@@ -1152,7 +1152,7 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   await reset([[null, "/ws/a"], [null, "/ws/b"]], 0);
   // wk の項目の全部 = 写す（SHELF_KEYS）か、写さない（前面のページ・表示の好み・進行中の印・メニューとダイアログ = 下の一覧）のどちらか。
   // 新しい項目を wk に足したら、表に足すかこの一覧に足すかを決めないと落ちる
-  const NOT_SHELVED = ["treeLoading", "page", "pageError", "headings", "scrollTo", "findRequest", "stamp", "changed", "embedGen", "infoOpen", "headColors", "reindexing", "tocOpen", "prefsReady", "searching", "split", "dialog", "menu"];
+  const NOT_SHELVED = ["treeLoading", "page", "pageError", "headings", "scrollTo", "findRequest", "stamp", "changed", "embedGen", "infoOpen", "headColors", "reindexing", "tocOpen", "prefsReady", "searching", "split", "dialog", "menu", "showHidden"];
   assert.deepEqual(Object.keys(W_).sort(), [...W.SHELF_KEYS, ...NOT_SHELVED].sort(), "wk の項目が写しの表とも写さない一覧とも合わない");
   assert.deepEqual(W.SHELF_KEYS, Object.keys(W.SHELF), "SHELF_KEYS が表の順でない");
   // 表の項目ごとに目印を置く（型は表の空の値から決める = 表に足した項目は自動でここに入る）
@@ -1173,11 +1173,11 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   // 期待値は試験が持つ（表から作らない = 表の空の値・写し方を書き間違えたら落ちる）。表に足したばかりでここに無い項目だけは表の空の値で見る
   const BLANK = {
     pages: [], excluded: [], treeError: null, tags: [], tagsTotal: 0, inbox: [], inboxTotal: 0, chatLog: [], chatLogTotal: 0, open: [], titleOverrides: [], newDirs: [],
-    q: "", qTags: [], showResults: false, results: [], resultsTotal: 0, sel: 0, searchError: null, error: null, refDirs: [],
+    q: "", qTags: [], showResults: false, results: [], resultsTotal: 0, sel: 0, searchError: null, error: null, refDirs: [], hiddenDirs: [], hiddenKids: [],
   };
   const blankOf = (k) => (Object.hasOwn(BLANK, k) ? BLANK[k] : plain(W.SHELF[k].blank("/x")));
   // 複製して預ける項目（A を離れた後で前の物を書き換えても、A の写しは変わらない）。status は snapshot（同じく変わらない）。ほかは同じ物を預ける
-  const COPIED = ["excluded", "qTags", "refDirs"];
+  const COPIED = ["excluded", "qTags", "refDirs", "hiddenDirs"];
   // 初めての root = 全項目が空
   W.enterRoot("/ws/b");
   for (const k of W.SHELF_KEYS) {

@@ -170,7 +170,7 @@ export function initRecent(): () => void {
     $effect(() => {
       const pg = wk.page;
       const w = frontWiki();
-      if (!pg || pg.external || (pg.kind !== "md" && pg.kind !== "html") || !w || w.path !== pg.path) return;
+      if (!pg || pg.external || pg.hidden || (pg.kind !== "md" && pg.kind !== "html") || !w || w.path !== pg.path) return;
       const root = w.root ?? wk.status?.root;
       if (!root) return;
       untrack(() => void recordVisit(root, pg.path));

@@ -15,6 +15,7 @@ import type {
   WikiBacklink,
   WikiChanged,
   WikiHeading,
+  WikiHiddenDir,
   WikiInboxFile,
   WikiListEntry,
   WikiListResult,
@@ -154,10 +155,10 @@ export const wk = $state({
     | { kind: "folders" },
   /** 浮きメニュー（WikiDialogs・fixed で出す位置 x / y）。種類: page = ページのツールバーの [⋯]（分割・見出しの色・外部で開く + file の 3 項目。
       abs = 外部で開く先・canEdit = 分割を出す・md = 見出しの色を出す）・file = 木のファイルの右クリック（名前の変更・複製・ゴミ箱）・
-      dir = 木のフォルダ・excluded = 索引から除いたフォルダ・new = ヘッダーの [＋ 新規]（dir / new の path = 作る場所のフォルダ）・vault = 名前のメニュー。
+      dir = 木のフォルダ・excluded = 索引から除いたフォルダ・hidden = 隠しフォルダの中の物（読むだけ = Finder で表示だけ）・new = ヘッダーの [＋ 新規]（dir / new の path = 作る場所のフォルダ）・vault = 名前のメニュー。
       keyboard = キーで開いた（最初の項目へ焦点を移す・実行 / Esc の後に opener へ焦点を戻す）・opener = 開いたボタン */
   menu: null as null | {
-    kind: "file" | "page" | "dir" | "excluded" | "new" | "vault";
+    kind: "file" | "page" | "dir" | "excluded" | "hidden" | "new" | "vault";
     path: string;
     x: number;
     y: number;
@@ -171,6 +172,13 @@ export const wk = $state({
   newDirs: new SvelteSet<string>(),
   /** 参照フォルダ（設定 wiki_workspaces[現在の root].ref_dirs・絶対パス・Rust が読む）。その下の pdf / html / 画像 / 動画 / 音声への file:// は内蔵の表示で開く */
   refDirs: [] as string[],
+  /** 隠しフォルダ（名前が `.` で始まるフォルダ）を木に出して読むだけで開く（設定 › Note ▸ 隠しフォルダを表示 = wiki_settings の show_hidden・
+      この Mac の設定 1 つ = 全ワークスペース共通 = 写しに入れない）。中は索引の外（検索・バックリンク・タグに出ない） */
+  showHidden: false,
+  /** いちばん上の隠しフォルダ（wiki_hidden_list {}・vault 相対）。showHidden の間だけ読む */
+  hiddenDirs: [] as string[],
+  /** 開いた隠しフォルダの直下（wiki_hidden_list {dir}・開いたときに読む = 中身の多いフォルダも開かなければ読まない） */
+  hiddenKids: new SvelteMap<string, WikiHiddenDir>(),
 });
 
 /** Tags 箱に読む tag の数（多い順の先頭） */
@@ -270,11 +278,43 @@ export function isRefPath(p: string | null | undefined): boolean {
   return !!p && p.startsWith("/");
 }
 
+/** 隠しフォルダの中のパス = ワークスペース相対で、どれかの区画が `.` で始まる（core の scan::hidden と同じ規則。参照フォルダの絶対パスは除く） */
+export function isHiddenPath(p: string | null | undefined): boolean {
+  return !!p && !p.startsWith("/") && p.split("/").some((s) => s.startsWith("."));
+}
+
+/** 設定 › Note ▸ 隠しフォルダを表示 の値をこの起動で読めた（wiki_settings が通った）。読めるまでは切と決めない =
+    戻したタブを片付けない・ページは読みに行って Rust の門（code hidden_off）に任せる */
+let hiddenKnown = false;
+
+/** 隠しフォルダの表示が切だと分かっている（設定を読めて、その値が切） */
+function hiddenOff(): boolean {
+  return hiddenKnown && !wk.showHidden;
+}
+
+/** 隠しフォルダの表示が切のときの一言（ページ・リンク・履歴から隠しフォルダの物を開こうとしたとき） */
+export function hiddenOffText(): string {
+  return t("隠しフォルダの表示が切です（設定 › Note ▸ 隠しフォルダを表示）");
+}
+
 /** 1 ページを読む。既定の 20 万字では大きなページ（425KB 級）が切れるので 200 万字まで（core の 16MB 上限はそのまま）。
-    絶対パス = 参照フォルダの中のファイル（wiki_read_ref・索引に触らない）。root = そのタブのワークスペース（省けば画面の root） */
+    絶対パス = 参照フォルダの中のファイル（wiki_read_ref・索引に触らない）・隠しフォルダの中 = wiki_read_hidden（読むだけ・索引に触らない・
+    表示が切なら読まずに案内の文で断る）。root = そのタブのワークスペース（省けば画面の root） */
 export function readPage(path: string, root?: string | null): Promise<WikiPageData> {
   const r = root ? { root } : {};
   if (isRefPath(path)) return wikiArgs("wiki_read_ref", { abs: path, max_chars: 2_000_000, ...r });
+  if (isHiddenPath(path)) {
+    if (hiddenOff()) return Promise.reject(new Error(hiddenOffText()));
+    return wikiArgs("wiki_read_hidden", { path, max_chars: 2_000_000, ...r }).then(
+      (pg: WikiPageData) => {
+        if (!root || root === shownRoot()) noteTitle(pg);
+        return pg;
+      },
+      (e: unknown) => {
+        throw errorCode(e) === WIKI_CODES.hiddenOff ? new Error(hiddenOffText()) : e;
+      }
+    );
+  }
   return wikiArgs("wiki_read_gui", { path, max_chars: 2_000_000, ...r }).then((pg: WikiPageData) => {
     if (!root || root === shownRoot()) noteTitle(pg); // 題名の覚えは画面の root の物（読む間に移った root のページの題名を混ぜない）
     return pg;
@@ -530,7 +570,9 @@ export function wikiTabWorkspace(w: TabWiki): string {
     読めなければ知らせる（状態は loadWikiStatus が読み直す） */
 export async function loadWikiSettings() {
   try {
-    const s = await invoke<{ root: string | null }>("wiki_settings");
+    const s = await invoke<{ root: string | null; show_hidden?: boolean }>("wiki_settings");
+    wk.showHidden = s.show_hidden === true; // ページの門を開く前（起動時に戻したタブが隠しフォルダのページでも、判定は読んだ設定で）
+    hiddenKnown = true;
     await loadWikiPrefs();
     // 状態（wiki_status）が届くまでの root（起動直後の Wiki タブの asset URL・vault 名）。届いたら canonical な値で上書き。
     // 届くまでページを描かない（起動の門 = 前面のタブの root が設定と違えば、その揃えも待つ）。未設定なら門は要らない（描く物が無い）
@@ -672,6 +714,10 @@ export async function loadWikiStatus() {
     return;
   }
   settleTabs(st, asked);
+  // 起動時に戻したタブ（ui_tabs）が隠しフォルダのページ = 表示が切と分かっていればホームへ。設定をまだ読めていなければ読み直す
+  // （読めた値が切なら applyShowHidden が片付ける = 読めない間・読む前に届いた wiki-state ではタブを失わない）
+  if (!hiddenKnown) void loadShowHidden();
+  else if (!wk.showHidden) settleHidden();
   if (!asked) {
     // 画面の root を採る（起動・画面の root が履歴から外れた）。外れた root の写しは捨てる（前の root の行を押させない）
     const prev = shownRoot();
@@ -761,6 +807,8 @@ export const SHELF = {
   },
   pages: { copy: "same", blank: (): WikiListEntry[] => [] },
   excluded: { copy: "array", blank: (): string[] => [] },
+  hiddenDirs: { copy: "array", blank: (): string[] => [] },
+  hiddenKids: { copy: "same", blank: () => new SvelteMap<string, WikiHiddenDir>() },
   treeError: { copy: "same", blank: (): string | null => null },
   treeRoot: { copy: "same", blank: (): string | null => null },
   tags: { copy: "same", blank: (): WikiTagCount[] => [] },
@@ -839,6 +887,7 @@ function resetFront() {
   ++searchSeq;
   ++statusSeq;
   ++refSeq;
+  ++hiddenSeq;
   clearTimeout(searchTimer);
   clearTimeout(statusTimer);
   clearTimeout(changeTimer);
@@ -912,6 +961,7 @@ export async function loadTree() {
     wk.excluded = r.excluded ?? [];
     wk.titleOverrides.clear(); // 索引の題名が新しい
     wk.treeError = null;
+    void loadHidden(); // 隠しフォルダ（監視の外 = 木を読み直すたびに一覧も読み直す）
   } catch (e) {
     if (seq !== treeSeq) return;
     wk.treeError = String(e);
@@ -921,6 +971,114 @@ export async function loadTree() {
   } finally {
     if (seq === treeSeq) wk.treeLoading = false;
   }
+}
+
+// ---------- 隠しフォルダ（設定 › Note ▸ 隠しフォルダを表示） ----------
+
+let hiddenSeq = 0;
+/** 隠しフォルダを読んでいるフォルダ（同じフォルダを重ねて読まない） */
+const hiddenLoading = new Set<string>();
+
+/** いちばん上の隠しフォルダを読む（表示が入のときだけ）。開いている隠しフォルダの直下も読み直し、閉じた物の覚えは捨てる。
+    読む間に root が変わった・切になったら捨てる */
+export async function loadHidden() {
+  if (!wk.showHidden || wikiUnset()) return;
+  const seq = ++hiddenSeq;
+  const root = shownRoot();
+  try {
+    const r = await wikiArgs("wiki_hidden_list", {});
+    if (seq !== hiddenSeq || root !== shownRoot() || !wk.showHidden) return;
+    wk.hiddenDirs = r.dirs ?? [];
+    for (const d of [...wk.hiddenKids.keys()]) {
+      if (wk.open.has(d)) void loadHiddenDir(d, true);
+      else wk.hiddenKids.delete(d);
+    }
+  } catch (e) {
+    if (seq !== hiddenSeq || errorCode(e) === WIKI_CODES.hiddenOff) return;
+    toast(`✗ ${t("隠しフォルダを読めません")}: ${errText(e, 160)}`);
+  }
+}
+
+/** 隠しフォルダ dir の直下を読む（木でフォルダを開いたとき・again = 読み直し）。失敗しても空を覚える（開いたままで読み直しを繰り返さない） */
+export async function loadHiddenDir(dir: string, again = false) {
+  if (!wk.showHidden || hiddenLoading.has(dir) || (!again && wk.hiddenKids.has(dir))) return;
+  hiddenLoading.add(dir);
+  const seq = hiddenSeq;
+  const root = shownRoot();
+  try {
+    const r = await wikiArgs("wiki_hidden_list", { dir });
+    if (seq !== hiddenSeq || root !== shownRoot() || !wk.showHidden) return;
+    wk.hiddenKids.set(dir, { entries: r.entries ?? [], truncated: r.truncated === true });
+  } catch (e) {
+    if (seq !== hiddenSeq || root !== shownRoot()) return;
+    wk.hiddenKids.set(dir, { entries: [], truncated: false });
+    if (errorCode(e) !== WIKI_CODES.hiddenOff) toast(`✗ ${t("隠しフォルダを読めません")}: ${errText(e, 160)}`);
+  } finally {
+    hiddenLoading.delete(dir);
+  }
+}
+
+/** 設定 › Note ▸ 隠しフォルダを表示 の値を画面に（起動時・メニューの切替 = wiki-state）。切にしたら木の隠しフォルダを消し、
+    隠しフォルダのページのタブと履歴を片付ける（settleHidden）。入にしたら一覧を読む */
+export function applyShowHidden(on: boolean) {
+  const was = wk.showHidden;
+  wk.showHidden = on;
+  hiddenKnown = true;
+  if (on) {
+    if (!was) void loadHidden();
+    return;
+  }
+  ++hiddenSeq;
+  wk.hiddenDirs = [];
+  wk.hiddenKids.clear();
+  for (const s of shelves.values()) {
+    s.hiddenDirs = [];
+    s.hiddenKids = new SvelteMap();
+  }
+  settleHidden();
+}
+
+/** 設定を読み直して applyShowHidden（wiki-state のたび）。読めなければ今のまま（次の wiki-state で） */
+let showSeq = 0;
+async function loadShowHidden() {
+  const my = ++showSeq;
+  try {
+    const s = await invoke<{ show_hidden?: boolean }>("wiki_settings");
+    if (my !== showSeq) return; // 後から頼んだ読みが勝つ（切替の連打で古い値に戻さない）
+    applyShowHidden(s.show_hidden === true);
+  } catch (e) {
+    console.warn("wiki_settings:", e);
+  }
+}
+
+/** 表示が切の間に隠しフォルダの物を残さない: 隠しフォルダのページを出しているタブ（どの root でも）はそのタブの root のホームへ
+    （履歴は残す）・戻る / 進むの履歴から隠しフォルダのページを外す。タブを動かしたら 1 回だけ知らせる。
+    最近開いたページには初めから記録しない（参照フォルダのページと同じ = recent.svelte） */
+export function settleHidden() {
+  let moved = 0;
+  for (const tab of app.tabs) {
+    const w = tab.wiki;
+    if (!w) continue;
+    if (isHiddenPath(w.path)) {
+      w.path = null;
+      w.scrollTop = 0;
+      w.editing = false;
+      moved++;
+    }
+    for (const k of ["back", "fwd"] as const) {
+      const list = w[k];
+      if (!list?.length) continue;
+      const out: { path: string | null; scrollTop: number }[] = [];
+      for (const h of list) {
+        if (isHiddenPath(h.path)) continue;
+        if (out.length && out[out.length - 1].path === h.path) continue;
+        out.push(h);
+      }
+      while (out.length && out[out.length - 1].path === w.path) out.pop();
+      if (out.length !== list.length) w[k] = out;
+    }
+  }
+  if (moved) toast(t("隠しフォルダの表示が切なので、隠しフォルダのページのタブをホームに戻しました"), 8000);
 }
 
 let tagsSeq = 0;
@@ -1080,6 +1238,7 @@ export function initWiki(): () => void {
   void on("wiki-state", () => {
     void loadWikiStatus();
     void loadRefDirs();
+    void loadShowHidden();
   });
   // ⌘Q・窓の ×（ワークスペースがあるときだけ Rust が終了を保留して出す）= 保存してから答える。答えないと Rust は 15 秒で終了する
   void on("wiki-exit-request", () => void exitRequest());
@@ -1200,6 +1359,11 @@ export function onShown(w: TabWiki | null | undefined): w is TabWiki {
 /** ページを開く。newTab = 新しい Wiki タブ（⌘クリック・ItemDetail の Wiki 節）・それ以外は前面の Wiki タブの中で遷移 */
 export async function openWikiPage(path: string | null, newTab = false, heading?: string, edit = false) {
   if (wikiUnset()) return;
+  // 隠しフォルダの物（リンク・最近・履歴から）= 表示が切なら開かずに案内だけ
+  if (isHiddenPath(path) && hiddenOff()) {
+    toast(hiddenOffText());
+    return;
+  }
   if (!newTab) navSeq++; // 保存を待っている戻る / 進むを取り消す（後から押した遷移が勝つ）
   // 遷移は呼んだときのタブに対して（保存を待つ間に別のタブへ切り替わっても、そのタブの中身を変えない）
   const tabId = app.tab;

@@ -66,7 +66,7 @@ export const INVOKE_DEFAULTS = {
   dbsync_stopped: () => ({ quarantined: [], stuck: [], skipped: [], skipped_total: 0 }),
   // Note・チャット: OFF
   // ワークスペースが未設定のときの形（enabled は常に true・root は null・status は error に未設定の文）
-  wiki_settings: () => ({ enabled: true, root: null }),
+  wiki_settings: () => ({ enabled: true, root: null, show_hidden: false }),
   wiki_status: () => ({ enabled: true, root: null, workspaces: [], error: "ワークスペースのフォルダが未設定です（OpenCarrel の NOTE でフォルダを選ぶ）" }),
   // チャットが無効のときの形（wiki_chat_gui.rs の wiki_chat_status_now の早い return = auth・model は無い・reason はチャットが無効の文）
   wiki_chat_status: () => ({ enabled: false, cli: null, version: null, logged_in: null, mcp: null, reason: "チャットは無効です（設定 › Note › チャット）", state: "off", session_id: null, root: null }),
@@ -89,6 +89,9 @@ export const INVOKE_DEFAULTS = {
     truncated: false,
     content: "",
   }),
+  // 隠しフォルダ（core wiki/hidden.rs の list / read）: 隠しフォルダなし・読みは read と同じ形 + hidden
+  wiki_hidden_list: (a) => (a.dir ? { dir: a.dir, entries: [], truncated: false } : { dirs: [] }),
+  wiki_read_hidden: (a) => ({ path: a.path, abs_path: `/v/${a.path}`, kind: "other", size: 0, mtime: 0, hidden: true, media: null, title: a.path.slice(a.path.lastIndexOf("/") + 1) }),
   wiki_backlinks: (a) => ({ target: a.path ?? a.key ?? null, total: 0, count: 0, pages: [] }), // target = 渡した path か key
   wiki_tags: () => ({ total: 0, count: 0, tags: [] }),
   wiki_inbox: (a) => ({ dir: `${a.dir ?? "ingest"}/`, total: 0, count: 0, files: [] }),

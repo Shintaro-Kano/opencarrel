@@ -230,11 +230,20 @@
         disabled={wk.reindexing || !!wk.status?.rebuilding || !!wk.status?.frontError}
         title={wk.status?.frontError ? t("ワークスペースを切り替えられない間は作り直せません（作り直すと前のワークスペースの索引になります）") : t("ワークスペースを全部読み直して索引を作り直す（監視も張り直す）")}
         onclick={() => ((wk.menu = null), void reindex())}><span class="wk-menu-check" aria-hidden="true"></span><span class="wk-menu-name">{t("索引を作り直す")}</span></button>
+    {:else if m.kind === "hidden"}
+      <!-- 隠しフォルダとその中（木の薄い色の行）= 読むだけ: 名前の変更・複製・ゴミ箱・新規は出さない -->
+      <div class="wk-menu-head" title={m.path}>{baseName(m.path)}</div>
+      <button role="menuitem" onclick={() => {
+          const path = m.path; // 閉じる前に読む（m は wk.menu の写し = 閉じると null）
+          wk.menu = null;
+          void revealInFinder(path);
+        }}>{t("Finder で表示")}</button>
     {:else if m.kind === "excluded"}
       <!-- 索引から除いたフォルダ（木の薄い行） -->
       <div class="wk-menu-head" title={m.path}>{baseName(m.path)}/</div>
-      <button role="menuitem" onclick={() => ((wk.menu = null), void setExcluded(m.path, false))}>{t("索引に入れる")}</button>
-      <button role="menuitem" onclick={() => ((wk.menu = null), void revealInFinder(m.path))}>{t("Finder で表示")}</button>
+      <!-- path は閉じる前に読む（m は wk.menu の写し = 閉じると null） -->
+      <button role="menuitem" onclick={() => { const path = m.path; wk.menu = null; void setExcluded(path, false); }}>{t("索引に入れる")}</button>
+      <button role="menuitem" onclick={() => { const path = m.path; wk.menu = null; void revealInFinder(path); }}>{t("Finder で表示")}</button>
     {:else if m.kind === "file" || m.kind === "page"}
       {#if m.kind === "page"}
         <!-- ページのツールバーの [⋯]: 表示の切替（チェック = 今の状態）→ 外部で開く → ファイルの操作（木の右クリックと同じ 3 つ） -->
