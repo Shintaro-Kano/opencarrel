@@ -3947,7 +3947,7 @@ test('a popup left open hides the window button when the record turns into anoth
 
 /* ===== URL の規則は pdfbytes.js の 1 つ（urlIds・cleanDoi・looksLikePdfUrl / hasPdfExtension・samePage・pmcLinkFor）。
    content.js の analyze（メタ・リンクなし = URL 由来の規則だけ）と popup の URL だけの解析に同じ入力を通し、同じ答えを表明する。
-   表の入力は URL の規則の調査（2026-11-14）の物。前置きは EZproxy の login?url= 型 ===== */
+   表の入力は URL の規則の調査の物。前置きは EZproxy の login?url= 型 ===== */
 const X7_PROXY = 'https://login.ezproxy.u.ac.jp/login?url=';
 const X7 = 'https://pub.example.org';
 function x7Content(url, proxy = null, { links = [], fullText = [] } = {}) {

@@ -738,6 +738,15 @@ main.sbw.wk-main-noinfo, main.sbw.lib-nodetail { --sb-col: max(180px, min(var(--
    order: 1 = ヘッダーの最後（処理中のスピナーは検索欄の後に出る = 出ても消えてもボタンが動かない） */
 .nm-wrap { position: relative; margin-left: auto; order: 1; }
 .nm-caret { color: var(--dim); font-size: 10px; margin-left: 2px; }
+.newref:disabled { opacity: 0.5; cursor: default; }
+.newref:disabled:hover { border-color: var(--border); color: inherit; }
+/* 読むだけの印（ヘッダーの「＋ 追加」の左隣・押すと同期の窓） */
+.ro-badge {
+  margin-left: auto; order: 1; white-space: nowrap; font-size: 11px; padding: 3px 9px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--accent-soft); color: var(--dim);
+}
+.ro-badge:hover { border-color: var(--accent); color: var(--accent); }
+.ro-badge + .nm-wrap { margin-left: 8px; }
 .nm-menu {
   position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; min-width: 260px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;

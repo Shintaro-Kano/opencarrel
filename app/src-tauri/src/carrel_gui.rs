@@ -1,5 +1,6 @@
 //! 置き場 `OpenCarrel/`（core `carrel_root`）の GUI の包み。Tauri の command 自体は main.rs（parity の検査が main.rs を読む）。
-//! 画面に出す文のパスはフォルダ名まで（アカウント名を含む親を出さない = `hide_paths`・表示は core の `display_path`）。置き場を変える口は GUI だけ
+//! 画面に出す文のパスはフォルダ名まで（アカウント名を含む親を出さない = `hide_paths`・表示は core の `display_path`）。置き場を変える口は GUI だけ。
+//! 同期（core `dbsync`）が入の間は置き場を変えない・外さない（画面も押せなくするが、ここでも断る = `refuse_while_syncing`）
 
 use openref_core::carrel_root::{self, Candidate, MarkState, Status};
 use openref_core::Db;
@@ -14,16 +15,59 @@ fn core_lock(m: &Mutex<Db>) -> openref_core::Result<std::sync::MutexGuard<'_, Db
     m.lock().map_err(|e| openref_core::CoreError::BadInput(format!("DB lock failed: {e}")))
 }
 
-/// 設定 › Library › 置き場 と初回の案内が読む様子（root のフルパスは渡さない = 画面は display だけ）
-pub(crate) fn status(db: &Mutex<Db>) -> Result<Status, String> {
-    let mut s = carrel_root::status(|| core_lock(db), &home()?).map_err(|e| e.to_string())?;
-    s.root = None;
-    Ok(s)
+/// 保存先タブが読む様子 = core の [`Status`]（MCP / CLI と同じ形）+ 同期が入か（画面が [変更…]・[やめる…] を押せなくする）
+#[derive(serde::Serialize)]
+pub(crate) struct GuiStatus {
+    #[serde(flatten)]
+    pub status: Status,
+    pub sync_on: bool,
 }
 
-/// 候補（既定の ~/OpenCarrel と見つけたクラウドの同期フォルダの中）
-pub(crate) fn candidates() -> Result<Vec<Candidate>, String> {
-    Ok(carrel_root::candidates(&home()?))
+/// 保存先タブと初回の案内が読む様子（root のフルパスは渡さない = 画面は display だけ）
+pub(crate) fn status(db: &Mutex<Db>) -> Result<GuiStatus, String> {
+    let mut s = carrel_root::status(|| core_lock(db), &home()?).map_err(|e| e.to_string())?;
+    s.root = None;
+    let sync_on = sync_on(&*core_lock(db).map_err(|e| e.to_string())?)?;
+    Ok(GuiStatus { status: s, sync_on })
+}
+
+/// 同期が入の間に置き場を変える・外すを断る文（画面の守りと同じ趣旨）
+pub(crate) const SYNC_ON_REFUSED: &str = "同期している間は保存先を変えられません。先に同期をやめてください。";
+
+fn sync_on(db: &Db) -> Result<bool, String> {
+    openref_core::dbsync::enabled(db).map_err(|e| e.to_string())
+}
+
+/// 同期が入なら断る（置き場を変えると次の同期の回が別の置き場を読み書きする・外すと同期が止まったままになる）
+pub(crate) fn refuse_while_syncing(db: &Mutex<Db>) -> Result<(), String> {
+    if sync_on(&*core_lock(db).map_err(|e| e.to_string())?)? {
+        return Err(SYNC_ON_REFUSED.into());
+    }
+    Ok(())
+}
+
+/// 候補 1 つ = core の [`Candidate`] + 今の OpenCarrel フォルダと同じか（画面は今のフルパスを持たない = 印はここで付ける）
+#[derive(serde::Serialize)]
+pub(crate) struct GuiCandidate {
+    #[serde(flatten)]
+    pub candidate: Candidate,
+    pub current: bool,
+}
+
+/// 候補（既定の ~/OpenCarrel と見つけたクラウドの同期フォルダの中）・今の OpenCarrel フォルダと同じ候補に印（未設定なら印なし）
+pub(crate) fn candidates(db: &Mutex<Db>) -> Result<Vec<GuiCandidate>, String> {
+    let root = carrel_root::root(&*core_lock(db).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(mark_current(carrel_root::candidates(&home()?), root.as_deref()))
+}
+
+fn mark_current(cands: Vec<Candidate>, root: Option<&Path>) -> Vec<GuiCandidate> {
+    cands
+        .into_iter()
+        .map(|c| {
+            let current = root.is_some_and(|r| carrel_root::same_folder(Path::new(&c.path), r));
+            GuiCandidate { candidate: c, current }
+        })
+        .collect()
 }
 
 /// 選んだ結果（画面用）
@@ -34,8 +78,9 @@ pub(crate) struct Chosen {
     pub mark: &'static str,
 }
 
-/// 置き場を選ぶ（検査・作る・印・保存は core）。失敗の文からはパスを畳む（フルパスは stderr）
+/// 置き場を選ぶ（検査・作る・印・保存は core）。失敗の文からはパスを畳む（フルパスは stderr）。同期が入の間は断る
 pub(crate) fn choose(db: &Mutex<Db>, picked: &Path) -> Result<Chosen, String> {
+    refuse_while_syncing(db)?;
     let home = home()?;
     match carrel_root::choose(|| core_lock(db), picked, &home) {
         Ok(c) => {
@@ -62,32 +107,23 @@ pub(crate) fn later(db: &Mutex<Db>) -> Result<(), String> {
     Ok(())
 }
 
-/// メニューの PDF の保存先 › ローカル (Mac 内) の判断
-#[derive(Debug, PartialEq)]
-pub(crate) enum Local {
-    /// 置き場がある = 置き場の窓を開くだけ（設定は書かない = 黙って外さない）
-    OpenCarrel,
-    /// 置き場が無い = managed に切り替えた
-    SwitchedToManaged,
+/// 保存先タブの「Mac 内に切り替える」（以前の設定の Google Drive の利用者）: pdf_write_mode = managed（既にある PDF は動かない）。
+/// 置き場があれば何も書かずに断る（core `disable_drive_mode` = 確認と書き込みは同じ IMMEDIATE の中）
+pub(crate) fn local(db: &Mutex<Db>) -> Result<(), String> {
+    let db = core_lock(db).map_err(|e| e.to_string())?;
+    openref_core::mount::disable_drive_mode(&db).map_err(|e| e.to_string())
 }
 
-/// ローカル (Mac 内) を押したとき: 置き場があれば何も書かずに `OpenCarrel`・無ければ pdf_write_mode = managed にして `SwitchedToManaged`
-pub(crate) fn local(db: &Mutex<Db>) -> openref_core::Result<Local> {
-    let db = core_lock(db)?;
-    if carrel_root::root(&db)?.is_some() {
-        return Ok(Local::OpenCarrel);
-    }
-    openref_core::mount::disable_drive_mode(&db)?;
-    Ok(Local::SwitchedToManaged)
-}
-
-/// 置き場の窓の「置き場の設定を外す」: 置き場の設定を消し、これからの PDF は置き場を選ぶ前の保存先へ戻す（置き場を選んでいる間も
+/// 保存先タブの「OpenCarrel フォルダを使うのをやめる…」: 置き場の設定を消し、これからの PDF は置き場を選ぶ前の保存先へ戻す（置き場を選んでいる間も
 /// pdf_write_mode は元の値のまま = drive だった利用者は drive・managed は managed）。pdf_write_mode が未設定のときだけ managed を
 /// 書く（初回の案内を出し直さない = `later` と同じ）。既にある PDF と置き場のフォルダには触らない。読む・書くは同じ IMMEDIATE の中。
-/// 戻り値 = 外した後の保存先（"managed" / "drive"）
+/// 同期が入なら何も書かずに断る（同じ IMMEDIATE の中で確かめる）。戻り値 = 外した後の保存先（"managed" / "drive"）
 pub(crate) fn clear(db: &Mutex<Db>) -> Result<String, String> {
     let db = db.lock().map_err(|e| e.to_string())?;
     let tx = db.write_tx().map_err(|e| e.to_string())?;
+    if sync_on(&db)? {
+        return Err(SYNC_ON_REFUSED.into());
+    }
     tx.execute("DELETE FROM settings WHERE key = ?1", [carrel_root::KEY_ROOT]).map_err(|e| e.to_string())?;
     // 行が無ければ NULL（= 未設定）
     let mode: Option<String> = tx
@@ -233,6 +269,32 @@ pub(crate) fn consolidate_source(index: usize) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    /// 候補の「今の保存先」の印: 未設定なら無し・今の OpenCarrel フォルダと同じ候補だけ（symlink を通して選んだ・字面が NFD でも同じ）
+    #[test]
+    fn candidates_mark_only_the_current_folder() {
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("openref-carrel-cands-{}-{}", std::process::id(), openref_core::keys::new_key()));
+        let gd = dir.join("Library/CloudStorage/GoogleDrive-x/マイドライブ");
+        std::fs::create_dir_all(&gd).unwrap();
+        let home = std::fs::canonicalize(&dir).unwrap();
+        let cands = || openref_core::carrel_root::candidates(&home);
+        let marks = |root: Option<&Path>| super::mark_current(cands(), root).iter().map(|c| (c.candidate.kind, c.current)).collect::<Vec<_>>();
+        assert_eq!(cands().len(), 2, "既定と Google Drive の 2 つ");
+        assert_eq!(marks(None), [("default", false), ("cloud", false)], "未設定なのに印を付けた");
+        let local = home.join("OpenCarrel");
+        std::fs::create_dir_all(&local).unwrap();
+        assert_eq!(marks(Some(&local)), [("default", true), ("cloud", false)]);
+        let link = home.join("link-to-local");
+        std::os::unix::fs::symlink(&local, &link).unwrap();
+        assert_eq!(marks(Some(&link)), [("default", true), ("cloud", false)], "実体が同じなのに印が無い");
+        // まだ無い Google Drive の中の候補を、NFD の字面で覚えている（実ディスクの canonicalize は NFD を返すことがある）
+        let nfd = home.join("Library/CloudStorage/GoogleDrive-x/マイト\u{3099}ライフ\u{3099}/OpenCarrel").to_string_lossy().into_owned();
+        assert_ne!(nfd, home.join("Library/CloudStorage/GoogleDrive-x/マイドライブ/OpenCarrel").to_string_lossy(), "NFD の字面になっていない");
+        assert_eq!(marks(Some(Path::new(&nfd))), [("default", false), ("cloud", true)], "NFD の字面で印が付かない");
+        assert_eq!(marks(Some(&home.join("Elsewhere/OpenCarrel"))), [("default", false), ("cloud", false)], "候補に無いフォルダで印を付けた");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// 置き場の設定を外す: opencarrel_root が消え、PDF の保存先は置き場を選ぶ前の値に戻る（drive → drive・managed → managed・
     /// 未設定 → managed を書く = 初回の案内を出し直さない）。戻り値 = 外した後の保存先・置き場のフォルダには触らない
     #[test]
@@ -336,9 +398,9 @@ mod tests {
         assert!(shown.contains("consolidate-ledger") && !shown.contains("/Users/someone"), "{shown}");
     }
 
-    /// ローカル (Mac 内): 置き場がある → 窓を開くだけで設定を 1 つも書かない / 無い → managed に切り替える（drive だった利用者も）
+    /// Mac 内に切り替える: 置き場がある → 断って設定を 1 つも書かない / 無い → managed に切り替える（drive だった利用者も）
     #[test]
-    fn local_opens_window_when_root_else_switches() {
+    fn local_refuses_when_root_else_switches() {
         let db = openref_core::Db::open_in_memory().unwrap();
         db.set_setting("pdf_write_mode", "drive").unwrap();
         db.set_setting(openref_core::carrel_root::KEY_ROOT, "/x/OpenCarrel").unwrap();
@@ -349,10 +411,44 @@ mod tests {
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
         };
         let before = dump(&m);
-        assert_eq!(super::local(&m).unwrap(), super::Local::OpenCarrel);
+        assert!(super::local(&m).is_err(), "置き場があるのに切り替えた");
         assert_eq!(dump(&m), before, "置き場があるときに設定を書いた");
         m.lock().unwrap().delete_setting(openref_core::carrel_root::KEY_ROOT).unwrap();
-        assert_eq!(super::local(&m).unwrap(), super::Local::SwitchedToManaged);
+        super::local(&m).unwrap();
         assert_eq!(m.lock().unwrap().pdf_write_mode().unwrap(), "managed");
+    }
+
+    /// 同期が入の間は置き場を選ばない・外さない（設定を 1 つも書かない・置き場のフォルダを作らない）。様子は sync_on で知らせる（core の
+    /// Status の欄はそのまま = 平らに並ぶ）。同期を切にすると選べる・外せる
+    #[test]
+    fn choose_and_clear_refuse_while_syncing() {
+        let dir = std::env::temp_dir().join(format!("openref-carrel-sync-{}-{}", std::process::id(), openref_core::keys::new_key()));
+        let root = dir.join("OpenCarrel");
+        let other = dir.join("Other/OpenCarrel");
+        openref_core::carrel_root::ensure_layout(&root, "dev").unwrap();
+        let db = openref_core::Db::open(&dir.join("app/openref.sqlite")).unwrap();
+        db.set_setting("pdf_write_mode", "managed").unwrap();
+        db.set_setting(openref_core::carrel_root::KEY_ROOT, &root.to_string_lossy()).unwrap();
+        db.conn.execute("UPDATE sync_gate SET enabled = 1 WHERE id = 1", []).unwrap();
+        let m = std::sync::Mutex::new(db);
+        let dump = |m: &std::sync::Mutex<openref_core::Db>| -> Vec<(String, String)> {
+            let db = m.lock().unwrap();
+            let mut st = db.conn.prepare("SELECT key, value FROM settings ORDER BY key").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let before = dump(&m);
+        assert_eq!(super::refuse_while_syncing(&m).unwrap_err(), super::SYNC_ON_REFUSED);
+        assert_eq!(super::choose(&m, &other).err().as_deref(), Some(super::SYNC_ON_REFUSED), "同期が入なのに選べた");
+        assert!(!other.exists(), "断ったのに置き場のフォルダを作った");
+        assert_eq!(super::clear(&m).unwrap_err(), super::SYNC_ON_REFUSED, "同期が入なのに外せた");
+        assert_eq!(dump(&m), before, "断ったのに設定を書いた");
+        let v = serde_json::to_value(super::status(&m).unwrap()).unwrap();
+        assert_eq!(v["sync_on"], true);
+        assert!(v.get("display").is_some() && v.get("pdf_write_mode").is_some() && v.get("status").is_none(), "core の Status の欄が平らに並ばない: {v}");
+        m.lock().unwrap().conn.execute("UPDATE sync_gate SET enabled = 0 WHERE id = 1", []).unwrap();
+        assert_eq!(serde_json::to_value(super::status(&m).unwrap()).unwrap()["sync_on"], false);
+        assert_eq!(super::clear(&m).unwrap(), "managed", "同期を切にしても外せない");
+        drop(m);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

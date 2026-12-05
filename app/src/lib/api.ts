@@ -394,7 +394,7 @@ export interface RenameOutcome {
 
 // ── 置き場 OpenCarrel/（Rust の carrel_* = core carrel_root）──
 
-/** = core carrel_root::Status（root のフルパスは画面に渡さない = display だけ） */
+/** = carrel_gui::GuiStatus = core carrel_root::Status（root のフルパスは画面に渡さない = display だけ）+ 同期が入か */
 export interface CarrelStatus {
   root: null;
   display: string | null;
@@ -403,14 +403,17 @@ export interface CarrelStatus {
   mark: "missing" | "mine" | "other_mac" | "broken" | null;
   pdf_write_mode: string | null;
   first_run: boolean;
+  /** 同期が入（保存先タブは保存先を変える口を閉じる・Rust の包みも断る） */
+  sync_on: boolean;
 }
 
-/** = core carrel_root::Candidate */
+/** = carrel_gui::GuiCandidate = core carrel_root::Candidate + 今の OpenCarrel フォルダと同じか（画面は今のフルパスを持たない = 包みが付ける） */
 export interface CarrelCandidate {
   path: string;
   display: string;
   kind: "default" | "cloud";
   exists: boolean;
+  current: boolean;
 }
 
 /** = core consolidate::Origin（元の置き場の種類） */
@@ -484,6 +487,21 @@ export type SyncStatus = {
   /** 保留の行の出どころ（Mac の ID → [行の数, いちばん先の時刻]） */
   held_by: Record<string, [number, string]>;
   waiting: [string, string, string][];
+  /** 今この蔵書が読むだけ（選んだ・置き場が書き込みを拒んだ・置き場の形式が新しい）= 蔵書の編集の口が閉じている */
+  readonly: boolean;
+  /** 利用者が読むだけを選んでいる（置き場が書き込みを拒んで落とした場合も入る） */
+  readonly_chosen: boolean;
+  /** 置き場が書き込みを拒んで読むだけに落とした理由 */
+  readonly_why: string | null;
+  /** 置き場の形式が新しい版なので読むだけ */
+  readonly_format: boolean;
+  /** 別の Mac が履歴を畳んだ = 繋ぎ直すまで止まっている */
+  epoch_moved: boolean;
+  /** この Mac の表示名（置き場の共有の相手に見える名前）と、利用者が付けた名前か */
+  device_name: string;
+  device_name_custom: boolean;
+  /** ゴミ箱の文献とフォルダの数（履歴を畳むときに完全に削除する物） */
+  trash: number;
 };
 /** 同期の窓の表示（置き場はフォルダ名から先だけ） */
 export type SyncView = { carrel: string | null; status: SyncStatus };
@@ -498,7 +516,15 @@ export type SyncPreview = {
   outside_library: number | null;
   /** 置き換えて繋ぐを選べない理由の符号（null = 選べる）: enabled / synced_before / no_other_mac / remote_unknown / no_library / no_backup */
   replace_block: string | null;
+  /** 置き場の履歴が別の Mac で畳まれた（この Mac は前に同期していた）= 繋ぎ直すだけ選べる */
+  rejoin_needed: boolean;
+  /** 置き場の同期の蔵書が読める（読むだけで繋げる） */
+  format_ok: boolean;
 };
+/** 置き換えて繋いだ・繋ぎ直した結果 */
+export type SyncReplaced = { backup: string | null; removed: SyncCounts; run: SyncCycle | null; stopped: string | null };
+/** 履歴を畳んだ結果（写しはファイル名だけ・leftovers = 置き場から消せずに残った前のファイル） */
+export type SyncCompacted = { backup: string | null; purged_items: number; purged_collections: number; removed: number; leftovers: string[] };
 export type SyncCycle = { outcome: "off" | "waiting" | "ok" | "error"; reason: string | null; applied: number; published: number; state: string };
 /** 重複の候補（core dbsync::lists） */
 export type SyncDupItem = { key: string; title: string; first_author: string | null; author_count: number; year: number | null; date_added: string; has_pdf: boolean };
@@ -526,15 +552,30 @@ export type SyncSkipRow = { device: string; device_me: boolean; file: string; li
 export type SyncSkipGroup = { reason: string; count: number; hint: string | null; rows: SyncSkipRow[] };
 export type SyncStopped = { quarantined: SyncStoppedObj[]; stuck: SyncStoppedObj[]; skipped: SyncSkipGroup[]; skipped_total: number };
 
+/** 畳むの失敗が「置き場が書き込みを拒んだ」ときの印（この後ろが理由 = OS の文。dbsync_gui.rs の COMPACT_WRITE_REFUSED と同じ字） */
+export const COMPACT_WRITE_REFUSED = "write-refused:";
+
 export const syncApi = {
   status: () => invoke<SyncView>("dbsync_status"),
   /** 始める前の下見（何も書かない） */
   preview: () => invoke<SyncPreview>("dbsync_preview"),
-  /** 始める（画面が下見を見せて確かめてから）。backup = 始める前の蔵書の写しのファイル名 */
-  enable: () => invoke<{ backup: string | null }>("dbsync_enable"),
+  /** 始める（画面が下見を見せて確かめてから）。readonly = 読むだけで繋ぐ。backup = 始める前の蔵書の写しのファイル名 */
+  enable: (readonly: boolean) => invoke<{ backup: string | null }>("dbsync_enable", { readonly }),
   /** この Mac の蔵書を外して置き場の蔵書に置き換えて始める（画面が 2 段で確かめてから）。写し → 外す → 入 → 1 回取り込む。
       reject = 外す前の失敗（何も変えていない）・stopped = 外した後で同期を始められなかった（蔵書は空・同期は切・run は null） */
-  enableReplace: () => invoke<{ backup: string | null; removed: SyncCounts; run: SyncCycle | null; stopped: string | null }>("dbsync_enable_replace"),
+  enableReplace: (readonly: boolean) => invoke<SyncReplaced>("dbsync_enable_replace", { readonly }),
+  /** 繋ぎ方を変える（true = 読むだけ） */
+  setReadonly: (readonly: boolean) => invoke<void>("dbsync_set_readonly", { readonly }),
+  /** 今この蔵書の編集の口が閉じている理由（軽い = 画面の印と編集の口の守り）。readonly = 読むだけ・epoch = 履歴が畳まれて止まっている */
+  readonly: () => invoke<"readonly" | "epoch" | null>("dbsync_readonly"),
+  /** 繋ぎ直す前の下見: 置き場に入らなくなる変更のある物の数（何も書かない） */
+  rejoinPreview: () => invoke<{ unsent: number }>("dbsync_rejoin_preview"),
+  /** 共有用に履歴を畳む（画面が確かめてから）。emptyTrash = ゴミ箱の物を完全に削除してから */
+  compact: (emptyTrash: boolean) => invoke<SyncCompacted>("dbsync_compact", { emptyTrash }),
+  /** 別の Mac が履歴を畳んだ置き場に繋ぎ直す（画面が確かめてから）。この Mac の蔵書は置き場の蔵書に置き換わる */
+  rejoin: () => invoke<SyncReplaced>("dbsync_rejoin"),
+  /** この Mac の表示名（null・空 = 既定）。戻り値 = 今の表示名 */
+  setName: (name: string | null) => invoke<string>("dbsync_set_name", { name }),
   /** やめる（画面が確かめてから・置き場のファイルは消さない） */
   disable: () => invoke<void>("dbsync_disable"),
   runNow: () => invoke<SyncCycle>("dbsync_run_now"),
@@ -558,6 +599,8 @@ export const carrelApi = {
   /** 置き場の設定を外す（画面が確かめてから）= これからの PDF は置き場を選ぶ前の保存先（未設定なら Mac 内）・既にある PDF は動かない。
       戻り値 = 外した後の保存先 */
   clear: () => invoke<"managed" | "drive">("carrel_clear"),
+  /** 以前の設定の Google Drive から Mac 内へ（画面が確かめてから）= これからの PDF は Mac 内・既にある PDF は動かない */
+  local: () => invoke<void>("carrel_local"),
   /** 既にある PDF をまとめる: 下見（何も書かない）・始める・様子・止める・元の置き場を Finder で開く */
   consolidatePreview: () => invoke<ConsolidatePreview>("carrel_consolidate_preview"),
   consolidateStart: () => invoke<void>("carrel_consolidate_start"),

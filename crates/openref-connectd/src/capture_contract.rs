@@ -610,3 +610,28 @@ async fn capture_rejects_foreign_host_and_origin() {
     let (code, body) = raw(port, req("POST", "/capture/pdf", &ext, "application/pdf", "not a pdf")).await;
     assert!(code != 403 && code >= 400, "PDF でない body は handler の 4xx: {code} {body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_refuses_writes_when_readonly() {
+    // 読むだけで繋いでいる蔵書: 保存・添付・PDF・取り寄せの口は通信の前に 409 + 断りの文。状態と一覧は読める
+    let lib = temp_lib("readonly");
+    let key = add(&lib.st, Some("10.1234/ro"), None, "Readonly paper");
+    lib.st.db().conn.execute_batch("UPDATE sync_gate SET enabled = 1, readonly = 1 WHERE id = 1").unwrap();
+    let port = serve(lib.st.clone()).await;
+    let msg = openref_core::dbsync::READONLY_MSG;
+    let r = post_json(port, "/capture/save", json!({ "doi": "10.9999/never-resolved" })).await;
+    shape("save", &r, 409, &["error"]);
+    assert_eq!(r.1["error"], msg);
+    let r = post_pdf(port, &format!("/capture/attachment?key={key}&source=meta&via=page"), &pdf("Readonly paper doi:10.1234/ro")).await;
+    shape("attachment", &r, 409, &["error"]);
+    let r = post_pdf(port, "/capture/pdf", &pdf("Readonly stub")).await;
+    shape("pdf", &r, 409, &["error"]);
+    let r = post_json(port, "/capture/fetch-oa", json!({ "key": key })).await;
+    shape("fetch-oa", &r, 409, &["error"]);
+    assert_eq!(live_item_count(&lib.st.db()).unwrap(), 1);
+    assert_eq!(lib.st.db().conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let r = get_json(port, "/capture/status").await;
+    shape("status", &r, 200, &["ok", "app", "version", "items"]);
+    let r = get_json(port, "/capture/collections").await;
+    assert_eq!(r.0, 200);
+}

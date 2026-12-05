@@ -192,6 +192,9 @@ fn freshen(ctx: &Ctx, ix: &mut Index) -> Result<Fresh> {
     ix.refresh_if_stale()
 }
 
+/// `status` が握られた索引の進捗を待つ上限（握った直後の stat 走査の間）。過ぎても進捗が出なければ今どおり索引を待つ
+const BUSY_PROGRESS_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
 pub(crate) fn rebuilding(p: u32) -> CoreError {
     CoreError::wiki(codes::REBUILDING, format!("Note の索引を作り直し中です（{p}%）。しばらくしてから呼び直してください"))
 }
@@ -261,12 +264,10 @@ pub fn status(ctx: &Ctx, _a: &Value) -> Result<Value> {
     if let Some((at, moved)) = index::recovered() {
         out["recovered"] = json!({"at": at, "moved_to": moved, "message": "索引が壊れていたので作り直しました"});
     }
-    // 自プロセスが作り直し中（索引を握っている）なら待たずに進捗だけ返す
-    if index::busy() {
-        if let Some(p) = index::progress() {
-            out["rebuilding"] = json!({"percent": p});
-            return Ok(out);
-        }
+    // 自プロセスが作り直し中・読む件数の多い適用の最中（索引を握っている）なら、索引を待たずに進捗だけ返す
+    if let Some(p) = index::busy_progress(BUSY_PROGRESS_WAIT) {
+        out["rebuilding"] = json!({"percent": p});
+        return Ok(out);
     }
     with_index(&at, |ix| {
         match freshen(ctx, ix)? {
@@ -1569,6 +1570,46 @@ mod tests {
         // 監視が落ちた（watched = false）= stat 走査が再開する
         assert_eq!(total(&e.ctx), 4, "監視なしは 5 秒の鮮度規則で走査する");
         assert_eq!(backlinks(&e.ctx, &json!({"path": "a.md"})).unwrap()["total"], 3);
+    }
+
+    /// 背景の走査が冷えたページを多く読んでいる間（初回の索引づくり）、status は索引を待たずに進み具合を返す。
+    /// 済めば件数を返す。読みは門で止めておく（走査は門を開けるまで終わらない = status が索引を待てば、保険の 20 秒で門が開いて
+    /// rebuilding の無い応答になり落ちる。時間の細かい表明に頼らない）
+    #[test]
+    fn status_shows_progress_of_busy_cold_build() {
+        use crate::wiki::index::ReadGate;
+        let e = env("coldstatus");
+        for i in 0..64 {
+            put(&e.root, &format!("p{i}.md"), &format!("# {i}"));
+        }
+        let at = e.ctx.ready().unwrap();
+        let gate = ReadGate::closed();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let g2 = gate.clone();
+        let scan = std::thread::spawn(move || {
+            with_index(&at, |ix| {
+                ix.set_read_gate(Some(g2.clone()));
+                go_tx.send(()).unwrap();
+                let r = ix.refresh();
+                ix.set_read_gate(None);
+                r
+            })
+            .unwrap()
+        });
+        go_rx.recv().unwrap();
+        let g3 = gate.clone();
+        let safety = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            g3.open();
+        });
+        let st = status(&e.ctx, &json!({})).unwrap();
+        assert!(!scan.is_finished(), "status が走査の終わりを待った: {st}");
+        assert_eq!(st["rebuilding"], json!({"percent": 0}), "{st}");
+        gate.open();
+        assert_eq!(scan.join().unwrap(), Fresh::Ok);
+        let st = status(&e.ctx, &json!({})).unwrap();
+        assert_eq!((st["rebuilding"].clone(), st["pages"].clone()), (Value::Null, json!(64)), "{st}");
+        drop(safety); // 保険の thread は待たない（門は開いている = 何もしない）
     }
 
     /// backlinks の抜粋はリンクの形で当てる（needle を含むだけの行・コードブロックの中は選ばない）。md = 抽出器と同じ規則・

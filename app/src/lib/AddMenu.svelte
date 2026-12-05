@@ -10,13 +10,14 @@
        戻す（focusReturn の holdFocus = 窓と同じ規則）
      - 欄の文字は閉じても持ったまま（前の欄と同じ = 貼りかけを失わない）。開いている間は覆いではない（covered() に入れない = 前の欄と同じ）
      - 窓（覆い）が出たら閉じる（⌘⇧N・ドロップの取込・メニューバーの項目 = 窓の下に開いたまま残り、焦点が裏の欄に残っていた）。
+     - 編集の口が閉じている間（app.readonly = 読むだけ・履歴が畳まれて止まっている）はボタンを無効にし、開かない
      - ほかのメニュー（左バーの … / フォルダの行 / 一覧のツールバー = app.labelMenu / folderMenu / listMenu）とは同時に開かない:
        開くときにそれらを閉じ、それらが開いたら閉じる（それらどうしの閉じ合いと同じ型） */
   import { untrack } from "svelte";
   import { holdFocus } from "./focusReturn";
   import { t } from "./i18n.svelte";
   import { composing } from "./input";
-  import { app, covered, openEditorNew, openImportDialog, quickAdd } from "./state.svelte";
+  import { app, covered, editBlockText, openEditorNew, openImportDialog, quickAdd } from "./state.svelte";
 
   let value = $state("");
 
@@ -56,10 +57,10 @@
 </script>
 
 <div class="nm-wrap">
-  <button class="newref" aria-haspopup="menu" aria-expanded={app.newMenu} onclick={() => (app.newMenu = !app.newMenu)} title={t("識別子で登録・PDF を取り込む・手動で作成（⌘N）")}>
+  <button class="newref" aria-haspopup="menu" aria-expanded={app.newMenu} disabled={!!app.readonly} onclick={() => (app.newMenu = !app.newMenu)} title={app.readonly ? editBlockText(app.readonly) : t("識別子で登録・PDF を取り込む・手動で作成（⌘N）")}>
     {t("＋ 追加")} <span class="nm-caret">▾</span>
   </button>
-  {#if app.newMenu}
+  {#if app.newMenu && !app.readonly}
     <div class="nm-menu" role="menu" use:frame>
       <input
         id="quickadd"

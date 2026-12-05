@@ -9,7 +9,7 @@ import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { t } from "../i18n.svelte";
 import { api } from "../api";
 import { activateTab, app, covered, frontViewer, frontWiki, openTab, reveal, setLeaveGuard, setModalGuard, setRootGuard, toast, toggleDetail, toggleViewerSide, type TabWiki } from "../state.svelte";
-import { viewKindOf } from "./render/asset.ts";
+import { absOf, refViewable, relInRoot, viewKindOf } from "./render/asset.ts";
 import { findHeading } from "./render/sanitize.ts";
 import type {
   WikiBacklink,
@@ -1403,17 +1403,28 @@ let navSeq = 0;
 /** 前面の Note タブで戻れる（dir = -1）/ 進める（1）か */
 export function canGo(dir: -1 | 1): boolean {
   const w = frontWiki();
+  if (w && dir < 0 && resultsOpen()) return true;
   return !!(dir < 0 ? w?.back : w?.fwd)?.length;
 }
 
+/** 検索の結果一覧を出している（WikiPage が本文の代わりに結果一覧を出す条件と同じ） */
+function resultsOpen(): boolean {
+  return wk.showResults && hasQuery();
+}
+
 /** 戻る（-1）/ 進む（1）= 前面の Note タブの中の履歴（⌘[ / ⌘]・ヘッダーの ‹ ›）。編集中の未保存は保存してから（保存できなければ移らない）。
-    着地は離れたときのスクロール位置・表示で（編集には戻さない）。検索の結果一覧を出していれば畳む（行き先のページを見せる） */
+    着地は離れたときのスクロール位置・表示で（編集には戻さない）。検索の結果一覧を出していれば、戻る = 結果一覧を畳んで今のページ
+    （読んでいた位置 = WikiPage が戻す）へ・履歴は動かさない。進む = 畳んで行き先のページを見せる */
 export async function goHistory(dir: -1 | 1) {
   if (wikiUnset()) return;
   const tabId = app.tab;
   const w = frontWiki();
   if (!w || !canGo(dir)) return;
   const my = ++navSeq;
+  if (dir < 0 && resultsOpen()) {
+    wk.showResults = false;
+    return;
+  }
   if (!(await canLeave())) return;
   // 保存を待つ間に別のタブへ移った・タブの中身が置き換わった（ワークスペースの切替）・後から別の遷移（リンク・もう一度の戻る）が来たなら何もしない
   if (app.tab !== tabId || frontWiki() !== w || my !== navSeq) return;
@@ -1493,6 +1504,19 @@ async function openInOwnTab(path: string, heading?: string) {
     return;
   }
   await openWikiPage(path, true, heading);
+}
+
+/** 参照フォルダのページ（描画の root = そのフォルダ ext）の遷移の要求 → 実行する要求。ws = ワークスペースの root。
+    root 相対のページは絶対パスに戻し、ワークスペースの中ならそのページ（参照フォルダが vault を含む = 同じファイルを ref の別タブに二重に出さない）・
+    内蔵で開ける種類なら ref・それ以外（md 等）はホストの open。絶対パスで書かれたワークスペースの中のファイル（file://）もワークスペースのページ
+    （書かれた `#…` = heading はどちらも着地の見出しとして保つ） */
+export function refNav(nav: WikiNav, ext: string, ws: string | null | undefined): WikiNav {
+  if (nav.kind !== "page" && nav.kind !== "open") return nav;
+  const abs = nav.kind === "page" ? absOf(ext, nav.path) : nav.abs;
+  const inVault = ws ? relInRoot(ws, abs) : null;
+  if (inVault) return nav.heading ? { kind: "page", path: inVault, heading: nav.heading } : { kind: "page", path: inVault };
+  if (nav.kind === "open") return nav;
+  return refViewable(abs) ? { kind: "ref", abs } : { kind: "open", abs };
 }
 
 /** 描画部品の遷移の要求を実行する（WikiPage の onNavigate） */

@@ -31,6 +31,16 @@ impl Mac {
         Mac { name: name.into(), app, root, db }
     }
 
+    /// 置き場のフォルダ `root` を他の Mac と共有する偽の Mac（クラウドの共有フォルダを同じパスで見る形）
+    pub fn with_root(base: &Path, name: &str, root: &Path) -> Mac {
+        let app = base.join(name).join("app");
+        let db = Db::open(&app.join("openref.sqlite")).unwrap();
+        let dev = carrel_root::device_id(&db).unwrap();
+        carrel_root::ensure_layout(root, &dev).unwrap();
+        db.set_setting(carrel_root::KEY_ROOT, &root.to_string_lossy()).unwrap();
+        Mac { name: name.into(), app, root: root.to_path_buf(), db }
+    }
+
     /// 同じ DB を別の接続で開き直す
     pub fn reopen(&mut self) {
         self.db = Db::open(&self.app.join("openref.sqlite")).unwrap();
@@ -105,8 +115,12 @@ pub fn sync_files(m: &Mac) -> Vec<String> {
     out
 }
 
-/// 運び手: from の `_sync/` のファイルのうち `pick` が通す物を to へ写す（devices は置き換え・他は無ければ置く）
+/// 運び手: from の `_sync/` のファイルのうち `pick` が通す物を to へ写す（devices は置き換え・他は無ければ置く）。
+/// 同じ置き場を使う 2 台の間では運ばない（同じパスへの写しはファイルを 0 バイトにする）
 pub fn carry_if(from: &Mac, to: &Mac, mut pick: impl FnMut(&str) -> bool) -> usize {
+    if same_place(&from.sd(), &to.sd()) {
+        return 0;
+    }
     let mut n = 0;
     for rel in sync_files(from) {
         if !pick(&rel) {
@@ -123,6 +137,10 @@ pub fn carry_if(from: &Mac, to: &Mac, mut pick: impl FnMut(&str) -> bool) -> usi
         n += 1;
     }
     n
+}
+
+fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 pub fn carry(from: &Mac, to: &Mac) -> usize {

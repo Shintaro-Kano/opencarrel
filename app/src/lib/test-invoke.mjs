@@ -35,20 +35,25 @@ export const INVOKE_DEFAULTS = {
   migration_status: () => null,
   migration_history: () => [],
   // 置き場（OpenCarrel フォルダ・carrel_gui.rs）: 未設定・初回の案内は出さない（蔵書のある利用者の形）・候補なし
-  carrel_status: () => ({ root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: "managed", first_run: false }),
+  carrel_status: () => ({ root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: "managed", first_run: false, sync_on: false }),
   carrel_candidates: () => [],
+  carrel_local: () => null, // 以前の設定の Google Drive から Mac 内へ（戻り値なし）
   // 既にある PDF をまとめる（窓を開くと様子を 1 回読む）: 走っていない
   carrel_consolidate_status: () => ({ running: false, progress: null, report: null, error: null, unseen: false }),
   // 蔵書の同期（dbsync_gui.rs）: 切・置き場は未設定・繋がっている Mac なし
   dbsync_status: () => ({
     carrel: null,
     status: {
-      enabled: false, sync_id: null, library: null, reachable: false, stopped: "置き場が未設定です", last_ok_at: null, devices_visible: false, devices: [],
+      enabled: false, sync_id: null, library: null, reachable: false, stopped: "OpenCarrel フォルダが未設定です", last_ok_at: null, devices_visible: false, devices: [],
       held: 0, held_until: null, conflicts: 0, duplicates: 0, skipped: 0, quarantined: 0, stuck: 0, missing_pdfs: 0, outbox: 0, unpublished: 0, clock_ahead_ms: 0,
       tag_duplicates: [], held_by: {}, waiting: [],
+      readonly: false, readonly_chosen: false, readonly_why: null, readonly_format: false, epoch_moved: false, device_name: "", device_name_custom: false, trash: 0,
     },
   }),
-  dbsync_preview: () => ({ local: { items: 0, collections: 0, tags: 0, attachments: 0, annotations: 0, notes: 0, searches: 0 }, remote: [], duplicates: [], sync_exists: false, outside_library: null, replace_block: "no_other_mac" }),
+  dbsync_preview: () => ({ local: { items: 0, collections: 0, tags: 0, attachments: 0, annotations: 0, notes: 0, searches: 0 }, remote: [], duplicates: [], sync_exists: false, outside_library: null, replace_block: "no_other_mac", rejoin_needed: false, format_ok: false }),
+  // 編集の口が閉じている理由（一覧のヘッダーの印）: 開いている
+  dbsync_readonly: () => null,
+  dbsync_rejoin_preview: () => ({ unsent: 0 }),
   dbsync_enable: () => ({ backup: null }),
   dbsync_enable_replace: () => ({
     backup: null,

@@ -27,6 +27,8 @@ pub const KEY_ROOT: &str = "opencarrel_root";
 pub const KEY_DEVICE: &str = "device_id";
 /// 新しく作る置き場のフォルダ名
 pub const FOLDER: &str = "OpenCarrel";
+/// Google Drive が共有されたフォルダのショートカットの実体を置く隠しフォルダ（`CloudStorage/<会社>-<アカウント>/` の直下）
+pub const SHORTCUT_TARGETS: &str = ".shortcut-targets-by-id";
 /// 蔵書の印の形式の版
 pub const MARK_FORMAT: u32 = 1;
 const MARK_FILE: &str = "library.json";
@@ -97,21 +99,32 @@ pub fn write_target(db: &Db) -> Result<Target> {
     Ok(target_for(&root))
 }
 
+/// 画面の文で OpenCarrel フォルダを指す語。名前がふつうの [`FOLDER`] なら「OpenCarrel フォルダ」だけ（同じ語を括弧で並べない）・
+/// 違う名前のフォルダ（共有されたフォルダのショートカットの中など）のときだけ「OpenCarrel フォルダ（名前）」と添える（パスはフォルダ名まで）
+pub fn folder_label(root: &Path) -> String {
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
+    if name == FOLDER {
+        "OpenCarrel フォルダ".into()
+    } else {
+        format!("OpenCarrel フォルダ（{name}）")
+    }
+}
+
 /// [`write_target`] のファイルシステムの部分（DB に触らない）
 pub fn target_for(root: &Path) -> Target {
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
+    let label = folder_label(root);
     let unreachable = |why: String| Target::Unreachable { root: root.to_path_buf(), reason: why };
     if !root.is_dir() {
-        return unreachable(format!("置き場のフォルダ（{name}）が見えないため、新しい PDF を Mac 内に保存しました"));
+        return unreachable(format!("{label}が見えないため、新しい PDF を Mac 内に保存しました"));
     }
     let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if under_paperpile(root) || under_paperpile(&canon) {
-        return unreachable(format!("置き場のフォルダ（{name}）が Paperpile のフォルダの中にあるため、新しい PDF を Mac 内に保存しました"));
+        return unreachable(format!("{label}が Paperpile のフォルダの中にあるため、新しい PDF を Mac 内に保存しました"));
     }
     let lib = root.join("Library");
     if !lib.is_dir() {
         return unreachable(format!(
-            "置き場のフォルダ（{name}）の中に Library が見つからないため、新しい PDF を Mac 内に保存しました（置き場を選び直すと作り直します）"
+            "{label}の中に Library が見つからないため、新しい PDF を Mac 内に保存しました（このフォルダを選び直すと作り直します）"
         ));
     }
     Target::Library(lib)
@@ -183,10 +196,21 @@ pub fn read_mark(root: &Path, device: &str) -> MarkState {
     }
 }
 
-/// 置き場の形を作る（`Library/All Papers`・`Shelf`・`Note`）・印が無ければ作る（あれば書き換えない）。戻り値 = 作った後の印の状態
+/// 書き込みの拒み（権限が無い・読むだけのファイルシステム）か
+fn refused(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+}
+
+/// 置き場の形を作る（`Library/All Papers`・`Shelf`・`Note`）・印が無ければ作る（あれば書き換えない）。戻り値 = 作った後の印の状態。
+/// 読むだけで共有されたフォルダ（`Library/` はあるが書けない）は、足りないフォルダと印を作れなくても選べる（作れなかった物は作らない）
 pub fn ensure_layout(root: &Path, device: &str) -> Result<MarkState> {
+    let shared = root.join("Library").is_dir();
     for d in ["Library/All Papers", "Shelf", "Note"] {
-        std::fs::create_dir_all(root.join(d))?;
+        match std::fs::create_dir_all(root.join(d)) {
+            Ok(()) => {}
+            Err(e) if shared && refused(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     match read_mark(root, device) {
         MarkState::Missing => {}
@@ -202,7 +226,14 @@ pub fn ensure_layout(root: &Path, device: &str) -> Result<MarkState> {
     };
     let lib = root.join("Library");
     let tmp = lib.join(format!(".library-{:016x}.openreftmp", fastrand::u64(..)));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&mark)?)?;
+    match std::fs::write(&tmp, serde_json::to_vec_pretty(&mark)?) {
+        Ok(()) => {}
+        Err(e) if shared && refused(&e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(MarkState::Missing);
+        }
+        Err(e) => return Err(e.into()),
+    }
     // 「無ければ置く」= 同時に選んだ別のプロセス・別の Mac の印を上書きしない
     match crate::drive_layout::rename_noreplace(&tmp, &lib.join(MARK_FILE)) {
         Ok(()) => Ok(MarkState::Mine(mark)),
@@ -276,7 +307,7 @@ pub fn choose<G: Deref<Target = Db>>(db: impl Fn() -> Result<G>, picked: &Path, 
         (device_id(&db)?, db.app_dir())
     };
     let root = resolve_pick(picked, home);
-    let bad = |why: &str| Err(CoreError::BadInput(format!("置き場のフォルダに {} は使えません（{why}）", root.display())));
+    let bad = |why: &str| Err(CoreError::BadInput(format!("OpenCarrel フォルダに {} は使えません（{why}）", root.display())));
     if !root.is_absolute() {
         return bad("絶対パスではありません");
     }
@@ -292,9 +323,9 @@ pub fn choose<G: Deref<Target = Db>>(db: impl Fn() -> Result<G>, picked: &Path, 
         std::fs::create_dir(&root)?;
         created = true;
     }
-    let canon = match crate::wiki::check_root_as(&root, home, app_dir.as_deref(), "置き場のフォルダ") {
+    let canon = match crate::wiki::check_root_as(&root, home, app_dir.as_deref(), "OpenCarrel フォルダ") {
         Ok(c) if under_paperpile(&c) => Err(CoreError::BadInput(format!(
-            "置き場のフォルダに {} は使えません（Paperpile のフォルダの中です）",
+            "OpenCarrel フォルダに {} は使えません（Paperpile のフォルダの中です）",
             root.display()
         ))),
         other => other,
@@ -313,6 +344,51 @@ pub fn choose<G: Deref<Target = Db>>(db: impl Fn() -> Result<G>, picked: &Path, 
     Ok(Chosen { root: canon, mark })
 }
 
+/// 添付を読む・開く直前の検査（DB を読まない形）: `root` = 置き場。置き場の `Library/` の中（字面か、置き場の実体の中）を指す添付は、
+/// 実体（symlink を解いた先）が `Library/` の中の通常のファイルである事を確かめて、解いた先のパスを返す（共有されたフォルダの誰かが
+/// 後から PDF を外のファイルへの symlink に置き換えても、外を読まない）。それ以外の添付（利用者が置いた所の PDF）はそのまま返す。
+/// 比べるのは NFC に揃えたパス（APFS は NFC と NFD の綴りを同じファイルとして開く = 綴りの違いで検査を外さない）。
+/// `Library` そのものが symlink なら、置く口と同じく、その実体の中を `Library/` の中とする
+pub fn checked_open_path(root: Option<&Path>, path: &Path) -> Result<PathBuf> {
+    let Some(root) = root else { return Ok(path.to_path_buf()) };
+    let nfc = |p: &Path| PathBuf::from(p.to_string_lossy().nfc().collect::<String>());
+    let lib = nfc(&root.join("Library"));
+    let lib_canon = std::fs::canonicalize(&lib).ok().map(|c| nfc(&c));
+    let p = nfc(path);
+    let under = p.starts_with(&lib) || lib_canon.as_ref().is_some_and(|c| p.starts_with(c));
+    if !under {
+        return Ok(path.to_path_buf());
+    }
+    let outside = || CoreError::BadInput("OpenCarrel フォルダの Library フォルダの外を指す PDF は開きません（共有されたフォルダの中の別名やリンクの可能性があります）".into());
+    let Some(lc) = lib_canon else {
+        return Err(CoreError::NotFound("OpenCarrel フォルダの Library フォルダが見えません".into()));
+    };
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(outside());
+    }
+    let real = match std::fs::canonicalize(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(CoreError::NotFound(format!("PDF が OpenCarrel フォルダにまだありません（{name}）")));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let real_n = nfc(&real);
+    if !real_n.starts_with(&lc) || real_n == lc {
+        return Err(outside());
+    }
+    if !std::fs::metadata(&real)?.is_file() {
+        return Err(outside());
+    }
+    Ok(real)
+}
+
+/// [`checked_open_path`] の DB 版（置き場を設定から読む）
+pub fn checked_open(db: &Db, path: &Path) -> Result<PathBuf> {
+    checked_open_path(root(db)?.as_deref(), path)
+}
+
 /// 画面に出す形（画面の文のパスはフォルダ名まで = アカウント名を含む所は出さない）: `~/Library/CloudStorage/<会社>-<アカウント>/…` → `<会社>/…`・
 /// iCloud Drive → `iCloud Drive/…`・ホームの中 → `~/…`・それ以外はそのまま
 pub fn display_path(p: &Path, home: &Path) -> String {
@@ -325,6 +401,11 @@ pub fn display_path(p: &Path, home: &Path) -> String {
     if let Some(r) = rel.strip_prefix("Library/CloudStorage/") {
         let (prov, rest) = r.split_once('/').unwrap_or((r, ""));
         let label = provider_label(prov, &Path::new(h).join("Library/CloudStorage"));
+        // 共有されたフォルダのショートカットの実体（`.shortcut-targets-by-id/<項目 ID>/<共有されたフォルダ>/…`）は項目 ID を出さない
+        let rest = match rest.strip_prefix(SHORTCUT_TARGETS).and_then(|x| x.strip_prefix('/')) {
+            Some(x) => x.split_once('/').map(|(_, after)| after).unwrap_or(""),
+            None => rest,
+        };
         return if rest.is_empty() { label } else { format!("{label}/{rest}") };
     }
     if let Some(r) = rel.strip_prefix("Library/Mobile Documents/com~apple~CloudDocs") {
@@ -352,6 +433,13 @@ fn provider_label(prov: &str, cloud_storage: &Path) -> String {
         Some(i) if i > 0 => format!("{label} ({})", i + 1),
         _ => label,
     }
+}
+
+/// 2 つのパスが同じフォルダか（在れば実体で比べる = symlink・大文字小文字を畳む・無ければ字面。どちらも NFC で比べる = 実ディスクは
+/// NFD で返ることがある `マイドライブ`）。保存先タブの候補に「今の保存先」の印を付けるのに使う
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().nfc().collect::<String>();
+    key(a) == key(b)
 }
 
 /// 置き場の候補
@@ -463,6 +551,29 @@ mod tests {
     }
     fn db_in(dir: &Path) -> Db {
         Db::open(&dir.join("app/openref.sqlite")).unwrap()
+    }
+
+    /// 理由の文のフォルダ名: ふつうの名前（OpenCarrel）なら括弧ごと出さない・違う名前のときだけ添える（見えない・Library が無い・Paperpile の中）
+    #[test]
+    fn reason_names_folder_only_when_unusual() {
+        assert_eq!(folder_label(Path::new("/x/OpenCarrel")), "OpenCarrel フォルダ");
+        assert_eq!(folder_label(Path::new("/x/研究室の共有")), "OpenCarrel フォルダ（研究室の共有）");
+        let t = tmp("label");
+        let reason = |root: &Path| match target_for(root) {
+            Target::Unreachable { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        };
+        let usual = t.0.join("OpenCarrel");
+        let unusual = t.0.join("研究室の共有");
+        assert_eq!(reason(&usual), "OpenCarrel フォルダが見えないため、新しい PDF を Mac 内に保存しました");
+        assert_eq!(reason(&unusual), "OpenCarrel フォルダ（研究室の共有）が見えないため、新しい PDF を Mac 内に保存しました");
+        std::fs::create_dir_all(&usual).unwrap();
+        std::fs::create_dir_all(&unusual).unwrap();
+        assert_eq!(reason(&usual), "OpenCarrel フォルダの中に Library が見つからないため、新しい PDF を Mac 内に保存しました（このフォルダを選び直すと作り直します）");
+        assert!(reason(&unusual).starts_with("OpenCarrel フォルダ（研究室の共有）の中に Library が"), "{}", reason(&unusual));
+        let pp = t.0.join("Paperpile/OpenCarrel");
+        std::fs::create_dir_all(pp.join("Library")).unwrap();
+        assert_eq!(reason(&pp), "OpenCarrel フォルダが Paperpile のフォルダの中にあるため、新しい PDF を Mac 内に保存しました");
     }
 
     /// この Mac の ID: 1 度だけ作り、2 度目は同じ値・乱数の 32 桁（ホスト名やユーザー名を含まない）

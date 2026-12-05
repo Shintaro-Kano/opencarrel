@@ -4,7 +4,7 @@
 // 動かし、隙間でのヒットを端に吸着させる。加えて PdfViewer と同じく、始点も守る: .endOfContent を常にページ全面に敷き
 // （ShelfViewer の CSS）、隙間で押したら最寄りの span の手前 / 直後へ先に動かす（本家のままだと、隙間で押した始点が <br> の DOM 位置 =
 // 何行も離れた所に置かれる。WKWebView で確かめた）。PdfViewer の版の残り（自前の選択帯・本文だけのコピー）は注釈と柱の表に
-// 結び付いている = 移さない（2026-11-28）。
+// 結び付いている = 移さない。
 // コピー: 本家と同じく text/plain だけを置く（WebKit の既定は HTML も置く = 透明の文字色が貼り付け先へ移る）。
 export class SelectionGuard {
   #layers = new Map<HTMLElement, HTMLElement>();

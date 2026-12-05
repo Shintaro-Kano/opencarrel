@@ -151,9 +151,38 @@ enum DbsyncAction {
         /// 写しを取ってから外す・PDF のファイルは消さない）。外した後に 1 回同期して取り込む
         #[arg(long)]
         replace: bool,
+        /// 読むだけで繋ぐ（置き場に何も書かない・この Mac では蔵書を変えられない）。置き場に同期の蔵書が既にあるときだけ
+        #[arg(long)]
+        readonly: bool,
     },
     /// 同期を切にする（控えと置き場のファイルは残す）
     Disable,
+    /// 繋ぎ方を変える: readonly = 読むだけ（蔵書を変えられない・置き場に書かない）/ readwrite = 読み書き
+    Mode {
+        #[arg(value_parser = ["readonly", "readwrite"])]
+        mode: String,
+    },
+    /// 共有用に履歴を畳む: 置き場から消した物・上書きされた値・削除の跡を消し、今の姿だけの pack 1 本にする（前に DB の写しを取る）。
+    /// 他の Mac は止まり、繋ぎ直す（openref dbsync rejoin）まで同期しない。他の Mac がまだ置き場に出していない変更は入らない
+    /// （他の Mac で揃ったと出ていても、この Mac に届くまで少しかかることがある = 届いたのを確かめてから畳む）
+    Compact {
+        /// ゴミ箱の文献とフォルダを完全に削除してから畳む（ゴミ箱が空でなければ必須）
+        #[arg(long)]
+        empty_trash: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 別の Mac が履歴を畳んだ置き場に繋ぎ直す（この Mac の蔵書を外し、置き場の蔵書に置き換える。前に DB の写しを取る・繋ぎ方はそのまま）。
+    /// --yes なしは、置き場に入らなくなる変更（この Mac で置き場に出していない物）の数と写しの場所を出すだけ
+    Rejoin {
+        /// 確かめた上で繋ぎ直す
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// この Mac の表示名（置き場の devices/ に書く名前）を付ける。名前を省くと既定の「Mac <ID の頭 4 桁>」に戻す
+    Name { name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -994,8 +1023,77 @@ fn cmd_dbsync(db: &Db, action: DbsyncAction) -> anyhow::Result<()> {
             dbsync::disable(db)?;
             println!("同期を切にしました（控えと置き場のファイルは残しています）");
         }
-        DbsyncAction::Enable { json, replace: true } => {
-            let r = dbsync::enable_replace(db)?;
+        DbsyncAction::Mode { mode } => {
+            let ro = mode == "readonly";
+            dbsync::set_readonly(db, ro)?;
+            let s = dbsync::status(db)?;
+            if ro {
+                println!("読むだけで繋ぎます（この Mac では蔵書を変えられません・置き場に書きません）");
+            } else if s.epoch_moved {
+                println!("読み書きを選びましたが、置き場の履歴が別の Mac で畳まれたため、繋ぎ直すまで蔵書を変えられません（openref dbsync rejoin）");
+            } else if s.readonly {
+                println!("読み書きを選びましたが、置き場の形式が新しい版のため読むだけのままです（アプリを新しくしてください）");
+            } else {
+                println!("読み書きで繋ぎます（読むだけの間に溜まった変更は次の回に出します）");
+            }
+        }
+        DbsyncAction::Compact { empty_trash, json } => {
+            let r = dbsync::compact(db, &dbsync::CompactOptions { empty_trash })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("履歴を畳みました（新しい ID {}）", r.sync_id);
+                if let Some(b) = &r.backup {
+                    println!("畳む前の DB の写し: {}", b.display());
+                }
+                if r.purged_items + r.purged_collections > 0 {
+                    println!("ゴミ箱から完全に削除: 文献 {} / フォルダ {}", r.purged_items, r.purged_collections);
+                }
+                println!("置き場から消したファイル: {}", r.removed);
+                for f in &r.leftovers {
+                    println!("消せずに残ったファイル: {f}");
+                }
+                println!("他の Mac は止まります。それぞれで openref dbsync rejoin（またはアプリの 設定 › Library › 保存先と同期… の同期・共有タブ）で繋ぎ直してください。");
+                println!("（他の Mac がまだ置き場に出していなかった変更・この Mac に届く前だった変更は入っていません）");
+            }
+            if !r.leftovers.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        DbsyncAction::Name { name } => {
+            let n = dbsync::set_device_name(db, name.as_deref())?;
+            println!("この Mac の表示名: {n}（置き場には次の同期で書きます）");
+        }
+        action @ (DbsyncAction::Enable { replace: true, .. } | DbsyncAction::Rejoin { .. }) => {
+            let (json, r, again) = match action {
+                DbsyncAction::Enable { json, readonly, .. } => {
+                    (json, dbsync::enable_replace_mode(db, readonly)?, "openref dbsync enable --replace（または enable）")
+                }
+                DbsyncAction::Rejoin { json, yes } => {
+                    let pv = dbsync::rejoin_preview(db)?;
+                    let dir = pv.backup_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "(写しは取れません)".into());
+                    if !yes {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&pv)?);
+                        } else {
+                            if pv.unsent == 0 {
+                                println!("この Mac がまだ置き場に出していない変更はありません。");
+                            } else {
+                                println!("この Mac がまだ置き場に出していない変更（{} 件の文献・ノートなど）は、繋ぎ直すと置き場の蔵書に入りません。", pv.unsent);
+                            }
+                            println!("置き場に出した後、畳んだ Mac に届く前だった変更は数えられません（それも置き場の蔵書には入らず、写しにだけ残ります）。");
+                            println!("繋ぐ前の写しは {dir} の pre-rejoin- で始まるファイルに取ります（出していない変更はそこにだけ残ります）。");
+                            println!("繋ぎ直すには openref dbsync rejoin --yes");
+                        }
+                        return Ok(());
+                    }
+                    if !json && pv.unsent > 0 {
+                        println!("置き場に入らない変更: {} 件（写し: {dir}）", pv.unsent);
+                    }
+                    (json, dbsync::rejoin(db)?, "openref dbsync rejoin --yes")
+                }
+                _ => unreachable!(),
+            };
             if !json {
                 let x = &r.removed;
                 println!(
@@ -1010,7 +1108,7 @@ fn cmd_dbsync(db: &Db, action: DbsyncAction) -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "replace": &r }))?);
                 } else {
                     println!("蔵書を外した後で止まりました。同期は始まっていません（この Mac の蔵書は今は空です）。");
-                    println!("もう一度 openref dbsync enable --replace（または enable）で繋げます。");
+                    println!("もう一度 {again} で繋げます。");
                     println!("原因: {why}");
                 }
                 std::process::exit(1);
@@ -1038,12 +1136,12 @@ fn cmd_dbsync(db: &Db, action: DbsyncAction) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        DbsyncAction::Enable { json, replace: false } => {
-            let r = dbsync::enable(db)?;
+        DbsyncAction::Enable { json, replace: false, readonly } => {
+            let r = dbsync::enable_mode(db, readonly)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                println!("同期を入にしました（ID {}）", r.sync_id);
+                println!("同期を入にしました（ID {}・{}）", r.sync_id, if readonly { "読むだけ" } else { "読み書き" });
                 if let Some(b) = &r.backup {
                     println!("DB の写し: {}", b.display());
                 }
@@ -1067,8 +1165,26 @@ fn cmd_dbsync(db: &Db, action: DbsyncAction) -> anyhow::Result<()> {
             if let Some(l) = &s.library {
                 println!("置き場: {}（{}）", l.display(), if s.reachable { "見える" } else { "見えない" });
             }
+            if s.enabled {
+                let mode = if !s.readonly {
+                    "読み書き".to_string()
+                } else if s.epoch_moved {
+                    format!("{}（繋ぎ直すまで蔵書を変えられません）", if s.readonly_chosen { "読むだけ" } else { "読み書き" })
+                } else if let Some(why) = &s.readonly_why {
+                    format!("読むだけ（{why}）")
+                } else if s.readonly_format && !s.readonly_chosen {
+                    "読むだけ（置き場の形式が新しい版のため。アプリを新しくしてください）".to_string()
+                } else {
+                    "読むだけ（この Mac では蔵書を変えられません）".to_string()
+                };
+                println!("繋ぎ方: {mode}");
+                println!("この Mac の表示名: {}{}", s.device_name, if s.device_name_custom { "" } else { "（既定）" });
+            }
             if let Some(why) = &s.stopped {
                 println!("止まっている理由: {why}");
+            }
+            if s.epoch_moved {
+                println!("別の Mac が履歴を畳みました。繋ぎ直すまで、この Mac では蔵書を変えられません。openref dbsync rejoin で入らなくなる変更の数を確かめてから繋ぎ直してください（この Mac の蔵書は置き場の蔵書に置き換わります）。");
             }
             println!("最後に揃った時刻: {}", s.last_ok_at.as_deref().unwrap_or("(まだ)"));
             for d in &s.devices {

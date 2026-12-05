@@ -1,5 +1,7 @@
-// 窓を閉じた後に、開く前の焦点へ戻す（救出の窓 WikiRescue と取込の窓 ImportModal、「＋ 追加 ▾」の浮き枠 AddMenu が使う。骨格 Modal は使わない = ほかの窓は不変）。
+// 窓を閉じた後に、開く前の焦点へ戻す（救出の窓 WikiRescue と取込の窓 ImportModal、「＋ 追加 ▾」の浮き枠 AddMenu、保存先と同期の窓 StorageModal が使う。
+// 骨格 Modal は使わない = ほかの窓は不変）。
 // 窓が開いたとき（枠が DOM に入り、まだ枠へ焦点を移す前）に holdFocus(枠) を呼び、返った関数を枠が DOM から外れるときに呼ぶ。
+// 開く口が先に裏の焦点を外す窓（メニューバーから開く StorageModal = 外す前の要素を state が覚える）は、その要素を from に渡す。
 // 戻すのは次の全部を満たすときだけ（どれかが外れたら何もしない = body のまま・別の要素へ勝手に移さない）:
 //   - 開いたときに焦点があった（body でない）・その要素がまだ DOM にあり、見えていて、無効でない（disabled / inert でない）
 //   - 閉じる時点の焦点が窓の中か body（開いている間に利用者が窓の外の要素へ移したなら、そこに置いたまま）
@@ -26,9 +28,9 @@ function shown(el: HTMLElement): boolean {
   return true;
 }
 
-/** frame = 開いた窓の枠。戻り値 = 窓が閉じたとき（枠が DOM から外れるとき）に呼ぶ関数 */
-export function holdFocus(frame: HTMLElement): () => void {
-  const a0 = document.activeElement;
+/** frame = 開いた窓の枠。from = 開く前の焦点（省くと今の焦点）。戻り値 = 窓が閉じたとき（枠が DOM から外れるとき）に呼ぶ関数 */
+export function holdFocus(frame: HTMLElement, from0?: HTMLElement | null): () => void {
+  const a0 = from0 === undefined ? document.activeElement : from0;
   const from = a0 instanceof HTMLElement && a0 !== document.body && !frame.contains(a0) ? a0 : null;
   const tab = app.tab;
   // エディタ（.cm-editor）の中の DOM の選択範囲を写して覚える。覆いの上の押下はブラウザが DOM の選択範囲を覆いへ移す → 戻すときに

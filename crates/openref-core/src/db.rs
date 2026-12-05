@@ -170,6 +170,9 @@ impl Db {
                 if now >= v {
                     continue;
                 }
+                if v == 12 {
+                    columns_v12(&tx)?;
+                }
                 tx.execute_batch(sql)?;
                 if v == 2 {
                     backfill_fts_v2(&tx)?;
@@ -189,6 +192,25 @@ impl Db {
         }
         Ok(())
     }
+}
+
+/// v12 の列（同期の読むだけ・世代・表示名）を、無い物だけ足す
+fn columns_v12(conn: &Connection) -> Result<()> {
+    for (table, col, decl) in [
+        ("sync_gate", "readonly", "INTEGER NOT NULL DEFAULT 0"),
+        ("sync_state", "readonly", "INTEGER NOT NULL DEFAULT 0"),
+        ("sync_state", "readonly_why", "TEXT"),
+        ("sync_state", "epoch", "TEXT"),
+        ("sync_state", "epoch_pending", "TEXT"),
+        ("sync_state", "device_name", "TEXT"),
+        ("sync_state", "epoch_moved", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"), [col], |r| r.get(0))?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    Ok(())
 }
 
 fn too_new() -> crate::CoreError {
@@ -227,8 +249,163 @@ fn backfill_journal_keys_v6(conn: &rusqlite::Connection) -> Result<()> {
 
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12,
 ];
+
+/// v12: 蔵書の同期を「読むだけ」で繋ぐ口と、共有用に履歴を畳む口。
+/// - `sync_gate.readonly` = 今この蔵書が読むだけか（利用者が選んだ・書き込みが置き場に拒まれて落とした・置き場の形式が新しい）。
+///   読むだけの間は、蔵書の表への書き込みを BEFORE トリガーが断る（4 つのプロセスのどの書き込み口でも同じ = 取り込み
+///   `applying = 1` と同期が切の間は断らない）。添付の `md5`・`page_count` だけを変える更新（本文の索引が付ける派生の値）は通す
+/// - `sync_state.readonly` = 利用者が選んだ繋ぎ方（1 = 読むだけ）・`readonly_why` = 書き込みが拒まれて読むだけに落とした理由
+/// - `sync_state.epoch` = 繋いでいる置き場の世代（`format.json` の `epoch`）・`epoch_pending` = 畳んでいる途中の新しい世代
+/// - `sync_state.device_name` = 置き場の `devices/` に書く表示名（無ければ `Mac <ID の頭 4 桁>`）
+/// - `sync_state.epoch_moved` = 置き場の履歴が別の Mac で畳まれて止まっている（1 の間は `sync_gate.readonly = 1` = 繋ぎ直すまで
+///   蔵書の編集の口を閉じる。0 に戻すのは繋ぎ直す・同期を入にする・置き場の世代が自分の物と分かった回と畳む）
+/// - `sync_devwait` = 他の Mac の `devices/<ID>.json` が読めないまま待っている（いつから）
+/// 列は `columns_v12` が先に足す（無い列だけ = 版の数を戻した DB を開き直しても落ちない）
+const SCHEMA_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_devwait (
+  device TEXT PRIMARY KEY,
+  since  TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS sync_ro_items_bi BEFORE INSERT ON items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_items_bu BEFORE UPDATE ON items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_items_bd BEFORE DELETE ON items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collections_bi BEFORE INSERT ON collections
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collections_bu BEFORE UPDATE ON collections
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collections_bd BEFORE DELETE ON collections
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collection_items_bi BEFORE INSERT ON collection_items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collection_items_bu BEFORE UPDATE ON collection_items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_collection_items_bd BEFORE DELETE ON collection_items
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_tags_bi BEFORE INSERT ON tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_tags_bu BEFORE UPDATE ON tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_tags_bd BEFORE DELETE ON tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_item_tags_bi BEFORE INSERT ON item_tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_item_tags_bu BEFORE UPDATE ON item_tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_item_tags_bd BEFORE DELETE ON item_tags
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_attachments_bi BEFORE INSERT ON attachments
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_attachments_bu BEFORE UPDATE ON attachments
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate) AND (new.key IS NOT old.key OR new.item_id IS NOT old.item_id OR new.kind IS NOT old.kind
+    OR new.mode IS NOT old.mode OR new.path IS NOT old.path OR new.edition IS NOT old.edition
+    OR new.doi_check IS NOT old.doi_check OR new.date_added IS NOT old.date_added OR new.id IS NOT old.id)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_attachments_bd BEFORE DELETE ON attachments
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_annotations_bi BEFORE INSERT ON annotations
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_annotations_bu BEFORE UPDATE ON annotations
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_annotations_bd BEFORE DELETE ON annotations
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_notes_bi BEFORE INSERT ON notes
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_notes_bu BEFORE UPDATE ON notes
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_notes_bd BEFORE DELETE ON notes
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_saved_searches_bi BEFORE INSERT ON saved_searches
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_saved_searches_bu BEFORE UPDATE ON saved_searches
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+CREATE TRIGGER IF NOT EXISTS sync_ro_saved_searches_bd BEFORE DELETE ON saved_searches
+  WHEN (SELECT enabled = 1 AND applying = 0 AND readonly = 1 FROM sync_gate)
+BEGIN
+  SELECT RAISE(ABORT, 'この蔵書は読むだけで繋いでいるため変更できません');
+END;
+"#;
 
 /// v11: 蔵書の同期（`dbsync`）の控えと、蔵書の表のトリガー。トリガーは同期が入（`sync_gate.enabled = 1`）で、取り込みの印
 /// （`applying`）が立っていないときだけ outbox に「変わったかもしれない物」（種類と key）を積む = 切の間は 1 行も積まない。
@@ -866,7 +1043,7 @@ mod tests {
         conn.execute("INSERT INTO items (key, csl) VALUES ('K1', '{\"title\":\"t\"}')", []).unwrap();
         let db = Db::init(conn, None).unwrap();
         let v: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11);
+        assert_eq!(v, SCHEMA_VERSION);
         let (en, ap): (i64, i64) = db.conn.query_row("SELECT enabled, applying FROM sync_gate", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((en, ap), (0, 0));
         db.conn.execute("UPDATE items SET starred = 1 WHERE key = 'K1'", []).unwrap();

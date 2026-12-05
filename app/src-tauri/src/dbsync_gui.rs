@@ -74,6 +74,24 @@ pub(crate) fn wake() {
     }
 }
 
+/// 今この蔵書の編集の口が閉じているか（理由 = 読むだけ / 履歴が畳まれて止まっている）。画面の接続で 1 行読むだけ =
+/// 一覧の印と編集の口の守りに使う
+pub(crate) fn edit_block(db: &Mutex<Db>) -> Result<Option<dbsync::EditBlock>, String> {
+    dbsync::edit_block(&*lock(db)?).map_err(|e| e.to_string())
+}
+
+/// 繋ぎ直す前の下見（置き場に入らなくなる変更の数。写しの場所は画面では「アプリのデータのフォルダ」と言う）
+#[derive(serde::Serialize)]
+pub(crate) struct RejoinView {
+    pub unsent: usize,
+}
+
+pub(crate) fn rejoin_preview(db: &Mutex<Db>) -> Result<RejoinView, String> {
+    let (d, rs) = own(db)?;
+    let p = dbsync::rejoin_preview(&d).map_err(|e| hide(e.to_string(), &rs))?;
+    Ok(RejoinView { unsent: p.unsent })
+}
+
 /// 同期の窓の表示（置き場はフォルダ名から先だけ）
 #[derive(serde::Serialize)]
 pub(crate) struct View {
@@ -89,6 +107,7 @@ pub(crate) fn status(db: &Mutex<Db>) -> Result<View, String> {
     let mut s = dbsync::status(&d).map_err(|e| hide(e.to_string(), &rs))?;
     s.library = None;
     s.stopped = s.stopped.map(|m| hide(m, &rs));
+    s.readonly_why = s.readonly_why.map(|m| hide(m, &rs));
     Ok(View { carrel, status: s })
 }
 
@@ -104,14 +123,18 @@ pub(crate) struct Enabled {
     pub backup: Option<String>,
 }
 
-/// 同期を始める（前に DB の写し = core）。始めたらすぐ 1 回回す
-pub(crate) fn enable(db: &Mutex<Db>) -> Result<Enabled, String> {
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// 同期を始める（前に DB の写し = core）。`readonly` = 読むだけで繋ぐ（置き場に書かない）。始めたらすぐ 1 回回す
+pub(crate) fn enable(db: &Mutex<Db>, readonly: bool) -> Result<Enabled, String> {
     let r = {
         let (d, rs) = own(db)?;
-        dbsync::enable(&d).map_err(|e| hide(e.to_string(), &rs))?
+        dbsync::enable_mode(&d, readonly).map_err(|e| hide(e.to_string(), &rs))?
     };
     wake();
-    let backup = r.backup.map(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let backup = r.backup.as_deref().map(file_name);
     Ok(Enabled { backup })
 }
 
@@ -125,24 +148,86 @@ pub(crate) struct Replaced {
     pub stopped: Option<String>,
 }
 
-/// この Mac の蔵書を置き場の蔵書に置き換えて同期を始める（写し → 外す → 入 = core）。続けて自分の接続で 1 回回して取り込む
-/// （周期の糸を待たない = 一覧が空のまま待たせない。取り込みは他の接続のコミットとして画面の再読み込みに乗る）
-pub(crate) fn enable_replace(db: &Mutex<Db>) -> Result<Replaced, String> {
+/// この Mac の蔵書を置き場の蔵書に置き換えて同期を始める（写し → 外す → 入 = core）。`readonly` = 読むだけで繋ぐ。
+/// 続けて自分の接続で 1 回回して取り込む（周期の糸を待たない = 一覧が空のまま待たせない。取り込みは他の接続のコミットとして
+/// 画面の再読み込みに乗る）
+pub(crate) fn enable_replace(db: &Mutex<Db>, readonly: bool) -> Result<Replaced, String> {
     let (d, rs) = own(db)?;
-    let r = dbsync::enable_replace(&d).map_err(|e| hide(e.to_string(), &rs))?;
-    let backup = r.backup.file_name().map(|n| n.to_string_lossy().into_owned());
+    let r = dbsync::enable_replace_mode(&d, readonly).map_err(|e| hide(e.to_string(), &rs))?;
+    replaced(&d, r, &rs)
+}
+
+/// 別の Mac が履歴を畳んだ置き場に繋ぎ直す（写し → 外す → 同じ繋ぎ方で入 = core）。続けて 1 回回して取り込む
+pub(crate) fn rejoin(db: &Mutex<Db>) -> Result<Replaced, String> {
+    let (d, rs) = own(db)?;
+    let r = dbsync::rejoin(&d).map_err(|e| hide(e.to_string(), &rs))?;
+    replaced(&d, r, &rs)
+}
+
+fn replaced(d: &Db, r: dbsync::ReplaceReport, rs: &[PathBuf]) -> Result<Replaced, String> {
+    let backup = Some(file_name(&r.backup));
     if let Some(why) = r.stopped {
-        return Ok(Replaced { backup, removed: r.removed, run: None, stopped: Some(hide(why, &rs)) });
+        return Ok(Replaced { backup, removed: r.removed, run: None, stopped: Some(hide(why, rs)) });
     }
-    let mut run = cycle::cycle(&d, &mut Ticker::default());
+    let mut run = cycle::cycle(d, &mut Ticker::default());
     if run.outcome == "error" {
         log(&run);
     }
-    run.reason = run.reason.map(|m| hide(m, &rs));
+    run.reason = run.reason.map(|m| hide(m, rs));
     run.log = None;
     // 別のプロセスが同期中だった回は周期の糸が拾う
     wake();
     Ok(Replaced { backup, removed: r.removed, run: Some(run), stopped: None })
+}
+
+/// 繋ぎ方を変える（`true` = 読むだけ）。読み書きに戻したらすぐ 1 回回す（溜まった変更を出す）
+pub(crate) fn set_readonly(db: &Mutex<Db>, readonly: bool) -> Result<(), String> {
+    {
+        let (d, rs) = own(db)?;
+        dbsync::set_readonly(&d, readonly).map_err(|e| hide(e.to_string(), &rs))?;
+    }
+    wake();
+    Ok(())
+}
+
+/// 履歴を畳んだ結果（写しはファイル名だけ）
+#[derive(serde::Serialize)]
+pub(crate) struct Compacted {
+    pub backup: Option<String>,
+    pub purged_items: usize,
+    pub purged_collections: usize,
+    pub removed: usize,
+    pub leftovers: Vec<String>,
+}
+
+/// 共有用に履歴を畳む（写し → ゴミ箱を空にする → 揃える → 今の姿だけの pack 1 本 = core）
+/// 畳むの失敗が「置き場が書き込みを拒んだ」ときの印（画面がこの後ろの理由を訳した文に差し込む。api.ts と同じ字）
+pub(crate) const COMPACT_WRITE_REFUSED: &str = "write-refused:";
+
+pub(crate) fn compact(db: &Mutex<Db>, empty_trash: bool) -> Result<Compacted, String> {
+    let (d, rs) = own(db)?;
+    let r = dbsync::compact(&d, &dbsync::CompactOptions { empty_trash }).map_err(|e| match dbsync::write_refused_reason(&e) {
+        // 置き場が書き込みを拒んだ = 画面が訳した文に理由（OS の文）を差し込む
+        Some(why) => format!("{COMPACT_WRITE_REFUSED}{}", hide(why.to_string(), &rs)),
+        None => hide(e.to_string(), &rs),
+    })?;
+    Ok(Compacted {
+        backup: r.backup.as_deref().map(file_name),
+        purged_items: r.purged_items,
+        purged_collections: r.purged_collections,
+        removed: r.removed,
+        leftovers: r.leftovers,
+    })
+}
+
+/// この Mac の表示名を付ける（None・空 = 既定）。戻り値 = 今の表示名。置き場には次の回に書く
+pub(crate) fn set_name(db: &Mutex<Db>, name: Option<String>) -> Result<String, String> {
+    let n = {
+        let (d, rs) = own(db)?;
+        dbsync::set_device_name(&d, name.as_deref()).map_err(|e| hide(e.to_string(), &rs))?
+    };
+    wake();
+    Ok(n)
 }
 
 /// 同期をやめる（置き場のファイルと控えは残す = core）

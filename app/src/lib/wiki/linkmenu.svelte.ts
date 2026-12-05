@@ -7,7 +7,7 @@ import { t } from "../i18n.svelte";
 import { toast } from "../state.svelte";
 import type { WikiNav } from "./types";
 import type { Nav } from "./render/sanitize";
-import { absOf } from "./render/asset";
+import { absOf, relInRoot } from "./render/asset";
 import { opensInNewTab } from "./wiki.svelte";
 import { errText } from "../err";
 
@@ -52,7 +52,7 @@ export function toWikiNav(n: Nav): WikiNav | null {
     case "ext":
       return { kind: "external", url: n.url };
     case "open":
-      return { kind: "open", abs: n.abs };
+      return n.heading ? { kind: "open", abs: n.abs, heading: n.heading } : { kind: "open", abs: n.abs };
     case "ref":
       return { kind: "ref", abs: n.abs };
     default:
@@ -67,11 +67,15 @@ export interface LinkCtx {
   anchor: (id: string) => void;
   /** 描画の root（ページ = ワークスペース・参照フォルダのページ = そのフォルダ）= root 相対の path を絶対パスにする起点 */
   root: string;
+  /** 参照フォルダのページだけ = ワークスペースの root（描画部品の props の workspace = 遷移の変換 refNav と同じ値）。無ければワークスペースのページ */
+  workspace?: string | null;
 }
 
 /** リンクの右クリックのメニューの項目。n = リンクの分類（navOf）・written = 書かれたままのリンク（data-wk-href = `[[名前]]` / URL / 相対パス）。
     並び = 開く系 → 区切り → リンクをコピー（書かれたまま = `[[名前]]` と URL はどのページに貼っても同じリンク・相対パスは書いたページからの相対）。
     md のページ = 開く / 新しいタブで開く。md 以外（PDF・html・画像等 = いつも自分のタブで開く）と参照フォルダのファイル = 開く / 外部のアプリで開く。
+    参照フォルダのページ（描画の root がワークスペースでない）から指す md は、ワークスペースの中ならそのページ（開く / 新しいタブで開く）・
+    外ならホストが開く = 外部のアプリで開く だけ（クリックと同じ）。
     内蔵で開けないファイル = 外部のアプリで開く。文献 = LIBRARY に表示（いつも新しいタブ）。URL = ブラウザで開く。同じページの見出し = 移動 */
 export function linkItems(n: Nav, written: string, c: LinkCtx): (LinkMenuItem | null)[] {
   const copy: LinkMenuItem = { label: t("リンクをコピー"), run: () => copyText(written) };
@@ -79,14 +83,25 @@ export function linkItems(n: Nav, written: string, c: LinkCtx): (LinkMenuItem | 
   const w = toWikiNav(n);
   const open = (label: string): LinkMenuItem => ({ label, run: () => w && c.go(w) });
   const external = (abs: string): LinkMenuItem => ({ label: t("外部のアプリで開く"), run: () => c.go({ kind: "open", abs }) });
+  const ws = c.workspace ?? null;
+  const inRef = !!ws;
+  const newTab: LinkMenuItem = { label: t("新しいタブで開く"), run: () => w && c.go(w, true) };
   switch (n.t) {
-    case "page":
-      if (opensInNewTab(n.path)) return [open(t("開く")), external(absOf(c.root, n.path)), ...tail];
-      return [open(t("開く")), { label: t("新しいタブで開く"), run: () => w && c.go(w, true) }, ...tail];
+    case "page": {
+      const abs = absOf(c.root, n.path);
+      if (opensInNewTab(n.path)) return [open(t("開く")), external(abs), ...tail];
+      if (inRef && !relInRoot(ws, abs)) return [external(abs), ...tail];
+      return [open(t("開く")), newTab, ...tail];
+    }
     case "ref":
       return [open(t("開く")), external(n.abs), ...tail];
-    case "open":
+    case "open": {
+      // 参照フォルダのページから絶対パスで指したワークスペースの中のファイル = ワークスペースのページとして開く（描画部品の onNavigate が直す）
+      const rel = inRef ? relInRoot(ws, n.abs) : null;
+      if (rel && !opensInNewTab(rel)) return [open(t("開く")), newTab, ...tail];
+      if (rel) return [open(t("開く")), external(n.abs), ...tail];
       return [external(n.abs), ...tail];
+    }
     case "item":
       return [open(t("LIBRARY に表示")), ...tail];
     case "ext":

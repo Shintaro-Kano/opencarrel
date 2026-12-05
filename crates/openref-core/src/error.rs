@@ -3,7 +3,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("parse error: {0}")]
@@ -36,6 +36,18 @@ pub enum CoreError {
     /// （利用者には意味の無い「root には … をそのまま渡す」を toast に出さない）。作るのは `CoreError::hint` だけ
     #[error("{err}（{hint}）")]
     Hinted { err: Box<CoreError>, hint: &'static str },
+}
+
+/// 読むだけで繋いでいる蔵書への書き込みを DB のトリガーが断った失敗は、前置きを付けずに文だけを返す（どの書き込み口でも同じ文）
+impl From<rusqlite::Error> for CoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(f, Some(msg)) = &e {
+            if f.code == rusqlite::ErrorCode::ConstraintViolation && msg == crate::dbsync::READONLY_MSG {
+                return CoreError::Conflict(msg.clone());
+            }
+        }
+        CoreError::Sqlite(e)
+    }
 }
 
 impl CoreError {

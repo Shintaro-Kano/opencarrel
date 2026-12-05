@@ -22,7 +22,7 @@
   import { cite, openCite } from "./cite.svelte";
   import type { EditorHandle } from "./editor/cm";
   import type { WikiLink, WikiNav, WikiPageData } from "./types";
-  import { absOf, baseName, refViewable, relInRoot } from "./render/asset";
+  import { baseName, relInRoot } from "./render/asset";
   import { sourceHeadings } from "./render/outline";
   import { findHeading } from "./render/sanitize";
   import {
@@ -33,6 +33,7 @@
     openPath,
     openWikiPage,
     readPage,
+    refNav,
     requestFind,
     rootReady,
     setEditing,
@@ -246,16 +247,10 @@
       部品が返す「root 相対のページ」は絶対パスに戻し、内蔵で開ける種類なら ref・それ以外（md 等）はホストの open へ */
   const external = $derived(shown?.external ?? null);
   const viewPage = $derived(shown && external ? { ...shown, path: relInRoot(external, shown.abs_path) ?? shown.abs_path } : shown);
+  /** 参照フォルダのページのときのワークスペースの root（遷移の変換と、描画部品のリンクのメニューの両方がこの 1 つの値を使う） */
+  const refWorkspace = $derived(external ? (root ?? wk.status?.root ?? null) : null);
   function navigateRef(nav: WikiNav, newTab?: boolean) {
-    if (nav.kind === "page" && external) {
-      const abs = absOf(external, nav.path);
-      // 参照フォルダが vault を含むとき（vault の親を参照フォルダにできる）: vault の中のファイルは vault のページとして開く（ref の別タブに二重に出さない）
-      const ws = root ?? wk.status?.root;
-      const inVault = ws ? relInRoot(ws, abs) : null;
-      if (inVault) return navigate({ kind: "page", path: inVault, heading: nav.heading }, newTab);
-      return navigate(refViewable(abs) ? { kind: "ref", abs } : { kind: "open", abs }, newTab);
-    }
-    return navigate(nav, newTab);
+    return navigate(external ? refNav(nav, external, refWorkspace) : nav, newTab);
   }
   /** 描画部品の props のうち page 以外（page は表示 = viewPage・分割のプレビュー = previewPage を別に渡す）。
       shown の同一性には依存させない（保存のたびに wk.page が置き換わる → spread の props が新しくなると部品の描画 effect が走る）
@@ -266,6 +261,7 @@
       ? {
           root: external ?? root ?? wk.status?.root ?? "",
           refs: wk.refDirs,
+          workspace: refWorkspace,
           onNavigate: external ? navigateRef : navigate,
           readPage,
           onHeadings: setHeadings,
@@ -601,7 +597,7 @@
 <WikiDialogs />
 
 <style>
-  /* position は持たない（通常の配置）= 左の木（.sidepane = position: relative）の影を、後ろの .wk-page が覆わない（MY LIBRARY の .list と同じ・45c）。
+  /* position は持たない（通常の配置）= 左の木（.sidepane = position: relative）の影を、後ろの .wk-page が覆わない（MY LIBRARY の .list と同じ）。
      集中モードの右上の札（.wk-focus-float = absolute）の基準は、集中モードのときだけ（そのとき木は隠れている） */
   .wk-page { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); }
   :global(main.wk-main-focus) > .wk-page { position: relative; }

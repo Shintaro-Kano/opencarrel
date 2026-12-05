@@ -476,6 +476,8 @@ pub fn attach_auto_extracted(
     if bytes.is_empty() {
         return Err(CoreError::BadInput("空のファイル".into()));
     }
+    // 読むだけで繋いでいる蔵書には PDF を足さない（置き場にもアプリの中にもファイルを書かない）
+    crate::dbsync::ensure_writable(db)?;
     // 置き場 `OpenCarrel/` が設定されていれば、pdf_write_mode に依らずそこへ（見えなければ managed へ降格して理由を返す）。
     // 未設定なら今までどおり（carrel_root::Target::Unset）
     match crate::carrel_root::write_target(db)? {
@@ -493,7 +495,9 @@ pub fn attach_auto_extracted(
                     Ok(Attached { id: att_id, md5: md5.to_string(), placement: Placement::Library(dest) })
                 }
                 Err(e) => {
-                    let reason = format!("置き場のフォルダに書けないため、新しい PDF を Mac 内に保存しました: {e}");
+                    // 置き場に書けない（見えない・権限が無い・読むだけのファイルシステム）= Mac 内に保存して理由を返す。
+                    // 蔵書は読むだけにしない（読むだけへ落とすのは同期の回 = `_sync/` への書き込みが拒まれたときだけ）
+                    let reason = format!("OpenCarrel フォルダに書けないため、新しい PDF を Mac 内に保存しました: {e}");
                     let (att_id, path) = write_managed(db, key, filename, bytes, md5, text)?;
                     Ok(Attached { id: att_id, md5: md5.to_string(), placement: Placement::ManagedFallback { path, reason } })
                 }

@@ -76,9 +76,9 @@ fn refuse(code: &str) -> CoreError {
     let why = match code {
         ENABLED => "この Mac は既に同期しています",
         SYNCED_BEFORE => "この Mac の蔵書は一度同期しています（外すと他の Mac の蔵書から消えてしまいます）",
-        NO_OTHER_MAC => "置き場に他の Mac の蔵書がありません",
-        REMOTE_UNKNOWN => "置き場の蔵書の文献を数えられないか、0 件です",
-        NO_LIBRARY => "置き場が未設定か見えません",
+        NO_OTHER_MAC => "OpenCarrel フォルダに他の Mac の蔵書がありません",
+        REMOTE_UNKNOWN => "OpenCarrel フォルダの蔵書の文献を数えられないか、0 件です",
+        NO_LIBRARY => "OpenCarrel フォルダが未設定か見えません",
         NO_BACKUP => "蔵書の写しを取る所がありません",
         _ => code,
     };
@@ -86,7 +86,7 @@ fn refuse(code: &str) -> CoreError {
 }
 
 /// 蔵書の表と派生物を外す（呼び手のトランザクションの中・同期が切で控えが空のときだけ）。PDF のファイルには触らない
-fn remove_rows(conn: &Connection) -> Result<()> {
+pub(super) fn remove_rows(conn: &Connection) -> Result<()> {
     if let Some(b) = local_block(conn)? {
         return Err(refuse(b));
     }
@@ -120,12 +120,19 @@ fn remove_rows(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// この Mac の蔵書を置き場の蔵書に置き換えて同期を入にする。最初の取り込みは呼び手（CLI は `run`・アプリは周期の 1 回）
+/// この Mac の蔵書を置き場の蔵書に置き換えて同期を入にする（読み書きで繋ぐ = [`enable_replace_mode`] の `readonly = false`）
 pub fn enable_replace(db: &Db) -> Result<ReplaceReport> {
+    enable_replace_mode(db, false)
+}
+
+/// この Mac の蔵書を置き場の蔵書に置き換えて同期を入にする。最初の取り込みは呼び手（CLI は `run`・アプリは周期の 1 回）。
+/// `readonly` = 読むだけで繋ぐ（置き場に書かない）
+pub fn enable_replace_mode(db: &Db, readonly: bool) -> Result<ReplaceReport> {
     let lib = match run::library(db)? {
         Ok(l) => l,
         Err(_) => return Err(refuse(NO_LIBRARY)),
     };
+    run::check_enable(db, &lib, readonly)?;
     // 画面を通らない呼び手（CLI）にも同じ条件 = 下見と同じ読みで決める
     if let Some(b) = run::preview(db)?.replace_block {
         return Err(refuse(&b));
@@ -140,7 +147,7 @@ pub fn enable_replace(db: &Db) -> Result<ReplaceReport> {
     remove_rows(&tx)?;
     tx.commit()?;
     // ここから先の失敗は「外した後で止まった」（蔵書は空・同期は切 = もう一度繋げば済む）
-    match hooks::after_remove(db).and_then(|()| run::enable_after_backup(db, lib, Some(backup.clone()))) {
+    match hooks::after_remove(db).and_then(|()| run::enable_after_backup(db, lib, Some(backup.clone()), readonly)) {
         Ok(enable) => Ok(ReplaceReport { removed, backup, enable: Some(enable), stopped: None }),
         Err(e) => Ok(ReplaceReport { removed, backup, enable: None, stopped: Some(e.to_string()) }),
     }

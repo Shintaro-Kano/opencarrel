@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! Library/_sync/
-//!   format.json                  {"format":1,"read_min":1,"write_min":1}
+//!   format.json                  {"format":2,"read_min":1,"write_min":1}（畳んだ後は "write_min":2 と "epoch"）
 //!   devices/<ID>.json            その Mac だけが書く（tmp に書いて rename で置き換える）
 //!   log/<ID>/<番号>.jsonl         変更のバッチ。書いたら書き換えない。番号は 1 から抜けなく増える（10 桁の 0 埋め）
 //!   pack/<ID>/<番号>.jsonl.gz     その Mac が知っている全体（gzip）。番号 = 自分の log をどこまで含むか
@@ -17,8 +17,17 @@
 //!
 //! - `<ID>` = 同期用の ID（乱数 32 桁の 16 進）。`carrel_root` の `device_id`（蔵書の印の判定）とは別に、DB の `sync_state` に持つ
 //!   （DB を古い写しに戻すと ID と番号が一緒に戻る = 巻き戻りを検出できる。採り直すのは同期用の ID だけ）
-//! - `format.json`: `read_min` より古いアプリは読まない・`write_min` より古いアプリは読むだけ。無ければ enable が「無ければ置く」で作る
-//! - `devices/<ID>.json` = `{"format":1,"id","name":"Mac <ID の頭 4 桁>","incarnation","last_seq","read":{ID:番号},"pack_seq","updated_at"}`。
+//! - `format.json`: `read_min` より古いアプリは読まない・`write_min` より古いアプリは読むだけ。無ければ読み書きの enable が
+//!   「無ければ置く」で作る（変更の行の形は版 1 のまま = 新しく作る置き場は `read_min`・`write_min` とも 1）。
+//!   `epoch` = 置き場の世代（履歴を畳むたびに変わる乱数・[`compact`]）。DB の `sync_state.epoch` と違えば、読みも書きもせずに止まる
+//!   （繋ぎ直すまで = `sync_state.epoch_moved = 1`・その間は蔵書の編集の口も閉じる）。世代のある置き場の log と pack の頭の行は
+//!   `"epoch"` を持ち、置き場の世代と違う物は読まない
+//! - 読むだけで繋ぐ（[`enable_mode`] の `readonly`・[`access`]）: 置き場に 1 バイトも書かない（`devices/`・`tmp/` も作らない）。
+//!   既にある `format.json` が要る。蔵書の編集の口は閉じる（DB のトリガー）。読み書きで繋いでいて、同期の回で置き場の `_sync/`
+//!   が書き込みを拒んだら（権限・読むだけのファイルシステム）読むだけに落とし、理由を状態に出す（PDF の置き場への書き込みが
+//!   拒まれたときは落とさない = その PDF は Mac 内に保存する）
+//! - `devices/<ID>.json` = `{"format":2,"id","name","incarnation","last_seq","read":{ID:番号},"pack_seq","updated_at"}`。`name` = 利用者が
+//!   付けた表示名（`sync_state.device_name`）か既定の `Mac <ID の頭 4 桁>`（ホスト名・ユーザー名は書かない）。
 //!   中身（`updated_at` 以外）が変わったときだけ書く。変化が無ければ `updated_at` の書き直しは 1 日 1 回まで。
 //!   ID を採り直した Mac は、古い ID の記録に `retired_by`（新しい ID）を書く
 //! - クラウドのフォルダは readdir を拒む事がある（stat と open は通る）→ log は `<次の番号>.jsonl` を直に開く。readdir は
@@ -95,9 +104,12 @@
 //! - 一度時計の付いた物が切の間に変わっていた差 = enable の時刻（enable が積む outbox の at）
 //! - 今より 5 分を超えて未来の行は保留（その時刻が来たら混ぜる・全体は止めない）。自分の時計が壁時計より 5 分以上先なら状態に出す
 //!
-//! # 手元の DB（migration v11）
+//! # 手元の DB（migration v11・v12）
 //!
-//! - `sync_gate`（1 行）: `enabled`・`applying`。トリガーは `enabled = 1 AND applying = 0` のときだけ積む
+//! - `sync_gate`（1 行）: `enabled`・`applying`・`readonly`。トリガーは `enabled = 1 AND applying = 0` のときだけ積む。
+//!   `readonly = 1` の間は蔵書の表への書き込みを BEFORE トリガーが断る（添付の `md5`・`page_count` だけの更新は通す）
+//! - `sync_state` の v12 の列: `readonly`（選んだ繋ぎ方）・`readonly_why`（書き込みを拒まれて落とした理由）・`epoch`・`epoch_pending`・
+//!   `device_name`・`epoch_moved`（履歴が別の Mac で畳まれて止まっている）。`sync_devwait` = 記録（`devices/<ID>.json`）が読めないまま待っている Mac といつから
 //! - `sync_outbox`: 変わったかもしれない物（種類・key・壁時計・enable が積んだ印）。消すのは同期の回が読んだ seq まで
 //! - `sync_state`（1 行）: 同期用の ID・incarnation（無ければ作る・ID の採り直しでだけ変える）・時計・番号・最後に揃った時刻・
 //!   最後に書いた `devices/` の中身・止まっている理由
@@ -136,7 +148,8 @@
 //!    古い ID の `sync_out` は捨て（中身は控えにある）、新しい ID で pack を 1 本出す。古い ID の番号には書かない
 //! 2. 出し残し: `sync_out` の番号ごとにファイルに出す・出し残しの pack を出す
 //! 3. 読み（IMMEDIATE の外・8 並列）: Mac ごとに `sync_read` の次の番号から読み、その Mac の分をすぐ書く（全部の Mac の分を持たない）。
-//!    末尾の検査が無い・合わない → そこで待つ（いつから未着かを記録）。次の番号の log が無い・恒久的に読めない（上限・頭が合わない）
+//!    末尾の検査が無い・合わない・一時的に開けない → そこで待つ（いつから未着かを記録・飛ばした行には残さない）。
+//!    次の番号の log が無い・恒久的に読めない（上限・頭が合わない・世代が違う）
 //!    → そこを覆う pack があれば pack を読む。未読（`devices/` の `last_seq` との差）が 32 を超え、覆う pack があれば pack を先に読む。
 //!    pack の `covers` は、その Mac の記録の番号を超える値を信じない
 //! 4. 書き（短い `BEGIN IMMEDIATE` を重ねる。1 本の log・pack の 2000 行・outbox の 500 物ごと）。どの回も始めに outbox の差を出す
@@ -152,6 +165,10 @@
 //!    `<app_dir>/dbsync-place-<DB のファイル名>.lock` の下で「切でないか」を確かめて「無ければ置く」の rename → 1 本ごとに短い書きで
 //!    `sync_out` を消して番号を進める。既にあって中身が同じ → 出し済み。違う → 同じ ID を別の DB が使っている = 1. と同じく
 //!    ID を採り直す。出し切ったら `devices/` を（変われば）同じ形で置き換える。pack の中身は読むだけのトランザクションで作る
+//!    出す前に、出したと記録している自分の物（最新の pack・それより後の log・`devices/<自分>.json`）が置き場に在るかを番号で直に
+//!    確かめる（readdir に頼らない・NotFound のときだけ無いと見る）。無ければ pack は新しい番号を採って今の姿で出し直し
+//!    （消えた番号は書き直さない = 同じ番号は同じ中身のまま。読む側は次の番号の log が無ければ、そこを覆う pack を読む）、
+//!    `devices/` は書き直す。確かめるのは置き場の世代が自分の物と確かめた読み書きの回だけ（見えない回は「消えた」と見なさない）
 //! 6. 自分の log が前の pack から 32 番を超えたら pack を出し、片付ける
 //!
 //! ## 落ちた所ごとの立ち直り
@@ -161,6 +178,7 @@
 //! - tmp に書いた後・rename の前 → tmp は捨てる・中身は `sync_out` から作り直す
 //! - rename の後・`sync_out` を消す前 → 次の回に「既にあって中身が同じ」= 出し済み
 //! - `devices/` を書く前 → 次の回に書く（`last_seq` が DB より小さいのは巻き戻りではない）
+//! - 出した後に置き場から消えた（同時に畳んだ別の Mac の消す・利用者の手）→ 次の回が 5. の確かめで出し直す
 //!
 //! ## 2 つのプロセスが同時に回したとき
 //!
@@ -220,14 +238,18 @@
 //!   戻すのは項目に書ける形の値だけ = 合わない値・戻す口の無い項目は理由の符号を返す）・
 //!   止まった物（隔離・表に書けない物・飛ばした行。見るだけ）
 //! - `status`: 最後に揃った時刻・繋がっている Mac・保留・上書きされた変更・重複の候補・飛ばした行・隔離・届いていない PDF
-//!   （表にある添付で `Library/` の下に実体が無い数）・止まっている理由・自分の時計のずれ
+//!   （表にある添付で `Library/` の下に実体が無い数）・止まっている理由・自分の時計のずれ・待っているファイル（読めないままの
+//!   `devices/<ID>.json` を含む）・読むだけか（と理由）・世代が変わったか・表示名
+//! - 共有用に履歴を畳む・繋ぎ直す = [`compact`]
 //!
 //! # 既知の限界
 //!
 //! - 移行（import）を別の Mac でもう一度流すと重複になる・タグの統合と同時の付与がぶつかると付与が落ちる
 
 
+pub mod access;
 pub mod clock;
+pub mod compact;
 pub mod cycle;
 mod engine;
 mod files;
@@ -236,9 +258,17 @@ mod replace;
 mod run;
 pub mod wire;
 
+pub use access::{edit_block, ensure_writable, readonly, set_device_name, set_readonly, EditBlock, EPOCH_LOCK_MSG, READONLY_MSG};
+pub use compact::{
+    compact, compact_with, rejoin, rejoin_preview, write_refused_reason, CompactHooks, CompactOptions, CompactReport, RejoinPreview, WRITE_REFUSED_HEAD,
+    WRITE_REFUSED_TAIL,
+};
 pub use lists::{conflicts, dismiss_conflicts, duplicates, restore_conflict, stopped, ConflictRow, DupGroup, Stopped};
-pub use run::{disable, enable, pack, preview, run, run_with, status, Counts, DupPair, EnableReport, Options, Preview, RunReport, Status, PREVIEW_LOGS, RETRY_CHUNK};
-pub use replace::{enable_replace, ReplaceReport};
+pub use run::{
+    default_device_name, disable, enable, enable_mode, enabled, pack, preview, run, run_with, status, Counts, DupPair, EnableReport, Options, Preview,
+    RunReport, Status, EPOCH_MOVED, PREVIEW_LOGS, RETRY_CHUNK,
+};
+pub use replace::{enable_replace, enable_replace_mode, ReplaceReport};
 pub use wire::inside_library;
 
 /// 試験だけが使う口（置き場が遅いとき・書いている間に同期をやめたときを再現する）

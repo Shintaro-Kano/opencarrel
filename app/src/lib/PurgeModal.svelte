@@ -46,7 +46,7 @@
       {#if rest > 0}<li class="more">{t("ほか")} {tn(rest, "件")}</li>{/if}
     </ul>
     <p class="pg-note">
-      {t("注釈・メモ・フォルダ/ラベルの所属も一緒に消えます。添付のファイルは、アプリの内部（Mac 内）に保存したものと、置き場（OpenCarrel フォルダ）の Library にあるその文献の物を削除します。Paperpile・Google Drive などほかの場所にあるファイルは残します。")}
+      {t("注釈・メモ・フォルダ/ラベルの所属も一緒に消えます。添付のファイルは、アプリの内部（Mac 内）に保存したものと、OpenCarrel フォルダの Library にあるその文献の物を削除します。Paperpile・Google Drive などほかの場所にあるファイルは残します。")}
     </p>
   </div>
   <div class="modal-foot">

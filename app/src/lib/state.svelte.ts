@@ -12,6 +12,7 @@ import {
   type TagRow,
   type ViewCounts,
   carrelApi,
+  syncApi,
 } from "./api";
 import { formatBibliographyMany } from "./cite";
 import { shelfIpc } from "./shelf/ipc";
@@ -157,6 +158,9 @@ export const app = $state({
   counts: { all: 0, starred: 0, trash: 0 } as ViewCounts,
   toast: "",
   dropActive: false,
+  /** 蔵書の編集の口が閉じている理由（readonly = 読むだけで繋いでいる・epoch = 置き場の履歴が別の Mac で畳まれて止まっている。
+      null = 開いている）= ヘッダーに印・追加と取込の口を閉じる。書き込みは core が断る（ここは画面の守り） */
+  readonly: null as "readonly" | "epoch" | null,
   busy: false,
   /** 起動時の新版確認で分かった、動いている版より新しい版番号（ヘッダー下の帯に出す。× でこの起動の間だけ null に） */
   updateLatest: null as string | null,
@@ -171,10 +175,11 @@ export const app = $state({
     | "deleteFolder"
     | "manageFolders"
     | "migration"
-    | "carrel"
-    | "sync",
-  /** 置き場の窓（modal === "carrel"）を新しい利用者の最初の 1 回として開いたか（「後で」を出す・覆いの押しで閉じない） */
+    | "storage",
+  /** 保存先と同期の窓（modal === "storage"）を新しい利用者の最初の 1 回として開いたか（タブなし・「後で」を出す・覆いの押しで閉じない） */
   carrelFirstRun: false,
+  /** 保存先と同期の窓の前面のタブ（modal === "storage" の間だけ意味を持つ。開く口が決める = openCarrel は保存先・openSync は同期・共有） */
+  storageTab: "storage" as "storage" | "sync",
   /** フォルダのモーダルの対象（Rename / Delete = id、New folder = parentId（null = root）） */
   folderTarget: { id: null as number | null, parentId: null as number | null },
   /** フォルダ行の「…」/ 右クリックのメニュー（fixed で出す位置）。Esc の優先順位制御のため state に置く */
@@ -536,46 +541,44 @@ export function openMigration(): boolean {
   return true;
 }
 
-/** 置き場（OpenCarrel フォルダ）の窓を開く（Rust の event "carrel-open" と、起動時の最初の 1 回の案内）。開けない間（覆いの下）は
-    何もしない = 戻り値 false。メニューバーから来たときの扱いは openMigration と同じ（「＋ 追加 ▾」を閉じ、裏の焦点を外す） */
-export function openCarrel(firstRun = false): boolean {
-  if (covered()) return false;
-  app.newMenu = false;
-  (document.activeElement as HTMLElement | null)?.blur?.();
-  app.carrelFirstRun = firstRun;
-  app.modal = "carrel";
-  return true;
-}
-
-export function closeCarrel() {
-  if (app.modal === "carrel") app.modal = null;
-  app.carrelFirstRun = false;
-}
-
-/** 同期の窓を開く前に焦点のあった要素（窓を閉じたら戻す） */
-let syncReturn: HTMLElement | null = null;
-export function takeSyncReturn(): HTMLElement | null {
-  const r = syncReturn;
-  syncReturn = null;
+/** 保存先と同期の窓を開く前に焦点のあった要素（窓が閉じたら戻す = StorageModal が focusReturn の holdFocus に渡す。開く口が裏の焦点を外す前に覚える） */
+let storageReturn: HTMLElement | null = null;
+export function takeStorageReturn(): HTMLElement | null {
+  const r = storageReturn;
+  storageReturn = null;
   return r;
 }
 
-/** 蔵書の同期の窓を開く（Rust の event "dbsync-open"）。開けない間（覆いの下）は何もしない = 戻り値 false */
-export function openSync(): boolean {
+/** 保存先と同期の窓（StorageModal）を tab のタブで開く。開けない間（覆いの下）は何もしない = 戻り値 false。メニューバーから来たときの
+    扱いは openMigration と同じ（「＋ 追加 ▾」を閉じ、裏の焦点を外す = 外す前の要素を覚えて、閉じたら戻す） */
+function openStorage(tab: "storage" | "sync", firstRun: boolean): boolean {
   if (covered()) return false;
   app.newMenu = false;
   const a = document.activeElement;
-  syncReturn = a instanceof HTMLElement && a !== document.body ? a : null;
+  storageReturn = a instanceof HTMLElement && a !== document.body ? a : null;
   (document.activeElement as HTMLElement | null)?.blur?.();
-  app.modal = "sync";
+  app.carrelFirstRun = firstRun;
+  app.storageTab = tab;
+  app.modal = "storage";
   return true;
 }
 
-export function closeSync() {
-  if (app.modal === "sync") app.modal = null;
+/** 保存先タブで開く（Rust の event "carrel-open" = 設定 › Library › 保存先と同期…・起動時の最初の 1 回の案内 = firstRun） */
+export function openCarrel(firstRun = false): boolean {
+  return openStorage("storage", firstRun);
 }
 
-/** 起動時: 新しい利用者（蔵書が空・置き場も pdf_write_mode も未設定）なら置き場の窓を最初の 1 回として開く。読めなければ何もしない */
+/** 同期・共有タブで開く（ヘッダーの「読むだけ」「繋ぎ直しが必要」の印） */
+export function openSync(): boolean {
+  return openStorage("sync", false);
+}
+
+export function closeStorage() {
+  if (app.modal === "storage") app.modal = null;
+  app.carrelFirstRun = false;
+}
+
+/** 起動時: 新しい利用者（蔵書が空・置き場も pdf_write_mode も未設定）なら保存先と同期の窓を初回の案内として開く。読めなければ何もしない */
 export async function maybeOpenCarrelFirstRun() {
   try {
     const s = await carrelApi.status();
@@ -858,6 +861,29 @@ function followExternal(v: View): View | null {
 
 /** App が 2 秒ごとに呼ぶ。PRAGMA data_version（他の接続のコミットで増える）が前回と違えばサイドバー・一覧・詳細を読み直す。
     見送った回・読み直しに失敗した回は前回の値を据え置く（次の回にもう一度）。失敗の toast は続く間 1 回だけ */
+/** 読むだけの印を読み直す（起動時・外の書込の後 = 同期の糸が読むだけに落とした回も 2 秒以内に映る） */
+export async function refreshReadonly() {
+  try {
+    app.readonly = await syncApi.readonly();
+  } catch (e) {
+    console.warn("dbsync_readonly", e);
+  }
+}
+
+/** 編集の口が閉じている理由の文（core の断りの文と同じ） */
+export function editBlockText(b: "readonly" | "epoch"): string {
+  return b === "epoch"
+    ? t("OpenCarrel フォルダの同期の履歴が別の Mac で畳まれたため、繋ぎ直すまでこの蔵書は変更できません（同期・共有タブの「繋ぎ直す…」）")
+    : t("この蔵書は読むだけで繋いでいるため変更できません");
+}
+
+/** 編集の口が閉じている間の追加・取込の口: 断りの文を toast に出して true（呼び手は何もしない） */
+export function refuseReadonly(): boolean {
+  if (!app.readonly) return false;
+  toast(`✗ ${editBlockText(app.readonly)}`);
+  return true;
+}
+
 export async function pollDataVersion() {
   if (dataVersionPolling || !externalRefreshAllowed()) return;
   dataVersionPolling = true;
@@ -869,6 +895,7 @@ export async function pollDataVersion() {
       return;
     }
     if (!externalRefreshAllowed()) return;
+    await refreshReadonly();
     await refreshSidebar();
     if (!(await patchViews(followExternal))) await refreshList();
     await reloadDetail();
@@ -1322,7 +1349,7 @@ export async function confirmPurge() {
   if (removed) files.push(`${t("PDF::count")} ${tn(removed, "件を削除")}`.trim());
   if (kept) files.push(`${t("リンク済み PDF")} ${tn(kept, "件は残置")}`.trim());
   if (failed) files.push(`${t("PDF::count")} ${tn(failed, "件の削除に失敗")}`.trim());
-  if (unreachable) files.push(`${t("置き場が見えないため残した PDF")} ${tn(unreachable, "件::pdf")}`.trim());
+  if (unreachable) files.push(`${t("OpenCarrel フォルダが見えないため残した PDF")} ${tn(unreachable, "件::pdf")}`.trim());
   const suffix = files.length ? `${t("（")}${files.join(t("・"))}${t("）")}` : "";
   toast(
     r.fail
@@ -1542,7 +1569,7 @@ export async function clearFilter(kind: "author" | "journal") {
 }
 
 export async function quickAdd(input: string) {
-  if (!input.trim()) return;
+  if (!input.trim() || refuseReadonly()) return;
   busyBegin();
   try {
     const item = await api.quickAdd(input.trim());
@@ -1564,6 +1591,7 @@ export function dropBlocked(): boolean {
 }
 
 export async function handleDrop(paths: string[]) {
+  if (refuseReadonly()) return;
   const pdfs = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
   if (pdfs.length === 0) {
     toast(t("PDF ファイルをドロップしてください"));
@@ -1576,6 +1604,7 @@ export async function handleDrop(paths: string[]) {
 
 /** PDF ファイルの選択ダイアログ（複数選択）から取込を開始 */
 export async function openImportDialog() {
+  if (refuseReadonly()) return;
   const p = await openDialog({ multiple: true, filters: [{ name: "PDF", extensions: ["pdf"] }] });
   const paths = Array.isArray(p) ? p : typeof p === "string" ? [p] : [];
   if (paths.length) await startImport(paths);
@@ -1679,6 +1708,7 @@ export async function restoreSelected() {
 // ---------- 参照エディタ / viewer ----------
 
 export function openEditorNew() {
+  if (refuseReadonly()) return;
   app.editorKey = null;
   app.editorCsl = null;
   app.editorOpen = true;

@@ -675,6 +675,7 @@ pub fn restore_conflict(db: &Db, id: i64) -> Result<()> {
     if !enabled(db)? {
         return Err(CoreError::BadInput("同期が切の間は戻せません".into()));
     }
+    super::access::ensure_writable(db)?;
     let Some(r) = raws(&db.conn, Some(id))?.into_iter().next() else {
         return Err(CoreError::NotFound(format!("上書きされた変更 {id}")));
     };

@@ -308,7 +308,7 @@ fn no_root_or_unreachable_refuses() {
     std::fs::rename(&f.root, &moved).unwrap();
     f.db.lock().unwrap().set_setting(carrel_root::KEY_ROOT, &f.root.to_string_lossy()).unwrap();
     let e = consolidate::run(f.lock(), &f.home, &AtomicBool::new(false), |_| {}).unwrap_err().to_string();
-    assert!(e.contains("置き場が使えない") && e.contains("見えない"), "{e}");
+    assert!(e.contains("OpenCarrel フォルダが使えない") && e.contains("見えない"), "{e}");
     assert!(!f.root.exists(), "見えない置き場を作った");
 }
 
@@ -761,7 +761,7 @@ mod regressions {
         std::os::unix::fs::symlink(&elsewhere, f.lib().join("All Papers")).unwrap();
         let r = f.run();
         assert_eq!(r.consolidated, 0);
-        assert!(r.skipped.iter().any(|s| s.reason.contains("置き場のフォルダの形")), "{:?}", r.skipped);
+        assert!(r.skipped.iter().any(|s| s.reason.contains("OpenCarrel フォルダの形")), "{:?}", r.skipped);
         assert!(walk(&elsewhere).is_empty(), "symlink の先に書いた: {:?}", walk(&elsewhere));
     }
 

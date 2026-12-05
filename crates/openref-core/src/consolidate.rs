@@ -305,7 +305,7 @@ pub struct Hooks {
 /// 置き場の `Library/` と、その実体
 fn library_of(db: &Db) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let Some(root) = carrel_root::root(db)? else {
-        return Err(CoreError::BadInput("置き場（OpenCarrel フォルダ）が設定されていません".into()));
+        return Err(CoreError::BadInput("OpenCarrel フォルダが設定されていません".into()));
     };
     match carrel_root::target_for(&root) {
         carrel_root::Target::Library(lib) => {
@@ -315,9 +315,9 @@ fn library_of(db: &Db) -> Result<(PathBuf, PathBuf, PathBuf)> {
         carrel_root::Target::Unreachable { reason, .. } => {
             // 「新しい PDF を Mac 内に保存しました」の文は書き先の文 = ここでは使えない理由だけを言う
             let why = reason.split('、').next().unwrap_or(&reason).trim_end_matches("ため").to_string();
-            Err(CoreError::BadInput(format!("置き場が使えないため、まとめられません（{why}）")))
+            Err(CoreError::BadInput(format!("OpenCarrel フォルダが使えないため、まとめられません（{why}）")))
         }
-        carrel_root::Target::Unset => Err(CoreError::BadInput("置き場（OpenCarrel フォルダ）が設定されていません".into())),
+        carrel_root::Target::Unset => Err(CoreError::BadInput("OpenCarrel フォルダが設定されていません".into())),
     }
 }
 
@@ -484,7 +484,7 @@ impl LedgerFile {
         let Some(p) = &self.0 else { return Ok(Vec::new()) };
         let broken = |why: String| {
             CoreError::Conflict(format!(
-                "まとめるの控え（{}）が壊れているため始めません（{why}）。控えのファイルを確かめてください（消すと、前の回のコピーが追跡から外れて置き場に残ります）",
+                "まとめるの控え（{}）が壊れているため始めません（{why}）。控えのファイルを確かめてください（消すと、前の回のコピーが追跡から外れて OpenCarrel フォルダに残ります）",
                 p.display()
             ))
         };
@@ -726,7 +726,7 @@ enum Outcome {
 /// どの段も symlink は辿らない・作った先の実体が置き場の `Library/All Papers/` の直下である事を書く前に確かめる
 /// （利用者が `All Papers` を別のフォルダへ symlink していても、そこへ書かない）
 fn ensure_dir(lib: &Path, lib_canon: &Path, initial: &str) -> std::io::Result<PathBuf> {
-    let bad = |why: &str| std::io::Error::other(format!("置き場のフォルダの形が違います（{why}）"));
+    let bad = |why: &str| std::io::Error::other(format!("OpenCarrel フォルダの形が違います（{why}）"));
     let mut dir = lib.to_path_buf();
     for seg in ["All Papers", initial] {
         dir.push(seg);
@@ -742,7 +742,7 @@ fn ensure_dir(lib: &Path, lib_canon: &Path, initial: &str) -> std::io::Result<Pa
         }
     }
     if std::fs::canonicalize(&dir)?.parent() != Some(lib_canon.join("All Papers").as_path()) {
-        return Err(bad("書く先の実体が置き場の外です"));
+        return Err(bad("書く先の実体が OpenCarrel フォルダの外です"));
     }
     Ok(dir)
 }
@@ -854,7 +854,7 @@ fn one<G: Deref<Target = Db>>(
         }
     }
     let (initial, name) = target_name(row);
-    let dir = ensure_dir(ctx.lib, ctx.lib_canon, &initial).map_err(|e| CoreError::BadInput(format!("置き場に書けません: {e}")))?;
+    let dir = ensure_dir(ctx.lib, ctx.lib_canon, &initial).map_err(|e| CoreError::BadInput(format!("OpenCarrel フォルダに書けません: {e}")))?;
     for f in different {
         if !kept.contains(&f) {
             kept.push(f);
@@ -877,9 +877,9 @@ fn one<G: Deref<Target = Db>>(
                 Outcome::Done(Done { key: row.key.clone(), orig: row.path.clone(), dest: dest.clone(), md5, reused: false, md5_changed, src: st })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Outcome::Skip("置き場の同じ名前に別のファイルが置かれたので、上書きせずに飛ばしました".into())
+                Outcome::Skip("OpenCarrel フォルダの同じ名前に別のファイルが置かれたので、上書きせずに飛ばしました".into())
             }
-            Err(e) => Outcome::Skip(format!("置き場に置けません: {e}")),
+            Err(e) => Outcome::Skip(format!("OpenCarrel フォルダに置けません: {e}")),
         },
         Ok(Err(reason)) => Outcome::Skip(reason),
         Err(_) if ctx.cancel.load(Ordering::Relaxed) => Outcome::Cancelled,
@@ -993,6 +993,8 @@ pub fn run_with<G: Deref<Target = Db>>(
 ) -> Result<Report> {
     let (lib, lib_canon, app_dir, storage, db_path) = {
         let db = db()?;
+        // 読むだけで繋いでいる蔵書は、置き場へ PDF を写す前に断る
+        crate::dbsync::ensure_writable(&db)?;
         let (_, lib, canon) = library_of(&db)?;
         (lib, canon, db.app_dir(), db.storage_root(), db.path.clone())
     };
@@ -1015,7 +1017,7 @@ pub fn run_with<G: Deref<Target = Db>>(
     if let Some(free) = hooks.free_bytes.or_else(|| free_bytes(&lib)) {
         if free < need.saturating_add(SPACE_MARGIN) {
             return Err(CoreError::BadInput(format!(
-                "置き場のボリュームの空きが足りないため始めません（要るのは約 {} MB・空きは約 {} MB）",
+                "OpenCarrel フォルダのボリュームの空きが足りないため始めません（要るのは約 {} MB・空きは約 {} MB）",
                 (need + SPACE_MARGIN) >> 20,
                 free >> 20
             )));
@@ -1082,7 +1084,7 @@ pub fn run_with<G: Deref<Target = Db>>(
                 item_key: row.as_ref().map(|r| r.item_key.clone()).unwrap_or_default(),
                 title: row.as_ref().and_then(|r| model::s(&r.csl, "title").map(str::to_string)).unwrap_or_default(),
                 path: carrel_root::display_path(p, home),
-                reason: "置き場に同じ名前の別の中身のファイルがあったので残しました（新しいコピーは別の名前で置きました）".into(),
+                reason: "OpenCarrel フォルダに同じ名前の別の中身のファイルがあったので残しました（新しいコピーは別の名前で置きました）".into(),
             }
         })
         .collect();

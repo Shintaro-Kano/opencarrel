@@ -45,7 +45,16 @@ pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<Value> {
     let empty = json!({});
     let args = if args.is_null() { &empty } else { args };
     let cmd = validate(name, args)?;
+    // 読むだけで繋いでいる蔵書は、蔵書を変えるコマンドを始めに断る（PDF を置き場に書く前・取得に出る前）
+    if writes_library(cmd) {
+        crate::dbsync::ensure_writable(db)?;
+    }
     (cmd.run)(db, args)
+}
+
+/// 蔵書（同期する表・置き場の PDF）を変えるコマンドか（Note・本棚・引用の設定の書込を除く）
+pub fn writes_library(c: &Command) -> bool {
+    c.writes && !is_wiki(c) && !c.name.starts_with("shelf_") && !c.name.starts_with("cite_")
 }
 
 /// 引数を登録表の定義で検査してエントリを返す（`call` と GUI の Tauri 包みが同じ検査を使う）

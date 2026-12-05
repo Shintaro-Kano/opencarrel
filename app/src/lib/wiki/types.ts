@@ -184,7 +184,7 @@ export type WikiNav =
   | { kind: "page"; path: string; heading?: string }   // vault 内のページ・media（新規タブは newTab）
   | { kind: "item"; key: string; page?: number; att?: string } // openref://open?key=…
   | { kind: "external"; url: string }                    // http(s) → wiki_open_url（既定のブラウザ）・mailto → open_external
-  | { kind: "open"; abs: string }                        // ホストの open に渡すファイル（vault 外の file:// を含む・安全の判定は wiki_open_path）
+  | { kind: "open"; abs: string; heading?: string }      // ホストの open に渡すファイル（vault 外の file:// を含む・安全の判定は wiki_open_path）。heading = 書かれた `#…`（参照フォルダのページから vault の中を指したときの着地）
   | { kind: "ref"; abs: string };                        // 参照フォルダの中の pdf / html / 画像 / 動画 / 音声 = 内蔵の表示で開く（wiki_read_ref）
 
 /** 描画部品（ShadowPage・MediaView）の共通 props */
@@ -194,6 +194,9 @@ export interface WikiViewProps {
   root: string;
   /** 参照フォルダ（絶対パス）。その下への file:// は内蔵の表示で開く（無ければ全部ホストの open） */
   refs?: string[];
+  /** 参照フォルダのページを描くときだけ = ワークスペースの root（遷移の変換とリンクのメニューが同じ値で「ワークスペースの中か」を決める）。
+      ワークスペースのページ・チャットの応答では渡さない */
+  workspace?: string | null;
   /** 遷移の要求。newTab = ⌘クリック */
   onNavigate: (nav: WikiNav, newTab?: boolean) => void;
   /** `![[ページ]]` の 1 段展開用（wiki_read_gui を呼ぶ） */

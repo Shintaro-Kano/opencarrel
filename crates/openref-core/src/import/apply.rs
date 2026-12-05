@@ -153,7 +153,7 @@ pub fn prepare_controlled(
 /// 置き場が使えないときの文（`carrel_root::target_for` の理由 = 「…ため、新しい PDF を Mac 内に保存しました」の前半を使う）
 fn library_demoted(reason: &str) -> String {
     let why = reason.split("ため、").next().unwrap_or(reason);
-    format!("{why}ため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（置き場が戻ったら「既にある PDF をまとめる」で置き場へ移せます）")
+    format!("{why}ため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（OpenCarrel フォルダが戻ったら「既にある PDF をまとめる」でこのフォルダへ移せます）")
 }
 
 /// 置き場の `All Papers/`（無ければ `Library/`）に書けるか（書いて確かめない = 利用者のフォルダに試しのファイルを作らない）
@@ -173,9 +173,14 @@ fn library_writable(lib: &Path) -> bool {
     }
 }
 
+/// `Library/` の親 = OpenCarrel フォルダを指す語（[`crate::carrel_root::folder_label`]・親が無ければ名前を添えない）
+fn library_label(lib: &Path) -> String {
+    lib.parent().map(crate::carrel_root::folder_label).unwrap_or_else(|| "OpenCarrel フォルダ".into())
+}
+
 fn library_unwritable(lib: &Path) -> String {
-    let name = lib.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("置き場のフォルダ（{name}）に書けないため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（書けるようになったら「既にある PDF をまとめる」で置き場へ移せます）")
+    let label = library_label(lib);
+    format!("{label}に書けないため、移行の PDF は Mac 内の OpenCarrel の保存領域へコピーします（書けるようになったら「既にある PDF をまとめる」でこのフォルダへ移せます）")
 }
 
 /// 再利用できる保存済み PDF の置き場（storage/ と置き場の Library/ のうち、今あるフォルダ）
@@ -1114,12 +1119,12 @@ fn apply_pdfs(
                 let mut dest = pdf.path.clone();
                 if pdf.library_copy && key != &pdf.key {
                     let (Some(parent), Some(old)) = (&pdf.parent, pdf.path.file_name().map(|n| n.to_string_lossy().into_owned())) else {
-                        return Err(CoreError::Conflict("置き場のコピーの名前を確かめられません".into()));
+                        return Err(CoreError::Conflict("OpenCarrel フォルダのコピーの名前を確かめられません".into()));
                     };
                     let tail = format!(" [{}].pdf", pdf.key);
                     let new = match old.strip_suffix(&tail) {
                         Some(stem) => format!("{stem} [{key}].pdf"),
-                        None => return Err(CoreError::Conflict("置き場のコピーの名前が規則と違います".into())),
+                        None => return Err(CoreError::Conflict("OpenCarrel フォルダのコピーの名前が規則と違います".into())),
                     };
                     parent.rename_noreplace(std::ffi::OsStr::new(&old), std::ffi::OsStr::new(&new))?;
                     dest = pdf.path.with_file_name(&new);
@@ -1333,6 +1338,7 @@ pub fn execute(
 ) -> Result<ImportReport> {
     roots.protect_database(db_path);
     reject_database_file(input_path, db_path)?;
+    crate::dbsync::access::ensure_writable_at(db_path)?;
     plan::validate(input)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(CoreError::Conflict("移行開始前に中止されました".into()));
@@ -1591,7 +1597,7 @@ pub fn execute(
                             // 実行の途中で置き場が見えなくなった・書けなくなった → これからの分は storage/ へ降格（この 1 件も storage/ へ）
                             if let (Some(Err(CoreError::Io(e))), Some(lib)) = (&prepared, library.as_ref()) {
                                 if !lib.is_dir() || !library_writable(lib) || e.kind() == std::io::ErrorKind::PermissionDenied {
-                                    report.notices.push(if lib.is_dir() { library_unwritable(lib) } else { library_demoted(&format!("置き場のフォルダ（{}）が見えないため、", lib.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())) });
+                                    report.notices.push(if lib.is_dir() { library_unwritable(lib) } else { library_demoted(&format!("{}が見えないため、", library_label(lib))) });
                                     library = None;
                                     prepared = None;
                                 }

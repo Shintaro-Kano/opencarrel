@@ -204,6 +204,8 @@ fn unreachable_root_demotes_to_storage_and_says_so() {
     assert!(plan.warnings.iter().any(|w| w.contains("見えない") && w.contains("Mac 内")), "{:?}", plan.warnings);
     let report = f.run(AttachmentMode::Copy);
     assert!(report.notices.iter().any(|w| w.contains("見えない") && w.contains("Mac 内")), "{:?}", report.notices);
+    // フォルダの名前がふつう（OpenCarrel）= 括弧で同じ語を並べない
+    assert!(report.notices.iter().chain(&plan.warnings).all(|w| !w.contains("（OpenCarrel）")), "{:?} {:?}", plan.warnings, report.notices);
     let storage = f.db.parent().unwrap().join("storage");
     assert!(f.rows().iter().all(|r| r.1 == "managed" && Path::new(&r.2).starts_with(&storage)));
     assert!(!f.root.exists(), "見えない置き場を作った");
@@ -357,7 +359,7 @@ mod regressions {
         let before = listing(&f.export);
         let rep = f.run(AttachmentMode::Copy);
         std::fs::set_permissions(&ap, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(rep.notices.iter().any(|n| n.contains("書けない") && n.contains("Mac 内")), "{:?}", rep.notices);
+        assert!(rep.notices.iter().any(|n| n.starts_with("OpenCarrel フォルダに書けないため、移行の PDF は Mac 内")), "{:?}", rep.notices);
         let storage = f.db.parent().unwrap().join("storage");
         let rows = f.rows();
         assert_eq!(rows.len(), 3);

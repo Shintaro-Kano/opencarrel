@@ -68,7 +68,7 @@ pub fn storage_folder(mode: &str, app_dir: &Path, mount: Option<&Path>) -> (Path
 fn refuse_with_root(db: &Db) -> Result<()> {
     if crate::carrel_root::root(db)?.is_some() {
         return Err(CoreError::BadInput(
-            "置き場（OpenCarrel フォルダ）を選んでいるので、Google Drive の Paperpile / OpenRef フォルダへは書きません".into(),
+            "OpenCarrel フォルダを選んでいるので、Google Drive の Paperpile / OpenRef フォルダへは書きません".into(),
         ));
     }
     Ok(())
@@ -126,8 +126,8 @@ pub fn disable_drive_mode(db: &Db) -> Result<()> {
     let tx = db.write_tx()?;
     if crate::carrel_root::root(db)?.is_some() {
         return Err(CoreError::BadInput(
-            "置き場（OpenCarrel フォルダ）を選んでいるので、PDF の保存先は変えません（新しい PDF は置き場へ行きます）。\
-             managed（Mac 内）へ戻すには、先にアプリの 設定 › Library › 置き場 で置き場の設定を外してください"
+            "OpenCarrel フォルダを選んでいるので、PDF の保存先は変えません（新しい PDF はこのフォルダへ行きます）。\
+             managed（Mac 内）へ戻すには、先にアプリの 設定 › Library › 保存先と同期… で OpenCarrel フォルダを使うのをやめてください"
                 .into(),
         ));
     }
@@ -344,15 +344,15 @@ mod tests {
         db.set_setting(crate::carrel_root::KEY_ROOT, &dir.join("OpenCarrel").to_string_lossy()).unwrap();
         let m = Mutex::new(db);
         let lock = || m.lock().map_err(|_| CoreError::BadInput("lock".into()));
-        assert!(enable_drive_mode(lock).unwrap_err().to_string().contains("置き場"));
+        assert!(enable_drive_mode(lock).unwrap_err().to_string().contains("OpenCarrel フォルダを選んでいるので"));
         // disable（CLI の cutover disable）も置き場がある間は断る = pdf_write_mode（外した後の保存先）を黙って変えない
         let was = m.lock().unwrap().pdf_write_mode().unwrap();
         m.lock().unwrap().set_setting("pdf_write_mode", "drive").unwrap();
         let e = disable_drive_mode(&m.lock().unwrap()).unwrap_err().to_string();
-        assert!(e.contains("置き場の設定を外して"), "置き場があるのに disable が通った / 案内が無い: {e}");
+        assert!(e.contains("設定 › Library › 保存先と同期… で OpenCarrel フォルダを使うのをやめて"), "置き場があるのに disable が通った / 案内が無い: {e}");
         assert_eq!(m.lock().unwrap().pdf_write_mode().unwrap(), "drive", "置き場がある間に disable が pdf_write_mode を書き換えた");
         m.lock().unwrap().set_setting("pdf_write_mode", &was).unwrap();
-        assert!(migrate_managed_to_drive(lock, false).unwrap_err().to_string().contains("置き場"));
+        assert!(migrate_managed_to_drive(lock, false).unwrap_err().to_string().contains("OpenCarrel フォルダを選んでいるので"));
         assert!(migrate_managed_to_drive(lock, true).is_err());
         assert_eq!(std::fs::read_dir(mount.join("All Papers")).unwrap().count(), 0, "mount に何も書かない");
         let db = m.into_inner().unwrap();

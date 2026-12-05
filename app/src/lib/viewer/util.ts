@@ -247,7 +247,7 @@ export function buildFlat(full: string): { flat: string; posMap: number[] } {
     squash index → flat index の写像を返す。sqMap[squash.length] = flat.length（排他終端用）。
     注釈 quote の照合はこの空白除去空間で行う: 選択テキストは行境界に <br> 由来の改行
     （normText で空白化）を含む一方、geom.full は item.str の無区切り連結で行境界に空白を
-    持たない PDF がある（実測: fink は hasEOL 88 行全てが行末空白なし）。空白を含む照合は
+    持たない PDF がある（実測: ある PDF は hasEOL 88 行全てが行末空白なし）。空白を含む照合は
     行またぎ quote で構造的に不一致になるため、空白の有無自体を照合から排除する。 */
 export function buildSquash(flat: string): { squash: string; sqMap: number[] } {
   let squash = "";

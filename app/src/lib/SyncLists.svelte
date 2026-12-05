@@ -1,5 +1,5 @@
 <script lang="ts">
-  /* 同期の窓の中の 3 つの一覧（core dbsync::lists）。窓（SyncModal）の本文に置き換わって出る。
+  /* 同期の窓の中の 3 つの一覧（core dbsync::lists）。同期・共有タブ（SyncPane）の本文に置き換わって出る。
      重複の候補: 同じ DOI / PMID の文献の組。文献の題名で一覧の行を選んで開く（state の reveal）・片方をゴミ箱へ（既存のゴミ箱の操作）。
        自動では統合しない（統合・項目の写しは無い）。
      上書きされた変更: 物・項目・負けた値・今の値・どの Mac・時刻。長い値は畳む。「この値に戻す」= core がその項目を普段書く口で書く
@@ -204,7 +204,7 @@
     switch (reason) {
       case "collision": return `${t("別の蔵書で作られた同じ識別子の物")} (${tn(lines ?? 0, "行::sync-lines")})`;
       case "overlap": return t("手元に同期で同じ名前と見なす物が 2 つあります");
-      case "library": return t("置き場の Library フォルダが見えません");
+      case "library": return t("OpenCarrel フォルダの Library フォルダが見えません");
       default: return detail ? `${t("表に書けません")}: ${detail}` : t("表に書けません");
     }
   }

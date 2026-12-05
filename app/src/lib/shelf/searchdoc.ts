@@ -1,5 +1,5 @@
 // 検索だけが使う pdf.js の文書（読み手の文書とは別 = 別の worker）。
-// なぜ別か（実測 2026-11-28・WKWebView）: pdf.js の getTextContent はページの XObject を解決するとき、画像の stream も
+// なぜ別か（WKWebView で測った）: pdf.js の getTextContent はページの XObject を解決するとき、画像の stream も
 // ChunkedStream.makeSubStream → ensureRange で丸ごと読む（字を取るだけでもスキャンの画像を全部読む）。読んだ chunk は worker が
 // 文書を閉じるまで持つ = 1,000 ページ 1.5 GB のスキャンの本で 1 回の検索が読み手の WebContent を 0.7 → 4.0 GB にした。
 //   - 別の文書にして、読んだ量が RECYCLE を越えたら閉じて開き直す（worker ごと捨てる = 溜まった chunk を返す）。検索が終わったら閉じる

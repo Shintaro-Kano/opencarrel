@@ -98,5 +98,5 @@ for _ in $(seq 1 360); do
   grep -q '^DONE' "$RESULT" 2>/dev/null && break
   sleep 0.5
 done
-cat "$RESULT" 2>/dev/null || echo "結果ファイルがありません（$RESULT）。Word の画面にエラーが出ていないか確認してください。"
+cat "$RESULT" 2>/dev/null || echo "結果ファイルがありません（${RESULT}）。Word の画面にエラーが出ていないか確認してください。"
 grep -q '^DONE pass=[0-9]* fail=0$' "$RESULT" 2>/dev/null

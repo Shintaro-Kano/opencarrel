@@ -29,6 +29,7 @@
     page,
     root,
     refs,
+    workspace = null,
     onNavigate,
     readPage,
     onHeadings,
@@ -118,7 +119,7 @@
     if (!a) return;
     const n = navOf(a);
     const written = a.getAttribute("data-wk-href") ?? "";
-    const items = linkItems(n, written, { go: onNavigate, anchor: scrollToAnchor, root });
+    const items = linkItems(n, written, { go: onNavigate, anchor: scrollToAnchor, root, workspace });
     if (!items.length) return;
     me.preventDefault();
     closePreview();

@@ -106,7 +106,7 @@ export type Nav =
   | { t: "anchor"; id: string }
   | { t: "item"; key: string; page: number | null; att: string | null }
   | { t: "ext"; url: string }
-  | { t: "open"; abs: string }
+  | { t: "open"; abs: string; heading?: string }
   | { t: "ref"; abs: string }
   | { t: "unresolved" }
   | { t: "none" };
@@ -154,7 +154,9 @@ export function classifyDest(dest: string, ctx: FinishCtx, table: Map<string, Wi
     if (rel) return { t: "page", path: rel, heading: splitHash(d).hash };
     // 参照フォルダの中の pdf / html / 画像 / 動画 / 音声は内蔵の表示で（実在・symlink の検査は wiki_read_ref）
     if (refRootOf(ctx.refs, abs) && refViewable(abs)) return { t: "ref", abs };
-    return { t: "open", abs };
+    // 書かれた `#…` は持っておく（参照フォルダのページから vault の中の md を指したとき、そのページの見出しへ着地する）
+    const { hash } = splitHash(d);
+    return hash ? { t: "open", abs, heading: hash } : { t: "open", abs };
   }
   if (s) return { t: "none" }; // 未知の scheme（javascript: 等）は何もしない
   const hit = table.get(`${ctx.kind}\u0000${d}`);
@@ -194,6 +196,7 @@ function setNav(el: Element, nav: Nav) {
       break;
     case "open":
       el.setAttribute("data-wk-open", nav.abs);
+      if (nav.heading) el.setAttribute("data-wk-heading", nav.heading);
       break;
     case "ref":
       el.setAttribute("data-wk-ref", nav.abs);
@@ -216,7 +219,10 @@ export function navOf(el: Element): Nav {
   const x = el.getAttribute("data-wk-ext");
   if (x) return { t: "ext", url: x };
   const o = el.getAttribute("data-wk-open");
-  if (o) return { t: "open", abs: o };
+  if (o) {
+    const h = el.getAttribute("data-wk-heading");
+    return h ? { t: "open", abs: o, heading: h } : { t: "open", abs: o };
+  }
   const r = el.getAttribute("data-wk-ref");
   if (r) return { t: "ref", abs: r };
   return el.classList.contains("wk-l-unresolved") ? { t: "unresolved" } : { t: "none" };

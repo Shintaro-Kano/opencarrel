@@ -5,8 +5,11 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// 形式の版
-pub const FORMAT: u64 = 1;
+/// 形式の版（このアプリが読み書きできる版。`format.json` の `read_min` / `write_min` と比べる）。
+/// 版 2 = 置き場の世代（`epoch`）を知っている = 履歴を畳んだ置き場（`write_min = 2`）に書ける
+pub const FORMAT: u64 = 2;
+/// 新しく作る置き場の `read_min` / `write_min`（変更の行の形は版 1 から変わらない = 古いアプリも読み書きできる）
+pub const BASE_FORMAT: u64 = 1;
 /// 1 行の上限
 pub const MAX_LINE: usize = 4 << 20;
 /// log 1 本の上限
@@ -90,7 +93,7 @@ pub enum Got {
     /// 上限を超えた・頭が読めない・行が長すぎる・展開できない = 中身が壊れている（理由）
     Bad(String),
     /// 開けない・読めない（クラウドの実体が無い・権限など。次の回にまた試す）
-    Unreadable(String),
+    Unreadable,
 }
 
 /// バイト列を検める（受け取ったバイト列をそのまま行の字にする = 写しを作らない）
@@ -145,7 +148,7 @@ enum ReadErr {
     /// 中身（大きさ・種類）が受け付けられない
     Bad(String),
     /// 開けない・読めない
-    Io(String),
+    Io,
 }
 
 /// 上限つきでファイルを読む（通常のファイルだけ）
@@ -153,7 +156,7 @@ fn read_capped(p: &Path, cap: u64) -> std::result::Result<Option<Vec<u8>>, ReadE
     let meta = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ReadErr::Io(format!("読めません: {e}"))),
+        Err(_) => return Err(ReadErr::Io),
     };
     if !meta.is_file() {
         return Err(ReadErr::Bad("通常のファイルではない".into()));
@@ -162,7 +165,7 @@ fn read_capped(p: &Path, cap: u64) -> std::result::Result<Option<Vec<u8>>, ReadE
         return Err(ReadErr::Bad(format!("大きすぎる（{} バイト）", meta.len())));
     }
     let mut buf = Vec::new();
-    std::fs::File::open(p).and_then(|f| f.take(cap + 1).read_to_end(&mut buf)).map_err(|e| ReadErr::Io(format!("読めません: {e}")))?;
+    std::fs::File::open(p).and_then(|f| f.take(cap + 1).read_to_end(&mut buf)).map_err(|_| ReadErr::Io)?;
     if buf.len() as u64 > cap {
         return Err(ReadErr::Bad("大きすぎる".into()));
     }
@@ -172,7 +175,7 @@ fn read_capped(p: &Path, cap: u64) -> std::result::Result<Option<Vec<u8>>, ReadE
 fn got_err(e: ReadErr) -> Got {
     match e {
         ReadErr::Bad(s) => Got::Bad(s),
-        ReadErr::Io(s) => Got::Unreadable(s),
+        ReadErr::Io => Got::Unreadable,
     }
 }
 
@@ -363,11 +366,35 @@ pub fn clear_tmp(tmp_dir: &Path) {
     }
 }
 
+/// `format.json` の中身
+#[derive(Debug, Clone, PartialEq)]
+pub struct Format {
+    pub read_min: u64,
+    pub write_min: u64,
+    /// 置き場の世代（履歴を畳むたびに変わる乱数。畳んだことの無い置き場は None）
+    pub epoch: Option<String>,
+}
+
 /// `format.json` を読む: (read_min, write_min)。無い・読めない = None
 pub fn read_format(sd: &Path) -> Option<(u64, u64)> {
+    read_format_full(sd).map(|f| (f.read_min, f.write_min))
+}
+
+/// `format.json` を読む（世代つき）。無い・読めない = None
+pub fn read_format_full(sd: &Path) -> Option<Format> {
     let b = read_capped(&sd.join("format.json"), 64 * 1024).ok().flatten()?;
     let v: Value = serde_json::from_slice(&b).ok()?;
-    Some((v.get("read_min")?.as_u64()?, v.get("write_min")?.as_u64()?))
+    let epoch = match v.get("epoch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(e)) if !e.is_empty() && e.len() <= 64 && e.bytes().all(|b| b.is_ascii_hexdigit()) => Some(e.clone()),
+        Some(_) => return None,
+    };
+    Some(Format { read_min: v.get("read_min")?.as_u64()?, write_min: v.get("write_min")?.as_u64()?, epoch })
+}
+
+/// 頭の行の世代（無ければ None）
+pub fn header_epoch(h: &Value) -> Option<&str> {
+    h.get("epoch").and_then(|v| v.as_str())
 }
 
 /// 自分の記録 `devices/<ID>.json`
@@ -406,7 +433,7 @@ pub fn read_device(sd: &Path, id: &str) -> DevRead {
     match read_capped(&device_path(sd, id), 4 << 20) {
         Ok(None) => DevRead::Missing,
         Err(ReadErr::Bad(e)) => DevRead::Bad(e),
-        Err(ReadErr::Io(_)) => DevRead::Unreadable,
+        Err(ReadErr::Io) => DevRead::Unreadable,
         Ok(Some(b)) => match serde_json::from_slice::<Device>(&b) {
             Ok(d) if d.id == id => DevRead::Ok(d),
             Ok(_) => DevRead::Bad("ID が名前と違う".into()),

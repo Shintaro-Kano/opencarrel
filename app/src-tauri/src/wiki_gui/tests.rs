@@ -1225,8 +1225,8 @@ fn paths_fixture() -> (PathBuf, PathBuf, Vec<(&'static str, String)>) {
     (base, root, inputs)
 }
 
-/// app の 3 箇所（wiki_open_target・wiki_ref_target・wiki_fs_plan）の同値表: 3-1 の前（直前の main）と後で同じ文字列
-/// （commit 本文の手順で旧にも同じ試験を当てて確かめた）。参照フォルダはワークスペースと同じフォルダを渡す
+/// app の 3 箇所（wiki_open_target・wiki_ref_target・wiki_fs_plan）の同値表: 入力ごとの結果の文字列を固定する
+/// （実装を入れ替えても同じ文字列であること）。参照フォルダはワークスペースと同じフォルダを渡す
 #[test]
 fn paths_sites_equivalence_table() {
     let (base, root, inputs) = paths_fixture();

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use openref_core::{
-    annotate, citestyle, collections, datadir, edit, ingest, pdfingest, resolver, search, tags,
+    annotate, carrel_root, citestyle, collections, datadir, edit, ingest, pdfingest, resolver, search, tags,
     types, update, Db,
 };
 use std::path::{Path, PathBuf};
@@ -39,12 +39,6 @@ fn err(e: impl std::fmt::Display) -> String {
 /// DB のロック（poisoned なら Err）。`lock(&state.db)` / spawn_blocking に持ち込んだ Arc には `lock(&db)`
 fn lock(m: &Mutex<Db>) -> Result<MutexGuard<'_, Db>, String> {
     m.lock().map_err(err)
-}
-
-/// core の関数に渡す DB のロック（core の Result。ロックを短く取り直す mount::migrate_managed_to_drive と、メニューの保存先の切替用）
-fn core_lock(m: &Mutex<Db>) -> openref_core::Result<MutexGuard<'_, Db>> {
-    m.lock()
-        .map_err(|e| openref_core::CoreError::BadInput(format!("DB lock failed: {e}")))
 }
 
 fn migration_db(state: &AppState) -> Result<PathBuf, String> {
@@ -433,6 +427,13 @@ fn attachment_path(db: &Db, id: i64) -> Result<String, String> {
         .map_err(err)
 }
 
+/// 添付を読む・開く直前の検査: 置き場（`root`）の Library の中の PDF は、実体（symlink を解いた先）が Library の中の通常のファイル
+/// であることを確かめて実体のパスを返す（共有されたフォルダで外のファイルへのリンクに置き換えられた PDF を読まない・開かない）。
+/// 置き場の外の添付はそのまま
+fn attachment_real(path: &str, root: Option<&Path>) -> Result<PathBuf, String> {
+    carrel_root::checked_open_path(root, Path::new(path)).map_err(err)
+}
+
 /// PDF 実体を生バイトで返す（pdf.js に渡す）。`tauri::ipc::Response` = IPC の応答が ArrayBuffer になり、
 /// base64 → JSON → atob の 3 段のコピーが消える（最大 30.9MB の PDF で WebView 側のピーク約 140MB → 約 60MB）。
 /// パスを引いたら DB のロックを外す: ファイルの読込（Drive の未取得ファイルは取得待ちになり得る）が他の command を止めない。
@@ -442,14 +443,18 @@ async fn attachment_data(
     state: tauri::State<'_, AppState>,
     id: i64,
 ) -> Result<tauri::ipc::Response, String> {
-    let path = {
+    let (path, root) = {
         let db = lock(&state.db)?;
         let path = attachment_path(&db, id)?;
         openref_core::db::reject_connection_file(&db.conn, std::path::Path::new(&path))
             .map_err(err)?;
-        path
+        (path, carrel_root::root(&db).map_err(err)?)
     };
-    let bytes = blocking(move || std::fs::read(&path).map_err(|e| format!("{path}: {e}"))).await?;
+    let bytes = blocking(move || {
+        let real = attachment_real(&path, root.as_deref())?;
+        std::fs::read(&real).map_err(|e| format!("{path}: {e}"))
+    })
+    .await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -893,8 +898,13 @@ fn open_with_default_app(target: &str) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_attachment(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
-    let path = attachment_path(&*lock(&state.db)?, id)?; // パスを引いたらロックを外す（open の終了待ちで他の command を止めない）
-    blocking(move || open_file(&path)).await
+    // パスを引いたらロックを外す（open の終了待ちで他の command を止めない）
+    let (path, root) = {
+        let db = lock(&state.db)?;
+        (attachment_path(&db, id)?, carrel_root::root(&db).map_err(err)?)
+    };
+    blocking(move || open_file(&attachment_real(&path, root.as_deref())?.to_string_lossy()))
+    .await
 }
 
 /// 添付を開く。open の stderr は「The file <フルパス> does not exist.」= パスが 128〜256 字だと toast（先頭 200 字）で
@@ -976,19 +986,6 @@ pub(crate) fn hide_paths(msg: String, paths: &[&Path]) -> String {
     hide_roots(msg, &v)
 }
 
-/// PDF の保存先（Drive の mount と managed の置き場 = app_dir）のパスを、画面に出す文から名前に畳む（hide_paths）。
-/// Drive のパスはアカウント名を含む = toast にはフォルダ名から先だけを出す（stderr・CLI はフルパスのまま）
-fn hide_storage(msg: String, app_dir: Option<&Path>, mount: Option<&Path>) -> String {
-    let paths: Vec<&Path> = [mount, app_dir].into_iter().flatten().collect();
-    hide_paths(msg, &paths)
-}
-
-/// hide_storage に渡す 2 つ（app_dir は DB から・mount は今の検出）。呼び手は spawn_blocking の中で呼ぶ（Drive の検出は秒単位になりうる）
-fn storage_roots(db: &Mutex<Db>) -> (Option<PathBuf>, Option<PathBuf>) {
-    let app_dir = db.lock().ok().and_then(|d| d.app_dir());
-    (app_dir, openref_core::mount::detect())
-}
-
 /// Settings › Library › 保存先のフォルダを Finder で開く。戻り値 = toast の文（普通に開けたら無し）。
 /// open_file が失敗の文からパスを落とす（Drive のパスはアカウント名を含む）。呼び手は spawn_blocking の中で呼ぶ
 fn reveal_storage_folder(db: &Mutex<Db>, en: bool) -> Option<String> {
@@ -1030,9 +1027,9 @@ fn reveal_storage_with(
     match opened {
         Ok(0) => None,
         Ok(_root_degraded @ 2) if en => {
-            Some("The storage folder (OpenCarrel) is not visible, so new PDFs are being saved on this Mac".into())
+            Some("The OpenCarrel folder is not visible, so new PDFs are being saved on this Mac".into())
         }
-        Ok(2) => Some("置き場のフォルダ（OpenCarrel）が見えないため、新しい PDF は Mac 内に保存されています".into()),
+        Ok(2) => Some("OpenCarrel フォルダが見えないため、新しい PDF は Mac 内に保存されています".into()),
         Ok(_) if en => {
             Some("Google Drive was not found, so new PDFs are being saved on this Mac".into())
         }
@@ -1046,38 +1043,35 @@ fn reveal_storage_with(
 
 // ── 置き場 OpenCarrel/（core carrel_root・包みは carrel_gui.rs）。変える口は GUI だけ ──
 
-/// 設定 › Library › 置き場 と初回の案内の様子（表示はフォルダ名まで = display）
+/// 設定 › Library › 保存先と同期… の保存先タブと初回の案内の様子（表示はフォルダ名まで = display・同期が入か = sync_on）
 #[tauri::command]
-async fn carrel_status(app: tauri::AppHandle) -> Result<openref_core::carrel_root::Status, String> {
+async fn carrel_status(app: tauri::AppHandle) -> Result<carrel_gui::GuiStatus, String> {
     blocking(move || carrel_gui::status(&app.state::<AppState>().db)).await
 }
 
-/// 置き場の候補（既定の ~/OpenCarrel と、見つけたクラウドの同期フォルダの中）
+/// 置き場の候補（既定の ~/OpenCarrel と、見つけたクラウドの同期フォルダの中）・今の OpenCarrel フォルダと同じ候補に current
 #[tauri::command]
-async fn carrel_candidates() -> Result<Vec<openref_core::carrel_root::Candidate>, String> {
-    blocking(carrel_gui::candidates).await
+async fn carrel_candidates(app: tauri::AppHandle) -> Result<Vec<carrel_gui::GuiCandidate>, String> {
+    blocking(move || carrel_gui::candidates(&app.state::<AppState>().db)).await
 }
 
 /// 置き場を選ぶ。path = 候補のパス・null = フォルダの選択ダイアログ（取り消し = null を返す）。
-/// 選べたら PDF の保存先のチェックを 2 つとも外す（置き場が書き先）
+/// 同期が入の間は断る（ダイアログを出す前に・carrel_gui::choose も断る）
 #[tauri::command]
 async fn carrel_choose(app: tauri::AppHandle, path: Option<String>) -> Result<Option<carrel_gui::Chosen>, String> {
     blocking(move || {
+        carrel_gui::refuse_while_syncing(&app.state::<AppState>().db)?;
         let picked = match path {
             Some(p) => PathBuf::from(p),
             None => {
-                let title = if ui_en(&app) { "Choose where to keep the OpenCarrel folder" } else { "OpenCarrel フォルダの置き場を選ぶ" };
+                let title = if ui_en(&app) { "Choose where to keep the OpenCarrel folder" } else { "OpenCarrel フォルダを置く場所を選ぶ" };
                 match wiki_pick_folder_titled(&app, title) {
                     Some(p) => p,
                     None => return Ok(None),
                 }
             }
         };
-        let chosen = carrel_gui::choose(&app.state::<AppState>().db, &picked)?;
-        if let Some(items) = app.try_state::<SettingsItems>() {
-            let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(false));
-        }
-        Ok(Some(chosen))
+        Ok(Some(carrel_gui::choose(&app.state::<AppState>().db, &picked)?))
     })
     .await
 }
@@ -1088,20 +1082,19 @@ async fn carrel_later(app: tauri::AppHandle) -> Result<(), String> {
     blocking(move || carrel_gui::later(&app.state::<AppState>().db)).await
 }
 
-/// 置き場の窓の「置き場の設定を外す」（画面が確かめてから呼ぶ）: opencarrel_root を消し、これからの PDF は置き場を選ぶ前の保存先へ
-/// （pdf_write_mode は触らない・未設定なら managed）= 既にある PDF は動かない。PDF の保存先のチェックを外した後の値に合わせる。
+/// 保存先タブの「OpenCarrel フォルダを使うのをやめる…」（画面が確かめてから呼ぶ）: opencarrel_root を消し、これからの PDF は置き場を
+/// 選ぶ前の保存先へ（pdf_write_mode は触らない・未設定なら managed）= 既にある PDF は動かない。同期が入の間は断る。
 /// 戻り値 = 外した後の保存先（"managed" / "drive"）
 #[tauri::command]
 async fn carrel_clear(app: tauri::AppHandle) -> Result<String, String> {
-    blocking(move || {
-        let mode = carrel_gui::clear(&app.state::<AppState>().db)?;
-        if let Some(items) = app.try_state::<SettingsItems>() {
-            let drive = mode == "drive";
-            let _ = items.pdf_managed.set_checked(!drive).and(items.pdf_drive.set_checked(drive));
-        }
-        Ok(mode)
-    })
-    .await
+    blocking(move || carrel_gui::clear(&app.state::<AppState>().db)).await
+}
+
+/// 保存先タブの「Mac 内に切り替える」（以前の設定の Google Drive = pdf_write_mode が drive で OpenCarrel フォルダが未設定の利用者。
+/// 画面が確かめてから呼ぶ）: pdf_write_mode を managed にする = 既にある PDF は動かない。OpenCarrel フォルダがあれば断る（core）
+#[tauri::command]
+async fn carrel_local(app: tauri::AppHandle) -> Result<(), String> {
+    blocking(move || carrel_gui::local(&app.state::<AppState>().db)).await
 }
 
 /// 置き場を Finder で開く（設定 › Library › 保存先のフォルダを Finder で開く と同じ = 今の書き先）。戻り値 = toast の文
@@ -1110,7 +1103,7 @@ async fn carrel_reveal(app: tauri::AppHandle) -> Result<Option<String>, String> 
     blocking(move || Ok(reveal_storage_folder(&app.state::<AppState>().db, ui_en(&app)))).await
 }
 
-/// 置き場の窓の「既にある PDF をまとめる…」の下見（何も書かない）
+/// 保存先タブの「既にある PDF をまとめる…」の下見（何も書かない）
 #[tauri::command]
 async fn carrel_consolidate_preview(app: tauri::AppHandle) -> Result<openref_core::consolidate::Preview, String> {
     blocking(move || carrel_gui::consolidate_preview(&app.state::<AppState>().db)).await
@@ -1176,16 +1169,52 @@ async fn dbsync_preview(app: tauri::AppHandle) -> Result<openref_core::dbsync::P
     blocking(move || dbsync_gui::preview(&app.state::<AppState>().db)).await
 }
 
-/// 同期を始める（画面が下見を見せて確かめてから呼ぶ・前に DB の写し）
+/// 同期を始める（画面が下見と繋ぎ方を見せて確かめてから呼ぶ・前に DB の写し）。`readonly` = 読むだけで繋ぐ
 #[tauri::command]
-async fn dbsync_enable(app: tauri::AppHandle) -> Result<dbsync_gui::Enabled, String> {
-    blocking(move || dbsync_gui::enable(&app.state::<AppState>().db)).await
+async fn dbsync_enable(app: tauri::AppHandle, readonly: bool) -> Result<dbsync_gui::Enabled, String> {
+    blocking(move || dbsync_gui::enable(&app.state::<AppState>().db, readonly)).await
 }
 
 /// この Mac の蔵書を置き場の蔵書に置き換えて同期を始める（画面が 2 段で確かめてから呼ぶ・前に DB の写し・PDF のファイルは消さない）
 #[tauri::command]
-async fn dbsync_enable_replace(app: tauri::AppHandle) -> Result<dbsync_gui::Replaced, String> {
-    blocking(move || dbsync_gui::enable_replace(&app.state::<AppState>().db)).await
+async fn dbsync_enable_replace(app: tauri::AppHandle, readonly: bool) -> Result<dbsync_gui::Replaced, String> {
+    blocking(move || dbsync_gui::enable_replace(&app.state::<AppState>().db, readonly)).await
+}
+
+/// 今この蔵書の編集の口が閉じている理由（"readonly" / "epoch"・開いていれば null。一覧の印と編集の口の守り）
+#[tauri::command]
+async fn dbsync_readonly(app: tauri::AppHandle) -> Result<Option<openref_core::dbsync::EditBlock>, String> {
+    blocking(move || dbsync_gui::edit_block(&app.state::<AppState>().db)).await
+}
+
+/// 繋ぎ直す前の下見（置き場に入らなくなる変更の数。DB にも置き場にも書かない）
+#[tauri::command]
+async fn dbsync_rejoin_preview(app: tauri::AppHandle) -> Result<dbsync_gui::RejoinView, String> {
+    blocking(move || dbsync_gui::rejoin_preview(&app.state::<AppState>().db)).await
+}
+
+/// 繋ぎ方を変える（`readonly` = 読むだけ / 読み書き）
+#[tauri::command]
+async fn dbsync_set_readonly(app: tauri::AppHandle, readonly: bool) -> Result<(), String> {
+    blocking(move || dbsync_gui::set_readonly(&app.state::<AppState>().db, readonly)).await
+}
+
+/// 共有用に履歴を畳む（画面が確かめてから呼ぶ・前に DB の写し・ゴミ箱の物は `empty_trash` で完全に削除する）
+#[tauri::command]
+async fn dbsync_compact(app: tauri::AppHandle, empty_trash: bool) -> Result<dbsync_gui::Compacted, String> {
+    blocking(move || dbsync_gui::compact(&app.state::<AppState>().db, empty_trash)).await
+}
+
+/// 別の Mac が履歴を畳んだ置き場に繋ぎ直す（画面が確かめてから呼ぶ・前に DB の写し・この Mac の蔵書は置き場の蔵書に置き換わる）
+#[tauri::command]
+async fn dbsync_rejoin(app: tauri::AppHandle) -> Result<dbsync_gui::Replaced, String> {
+    blocking(move || dbsync_gui::rejoin(&app.state::<AppState>().db)).await
+}
+
+/// この Mac の表示名を付ける（None・空 = 既定の名前）。戻り値 = 今の表示名
+#[tauri::command]
+async fn dbsync_set_name(app: tauri::AppHandle, name: Option<String>) -> Result<String, String> {
+    blocking(move || dbsync_gui::set_name(&app.state::<AppState>().db, name)).await
 }
 
 /// 同期をやめる（画面が確かめてから呼ぶ・置き場のファイルは消さない）
@@ -1242,18 +1271,12 @@ const LANG_JA_ID: &str = "lang_ja";
 const LANG_EN_ID: &str = "lang_en";
 /// Settings › 起動時に新版を確認（settings の update_check・"0" で止める = core update.rs。確認は App 起動時の check_update）
 const UPDATE_CHECK_ID: &str = "update_check";
-/// Settings › Library › PDF の保存先（サブメニュー）› ローカル (Mac 内) / Google Drive・Library の直下にローカル保存済みの PDF を Drive へ移行 / 保存先のフォルダを Finder で開く
-const PDF_STORAGE_ID: &str = "pdf_storage";
-const PDF_STORAGE_MANAGED_ID: &str = "pdf_storage_managed";
-const PDF_STORAGE_DRIVE_ID: &str = "pdf_storage_drive";
-const PDF_MIGRATE_DRIVE_ID: &str = "pdf_migrate_drive";
+/// Settings › Library › 保存先のフォルダを Finder で開く（MenuItem）
 const PDF_REVEAL_STORAGE_ID: &str = "pdf_reveal_storage";
-/// Settings › Library › 置き場（OpenCarrel フォルダ）…（MenuItem）。webview へ "carrel-open" を emit し、App が CarrelModal を開く
-const CARREL_OPEN_ID: &str = "carrel_open";
+/// Settings › Library › 保存先と同期…（MenuItem）。webview へ "carrel-open" を emit し、App が保存先と同期の窓（StorageModal）を
+/// 保存先タブで開く（event 名は技術名のまま）。保存先を変える口は窓の中だけ = メニューは黙って保存先を変えない
+const STORAGE_OPEN_ID: &str = "storage_open";
 const CARREL_OPEN_EVENT: &str = "carrel-open";
-/// Settings › Library › 同期…（MenuItem）。webview へ "dbsync-open" を emit し、App が SyncModal を開く
-const DBSYNC_OPEN_ID: &str = "dbsync_open";
-const DBSYNC_OPEN_EVENT: &str = "dbsync-open";
 /// Settings › Library › 他の文献管理ソフトから移行…（MenuItem）。webview へ "migration-open" を emit し、App が MigrationModal を開く
 /// （参照エディタ・モーダル・PDF 取込の間は開かない = state.svelte.ts の openMigration）
 const MIGRATION_OPEN_ID: &str = "migration_open";
@@ -1270,8 +1293,6 @@ struct SettingsItems {
     update_check: tauri::menu::CheckMenuItem<tauri::Wry>,
     lang_ja: tauri::menu::CheckMenuItem<tauri::Wry>,
     lang_en: tauri::menu::CheckMenuItem<tauri::Wry>,
-    pdf_managed: tauri::menu::CheckMenuItem<tauri::Wry>,
-    pdf_drive: tauri::menu::CheckMenuItem<tauri::Wry>,
     wiki_chat: tauri::menu::CheckMenuItem<tauri::Wry>,
     wiki_chat_log: tauri::menu::CheckMenuItem<tauri::Wry>,
     wiki_show_hidden: tauri::menu::CheckMenuItem<tauri::Wry>,
@@ -1282,17 +1303,14 @@ struct SettingsItems {
 /// 項目の文言（id, ja, en）。組立て（app_menu）も Language の切替（on_menu_event）もここから取る =
 /// 項目を足すのは id の定数・この表・app_menu で並べる所。メニューの題名のうち Settings / Language / Edit / View / Window は表から取る（日本語の表示で
 /// 「設定」「言語」「編集」「表示」「ウインドウ」）。Note（固有の名前）は表に入れない。
-/// 「Google Drive」「日本語」「English」は ja = en
+/// 「日本語」「English」は ja = en
 const MENU_TEXT: &[(&str, &str, &str)] = &[
     (QUIT_ID, "OpenCarrel を終了", "Quit OpenCarrel"),
     (SETTINGS_MENU_ID, "設定", "Settings"),
     (LANGUAGE_MENU_ID, "言語", "Language"),
     (RESTORE_TABS_ID, "起動時に前回のタブを開く", "Restore tabs on launch"),
     (UPDATE_CHECK_ID, "起動時に新版を確認", "Check for updates on launch"),
-    (PDF_STORAGE_ID, "PDF の保存先", "PDF storage"),
-    (PDF_STORAGE_MANAGED_ID, "ローカル (Mac 内)", "Local (on this Mac)"),
-    (PDF_STORAGE_DRIVE_ID, "Google Drive", "Google Drive"),
-    (PDF_MIGRATE_DRIVE_ID, "ローカル保存済みの PDF を Drive へ移行", "Move local PDFs to Google Drive"),
+    (STORAGE_OPEN_ID, "保存先と同期…", "Storage & Sync…"),
     (PDF_REVEAL_STORAGE_ID, "保存先のフォルダを Finder で開く", "Show Storage Folder in Finder"),
     (WIKI_CHAT_ID, "チャット", "Chat"),
     (WIKI_CHAT_LOG_ID, "チャットのログを chat-log/ に残す", "Keep chat logs in chat-log/"),
@@ -1300,8 +1318,6 @@ const MENU_TEXT: &[(&str, &str, &str)] = &[
     (LANG_JA_ID, "日本語", "日本語"),
     (LANG_EN_ID, "English", "English"),
     (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
-    (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
-    (DBSYNC_OPEN_ID, "同期…", "Sync…"),
     // macOS の定義済みの項目とメニューの題名。ja = macOS の標準の日本語の表記（Finder ほか）・en = muda 0.19.3 が text 無しで出す字
     // （predefined.rs の text() から & を除いた物・About / Hide はアプリ名 = 配布の .app の名 OpenCarrel）。英語で起動したときは text を渡さない
     // = muda の既定の字のまま（build_node）。押したときの働き（selector）とショートカットは種類で決まり、文言では変わらない
@@ -1352,13 +1368,10 @@ struct MenuInit {
     restore_tabs: bool,
     update_check: bool,
     en: bool,
-    pdf_drive_mode: bool,
     wiki_chat: bool,
     wiki_chat_log: bool,
     /// 設定 › Note ▸ 隠しフォルダを表示（設定 wiki_show_hidden = "1"）
     wiki_show_hidden: bool,
-    /// 置き場 opencarrel_root が設定されている（PDF の保存先の 2 つのチェックはどちらも外す = 置き場が書き先）
-    carrel_root: bool,
 }
 
 /// OS 標準の項目（PredefinedMenuItem = 働きとショートカットは muda が種類で決める）。題は MENU_TEXT の表（日本語の表示 = 自分で付ける・英語の表示 = muda の既定の字）
@@ -1478,22 +1491,12 @@ fn menu_spec(init: &MenuInit) -> Vec<Node> {
             items: vec![
                 check(RESTORE_TABS_ID, init.restore_tabs),
                 check(UPDATE_CHECK_ID, init.update_check),
-                // Library。題名は Note と同じくどちらの言語でも同じ。「PDF の保存先」の中は 2 つの選択だけ
+                // Library。題名は Note と同じくどちらの言語でも同じ。保存先と同期は 1 つの窓（保存先 / 同期・共有のタブ）
                 Sub {
                     id: None,
                     title: Title::Fixed("Library"),
                     items: vec![
-                        Sub {
-                            id: Some(PDF_STORAGE_ID),
-                            title: Title::Text,
-                            items: vec![
-                                check(PDF_STORAGE_MANAGED_ID, !init.pdf_drive_mode && !init.carrel_root),
-                                check(PDF_STORAGE_DRIVE_ID, init.pdf_drive_mode && !init.carrel_root),
-                            ],
-                        },
-                        item(CARREL_OPEN_ID),
-                        item(DBSYNC_OPEN_ID),
-                        item(PDF_MIGRATE_DRIVE_ID),
+                        item(STORAGE_OPEN_ID),
                         item(PDF_REVEAL_STORAGE_ID),
                         Sep,
                         item(MIGRATION_OPEN_ID),
@@ -1616,8 +1619,6 @@ fn app_menu(app: &tauri::AppHandle, init: MenuInit) -> tauri::Result<tauri::menu
         update_check: check(UPDATE_CHECK_ID)?,
         lang_ja: check(LANG_JA_ID)?,
         lang_en: check(LANG_EN_ID)?,
-        pdf_managed: check(PDF_STORAGE_MANAGED_ID)?,
-        pdf_drive: check(PDF_STORAGE_DRIVE_ID)?,
         wiki_chat: check(WIKI_CHAT_ID)?,
         wiki_chat_log: check(WIKI_CHAT_LOG_ID)?,
         wiki_show_hidden: check(WIKI_SHOW_HIDDEN_ID)?,
@@ -1682,165 +1683,6 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
                 }
             }
         }
-        id @ (PDF_STORAGE_MANAGED_ID | PDF_STORAGE_DRIVE_ID) => {
-            let want_drive = id == PDF_STORAGE_DRIVE_ID;
-            let picked = if want_drive {
-                &items.pdf_drive
-            } else {
-                &items.pdf_managed
-            };
-            let switched = picked.is_checked().unwrap_or(true);
-            let en = ui_en(app);
-            if !switched {
-                // 既に選ばれている方を押し直した → チェックを戻すだけ
-                let _ = items
-                    .pdf_managed
-                    .set_checked(!want_drive)
-                    .and(items.pdf_drive.set_checked(want_drive));
-                return;
-            }
-            // Google Drive を新しく選ぶ = 置き場（OpenCarrel フォルダ）を選ぶ窓へ（mount::detect_or_create で Drive の既存のフォルダを書き先に採る今の入口は使わない =
-            // 置き場の窓が書き先を決める）。チェックは押す前に戻す（既に drive の利用者は上の「押し直し」= 動きは変わらない）
-            if want_drive {
-                let _ = items.pdf_drive.set_checked(false).and(items.pdf_managed.set_checked(false));
-                let app2 = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let st = app2.state::<AppState>();
-                    let items = app2.state::<SettingsItems>();
-                    let (mode, root) = st
-                        .db
-                        .lock()
-                        .ok()
-                        .map(|d| {
-                            (d.pdf_write_mode().unwrap_or_default(), openref_core::carrel_root::root(&d).ok().flatten())
-                        })
-                        .unwrap_or_default();
-                    let _ = items.pdf_managed.set_checked(mode != "drive" && root.is_none());
-                });
-                if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
-                    eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
-                }
-                return;
-            }
-            // ローカル (Mac 内) = storage/。置き場（opencarrel_root）があるときは黙って外さず置き場の窓を開くだけ（外すのは窓の
-            // 「置き場の設定を外す」= 確かめてから）。DB のロックは設定を読む・書く間だけ
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let st = app.state::<AppState>();
-                let items = app.state::<SettingsItems>();
-                let res = carrel_gui::local(&st.db);
-                if let Ok(carrel_gui::Local::OpenCarrel) = res {
-                    let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(false));
-                    if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
-                        eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
-                    }
-                    return;
-                }
-                let res = res.map(|_| {
-                    if en {
-                        "✓ PDF storage set to Local (on this Mac)".to_string()
-                    } else {
-                        "✓ PDF の保存先をローカル (Mac 内) に切り替えました".to_string()
-                    }
-                });
-                match res {
-                    Ok(msg) => {
-                        let _ = items.pdf_managed.set_checked(true).and(items.pdf_drive.set_checked(false));
-                        let _ = app.emit("menu-toast", msg);
-                    }
-                    Err(e) => {
-                        let _ = items.pdf_managed.set_checked(false).and(items.pdf_drive.set_checked(true));
-                        let prefix = if en {
-                            "✗ Could not switch PDF storage: "
-                        } else {
-                            "✗ PDF 保存先の切替に失敗: "
-                        };
-                        eprintln!("openref-app: PDF 保存先の切替に失敗: {e}");
-                        let (app_dir, mount) = storage_roots(&st.db);
-                        let _ = app.emit(
-                            "menu-toast",
-                            hide_storage(format!("{prefix}{e}"), app_dir.as_deref(), mount.as_deref()),
-                        );
-                    }
-                }
-            });
-        }
-        PDF_MIGRATE_DRIVE_ID => {
-            let en = ui_en(app);
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let st = app.state::<AppState>();
-                // ロックは一覧の読出しと 1 件ごとの確認・書換えの間だけ（コピーと読み戻しはロックの外 = core mount::migrate_managed_to_drive）
-                let res =
-                    openref_core::mount::migrate_managed_to_drive(|| core_lock(&st.db), false);
-                let msg = match res {
-                    Ok(mig) if mig.moved.is_empty() && mig.skipped.is_empty() => {
-                        if en {
-                            "No local PDFs to move (all PDFs are already on Google Drive)"
-                                .to_string()
-                        } else {
-                            "移行対象のローカル PDF はありません（移行済み）".to_string()
-                        }
-                    }
-                    Ok(mig) => {
-                        let mut msg = if en {
-                            format!("✓ Moved {} local PDF(s) to Google Drive", mig.moved.len())
-                        } else {
-                            format!(
-                                "✓ ローカル保存済みの PDF {} 件を Google Drive へ移行しました",
-                                mig.moved.len()
-                            )
-                        };
-                        // 移行の間に変わった（削除・置換）添付は移さない = 件数と、消せなかったコピーがあればその場所を出す
-                        if !mig.skipped.is_empty() {
-                            msg += &if en {
-                                format!(
-                                    " ({} changed during the move and were left as they are)",
-                                    mig.skipped.len()
-                                )
-                            } else {
-                                format!(
-                                    "（移行の間に変わった {} 件は移していません）",
-                                    mig.skipped.len()
-                                )
-                            };
-                        }
-                        let left: Vec<String> = mig
-                            .skipped
-                            .iter()
-                            .filter_map(|s| {
-                                s.leftover
-                                    .as_ref()
-                                    .map(|(p, e)| format!("{} ({e})", p.display()))
-                            })
-                            .collect();
-                        if !left.is_empty() {
-                            msg += &if en {
-                                format!(" — could not remove copies: {}", left.join(", "))
-                            } else {
-                                format!("・消せなかったコピー: {}", left.join("、"))
-                            };
-                        }
-                        msg
-                    }
-                    Err(e) => {
-                        let prefix = if en {
-                            "✗ Failed to move PDFs to Google Drive: "
-                        } else {
-                            "✗ Google Drive への PDF 移行に失敗: "
-                        };
-                        format!("{prefix}{e}")
-                    }
-                };
-                // 消せなかったコピー・失敗の文に出るパス（Drive の移行先・ローカルの原本）は名前に畳む（フルパスは stderr へ）
-                let (app_dir, mount) = storage_roots(&st.db);
-                let shown = hide_storage(msg.clone(), app_dir.as_deref(), mount.as_deref());
-                if shown != msg {
-                    eprintln!("openref-app: {msg}");
-                }
-                let _ = app.emit("menu-toast", shown);
-            });
-        }
         PDF_REVEAL_STORAGE_ID => {
             let en = ui_en(app);
             let app = app.clone();
@@ -1852,14 +1694,10 @@ fn on_menu_event(app: &tauri::AppHandle, ev: tauri::menu::MenuEvent) {
                 }
             });
         }
-        CARREL_OPEN_ID => {
+        // 画面を開くのは webview（App の listen → openCarrel = 保存先タブ）。開けない間（エディタ・モーダル・取込）は何もしない
+        STORAGE_OPEN_ID => {
             if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {
                 eprintln!("openref-app: carrel-open を webview へ送れません: {e}");
-            }
-        }
-        DBSYNC_OPEN_ID => {
-            if let Err(e) = app.emit(DBSYNC_OPEN_EVENT, ()) {
-                eprintln!("openref-app: dbsync-open を webview へ送れません: {e}");
             }
         }
         // 画面を開くのは webview（App の listen → openMigration）。開けない間（エディタ・モーダル・取込）は何もしない
@@ -3034,11 +2872,6 @@ fn main() {
         true
     });
     let lang_en = pref("ui_lang").as_deref() == Some("en");
-    let pdf_drive_mode = db.pdf_write_mode().unwrap_or_else(|e| {
-        unread("pdf_write_mode", e);
-        "managed".into()
-    }) == "drive";
-    let carrel_root = pref(openref_core::carrel_root::KEY_ROOT).is_some_and(|r| !r.trim().is_empty());
     // Note は常に使える（使えないのはワークスペースのフォルダが未設定の間だけ）
     let wiki_root_set = pref("wiki_root").is_some_and(|r| !r.trim().is_empty());
     let wiki_chat = pref(WIKI_CHAT_KEY).as_deref() == Some("1");
@@ -3110,11 +2943,9 @@ fn main() {
                     restore_tabs,
                     update_check,
                     en: lang_en,
-                    pdf_drive_mode,
                     wiki_chat,
                     wiki_chat_log,
                     wiki_show_hidden,
-                    carrel_root,
                 },
             )
         })
@@ -3285,6 +3116,7 @@ fn main() {
             carrel_later,
             carrel_reveal,
             carrel_clear,
+            carrel_local,
             carrel_consolidate_preview,
             carrel_consolidate_start,
             carrel_consolidate_status,
@@ -3295,6 +3127,12 @@ fn main() {
             dbsync_preview,
             dbsync_enable,
             dbsync_enable_replace,
+            dbsync_set_readonly,
+            dbsync_readonly,
+            dbsync_compact,
+            dbsync_rejoin,
+            dbsync_rejoin_preview,
+            dbsync_set_name,
             dbsync_disable,
             dbsync_run_now,
             dbsync_duplicates,
@@ -3410,6 +3248,7 @@ mod parity {
         ("carrel_later", "初回の案内の「後で」（GUI の段取り）。agent には用途が無い"),
         ("carrel_reveal", "Finder で開く = ホストの open（パスは MCP の schema の環境で読める）"),
         ("carrel_clear", "置き場を外すのは利用者が GUI で確かめてから（agent が新しい PDF の書き先を黙って変えない）"),
+        ("carrel_local", "以前の設定の Google Drive から Mac 内へ切り替えるのは利用者が GUI で確かめてから（agent が新しい PDF の書き先を黙って変えない・CLI は openref cutover disable）"),
         ("carrel_consolidate_preview", "既にある PDF をまとめるのは利用者が GUI で下見を見てから（CLI は openref consolidate --dry-run）。agent は sql で attachments の path を読める"),
         ("carrel_consolidate_start", "まとめるは利用者が GUI か CLI（openref consolidate）で始める（大量のコピーとクラウドの取り寄せが起きる = agent から始めない）"),
         ("carrel_consolidate_status", "GUI のプロセスの中のまとめるの進み具合（画面の表示用）"),
@@ -3421,6 +3260,12 @@ mod parity {
         ("dbsync_enable", "同期を始めるのは利用者が GUI か CLI（openref dbsync enable）で下見を見てから（蔵書が他の Mac と混ざる = agent から始めない）"),
         ("dbsync_enable_replace", "この Mac の蔵書を外して置き場の蔵書に置き換えるのは利用者が GUI か CLI（openref dbsync enable --replace）で確かめてから（蔵書の行を外す = agent から始めない）"),
         ("dbsync_disable", "同期をやめるのは利用者が GUI か CLI（openref dbsync disable）で確かめてから"),
+        ("dbsync_set_readonly", "繋ぎ方（読むだけ / 読み書き）を変えるのは利用者が GUI か CLI（openref dbsync mode）で（蔵書の編集の口が開く・閉じる = agent から変えない）"),
+        ("dbsync_readonly", "一覧の「読むだけ」の印と編集の口の守り（画面の表示用）。agent は sql の sync_gate / sync_state で読む・書き込みは core が断る"),
+        ("dbsync_rejoin_preview", "繋ぎ直す前の確かめの窓に、置き場に入らなくなる変更の数を出す（画面の表示用）。CLI は openref dbsync rejoin（--yes なしで数だけ出す）"),
+        ("dbsync_compact", "共有用に履歴を畳むのは利用者が GUI か CLI（openref dbsync compact）で確かめてから（置き場の履歴とゴミ箱を消し、他の Mac が止まる = agent から始めない）"),
+        ("dbsync_rejoin", "繋ぎ直すのは利用者が GUI か CLI（openref dbsync rejoin）で確かめてから（この Mac の蔵書を外して置き換える = agent から始めない）"),
+        ("dbsync_set_name", "この Mac の表示名は利用者が GUI か CLI（openref dbsync name）で付ける（置き場の共有の相手に見える名前）"),
         ("dbsync_run_now", "今すぐ同期（画面の段取り）。常駐が周期で回す・CLI は openref dbsync run"),
         ("dbsync_duplicates", "同期の窓の重複の候補（画面の表示用）。agent は sql で items の doi / pmid を引ける・統合はしない"),
         ("dbsync_conflicts", "同期の窓の上書きされた変更（画面の表示用）。agent は sql の sync_conflict で読む"),
@@ -3657,10 +3502,7 @@ mod menu {
         (LANGUAGE_MENU_ID, "言語", "Language"),
         (RESTORE_TABS_ID, "起動時に前回のタブを開く", "Restore tabs on launch"),
         (UPDATE_CHECK_ID, "起動時に新版を確認", "Check for updates on launch"),
-        (PDF_STORAGE_ID, "PDF の保存先", "PDF storage"),
-        (PDF_STORAGE_MANAGED_ID, "ローカル (Mac 内)", "Local (on this Mac)"),
-        (PDF_STORAGE_DRIVE_ID, "Google Drive", "Google Drive"),
-        (PDF_MIGRATE_DRIVE_ID, "ローカル保存済みの PDF を Drive へ移行", "Move local PDFs to Google Drive"),
+        (STORAGE_OPEN_ID, "保存先と同期…", "Storage & Sync…"),
         (PDF_REVEAL_STORAGE_ID, "保存先のフォルダを Finder で開く", "Show Storage Folder in Finder"),
         (WIKI_CHAT_ID, "チャット", "Chat"),
         (WIKI_CHAT_LOG_ID, "チャットのログを chat-log/ に残す", "Keep chat logs in chat-log/"),
@@ -3668,8 +3510,6 @@ mod menu {
         (LANG_JA_ID, "日本語", "日本語"),
         (LANG_EN_ID, "English", "English"),
         (MIGRATION_OPEN_ID, "他の文献管理ソフトから移行…", "Migrate from another reference manager…"),
-        (CARREL_OPEN_ID, "置き場（OpenCarrel フォルダ）…", "Storage Location (OpenCarrel Folder)…"),
-        (DBSYNC_OPEN_ID, "同期…", "Sync…"),
         (EDIT_MENU_ID, "編集", "Edit"),
         (VIEW_MENU_ID, "表示", "View"),
         (tauri::menu::WINDOW_SUBMENU_ID, "ウインドウ", "Window"),
@@ -3858,7 +3698,8 @@ mod menu {
     }
 
     /// メニューの形の全部（並び・区切り・⌘Q・押せるか・初期のチェック）。
-    /// 設定 › Library = [PDF の保存先 ▸（2 つの選択だけ）]・移行・Finder で開く・区切り・「他の文献管理ソフトから移行…」（移行の窓の入口はここだけ）。
+    /// 設定 › Library = 保存先と同期…・保存先のフォルダを Finder で開く・区切り・「他の文献管理ソフトから移行…」（移行の窓の入口はここだけ）。
+    /// 保存先のチェック（PDF の保存先 ▸）・置き場…・同期…・Drive へ移行 は無い（保存先と同期は 1 つの窓）。
     /// 設定 › Note は [チャット]・[チャットのログ] だけ（Note を切る項目は無い・どちらも常に押せる）。Close Window(⌘W)は置かない
     #[test]
     fn menu_spec_is_the_menu() {
@@ -3884,12 +3725,7 @@ mod menu {
   [ ] restore_tabs
   [ ] update_check
   Library ▸
-    <表の文言> ▸ #pdf_storage
-      [x] pdf_storage_managed
-      [ ] pdf_storage_drive
-    carrel_open
-    dbsync_open
-    pdf_migrate_drive
+    storage_open
     pdf_reveal_storage
     —
     migration_open
@@ -3909,36 +3745,32 @@ mod menu {
             restore_tabs: true,
             update_check: true,
             en: true,
-            pdf_drive_mode: true,
             wiki_chat: true,
             wiki_chat_log: true,
             wiki_show_hidden: true,
-            carrel_root: false,
         };
         let want = all_off
             .replace("[ ] restore_tabs", "[x] restore_tabs")
             .replace("[ ] update_check", "[x] update_check")
-            .replace("[x] pdf_storage_managed", "[ ] pdf_storage_managed")
-            .replace("[ ] pdf_storage_drive", "[x] pdf_storage_drive")
             .replace("[ ] wiki_chat\n", "[x] wiki_chat\n")
             .replace("[ ] wiki_chat_log", "[x] wiki_chat_log")
             .replace("[ ] wiki_show_hidden", "[x] wiki_show_hidden")
             .replace("[x] lang_ja", "[ ] lang_ja")
             .replace("[ ] lang_en", "[x] lang_en");
         assert_eq!(outline_of(all_on), want);
-        // メニューの PDF の保存先は Drive を有効にしない（置き場の窓を開く）・置き場を黙って外さない（外すのは窓の carrel_clear だけ）
+        // メニューは黙って保存先を変えない（Drive を有効にしない・置き場を外さない・Mac 内へ切り替えない = 変えるのは窓の中で確かめてから）
         let src = include_str!("main.rs");
         let start = src.find("fn on_menu_event(").unwrap();
         let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
-        for bad in ["enable_drive_mode(", "carrel_gui::clear", "KEY_ROOT", "delete_setting("] {
+        for bad in ["enable_drive_mode(", "disable_drive_mode(", "carrel_gui::", "migrate_managed_to_drive", "KEY_ROOT", "delete_setting(", "pdf_write_mode"] {
             assert!(!body.contains(bad), "on_menu_event に {bad}");
         }
-        assert_eq!(body.matches("CARREL_OPEN_EVENT").count(), 3, "Google Drive・ローカル（置き場あり）・置き場… の 3 か所で窓を開く");
-        // 置き場（opencarrel_root）あり = PDF の保存先のチェックは 2 つとも外す（drive でも）
-        for drive in [false, true] {
-            let root = outline_of(MenuInit { pdf_drive_mode: drive, carrel_root: true, ..MenuInit::default() });
-            assert!(root.contains("[ ] pdf_storage_managed") && root.contains("[ ] pdf_storage_drive"), "{root}");
-        }
+        assert_eq!(body.matches("CARREL_OPEN_EVENT").count(), 1, "保存先と同期… の 1 か所で窓を開く");
+        assert!(code_squashed().contains(&squash("STORAGE_OPEN_ID => { if let Err(e) = app.emit(CARREL_OPEN_EVENT, ()) {")), "保存先と同期… が最初の文で emit しない");
+        // 同期の窓だけを開く event は無い（出す所も聞く所も残さない）
+        assert!(!src.contains(&["dbsync", "-open"].concat()), "Rust に同期の窓の event が残った");
+        assert!(!include_str!("../../src/App.svelte").contains(&["dbsync", "-open"].concat()), "App.svelte に同期の窓の event の受け手が残った");
+        assert!(include_str!("../../src/App.svelte").contains(&format!("listen(\"{CARREL_OPEN_EVENT}\"")), "App.svelte が保存先と同期の event を聞かない");
         // 設定 › Note の中身は 3 項目だけ = Note を切る項目（wiki_enabled）は無い・押せない項目も無い
         let note: Vec<&str> = all_off.lines().skip_while(|l| *l != "  Note ▸").skip(1).take_while(|l| l.starts_with("    ")).collect();
         assert_eq!(note, ["    [ ] wiki_chat", "    [ ] wiki_chat_log", "    [ ] wiki_show_hidden"]);
@@ -4409,7 +4241,7 @@ mod open_default_app {
         std::fs::create_dir_all(root.join("Library/All Papers")).unwrap();
         assert_eq!(reveal("managed", &mount, false), (root.join("Library/All Papers"), None));
         std::fs::rename(&root, top.join("roots/away")).unwrap();
-        let ja = "置き場のフォルダ（OpenCarrel）が見えないため、新しい PDF は Mac 内に保存されています";
+        let ja = "OpenCarrel フォルダが見えないため、新しい PDF は Mac 内に保存されています";
         assert_eq!(reveal("managed", &mount, false), (app.join("storage"), Some(ja.to_string())));
         assert!(!root.exists(), "見えない置き場を作らない");
         std::env::remove_var("OPENREF_MOUNT");
@@ -4442,34 +4274,6 @@ mod open_default_app {
                 "親のパスを出さない: {msg}"
             );
         }
-    }
-
-    /// PDF の保存先の切替・Drive への移行の toast は、Drive の mount とローカルの置き場のパスをフォルダ名から先だけにする
-    /// （core の文 = 書込確認の失敗・原本を読めない・移行先・消せなかったコピー。Drive のパスはアカウント名を含む）
-    #[test]
-    fn storage_toast_drops_the_parent_path() {
-        let top = std::env::temp_dir().join(format!("openref-storage-{}-{}", std::process::id(), openref_core::keys::new_key()));
-        let mount = top.join("CloudStorage").join("GoogleDrive-account@example.com").join("マイドライブ").join("Paperpile");
-        let app_dir = top.join("Application Support").join("AppData");
-        std::fs::create_dir_all(mount.join("All Papers")).unwrap();
-        std::fs::create_dir_all(app_dir.join("storage")).unwrap();
-        let probe = mount.join("All Papers").join(".openref-write-probe");
-        let src = app_dir.join("storage").join("AB").join("x.pdf");
-        let msg = format!(
-            "✗ PDF 保存先の切替に失敗: Google Drive への書込確認に失敗しました ({}): denied・ローカルの原本を読めません ({})・消せなかったコピー: {} (busy)",
-            probe.display(),
-            src.display(),
-            mount.join("All Papers").join("y.pdf").display()
-        );
-        let shown = super::hide_storage(msg, Some(&app_dir), Some(&mount));
-        assert!(!shown.contains("GoogleDrive-account"), "アカウント名を出さない: {shown}");
-        assert!(!shown.contains(&top.to_string_lossy().into_owned()), "親のパスを出さない: {shown}");
-        assert!(shown.contains("(Paperpile/All Papers/.openref-write-probe)"), "{shown}");
-        assert!(shown.contains("(AppData/storage/AB/x.pdf)"), "{shown}");
-        assert!(shown.contains("消せなかったコピー: Paperpile/All Papers/y.pdf (busy)"), "{shown}");
-        // mount も置き場も無い（検出できない）ときは文を変えない
-        assert_eq!(super::hide_storage("✗ x".into(), None, None), "✗ x");
-        let _ = std::fs::remove_dir_all(&top);
     }
 
     /// Finder で表示（ワークスペースの木・本棚のカード）に失敗したときの文は、ファイル名までで親のパスを出さない
@@ -4525,6 +4329,40 @@ mod open_default_app {
         ] {
             assert!(squash(&fn_body(src, head)).contains(&squash(want)), "{head}: {want}");
         }
+    }
+
+    /// 添付を読む・開く直前の検査（実ファイルシステム）: 置き場の Library の中の PDF が外のファイル・フォルダへの symlink に
+    /// 置き換えられていたら読まない。中の通常のファイルは実体のパス・置き場の外の添付はそのまま
+    #[test]
+    fn attachment_symlink_escape_is_refused() {
+        let t = std::env::temp_dir().join(format!("openref-app-symlink-{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let t = { std::fs::create_dir_all(&t).unwrap(); std::fs::canonicalize(&t).unwrap() };
+        let root = t.join("OpenCarrel");
+        let papers = root.join("Library/All Papers");
+        std::fs::create_dir_all(papers.join("K")).unwrap();
+        let secret = t.join("secret.txt");
+        std::fs::write(&secret, b"private").unwrap();
+        let pdf = papers.join("K/Kato 2020.pdf");
+        std::os::unix::fs::symlink(&secret, &pdf).unwrap();
+        let p = pdf.to_string_lossy().into_owned();
+        let e = super::attachment_real(&p, Some(&root)).unwrap_err();
+        assert!(e.contains("外を指す"), "{e}");
+        std::fs::remove_file(&pdf).unwrap();
+        std::fs::remove_dir(papers.join("K")).unwrap();
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Kato 2020.pdf"), b"%PDF out").unwrap();
+        std::os::unix::fs::symlink(&outside, papers.join("K")).unwrap();
+        assert!(super::attachment_real(&p, Some(&root)).is_err(), "フォルダの symlink を辿った");
+        std::fs::remove_file(papers.join("K")).unwrap();
+        std::fs::create_dir_all(papers.join("K")).unwrap();
+        std::fs::write(&pdf, b"%PDF in").unwrap();
+        let real = super::attachment_real(&p, Some(&root)).unwrap();
+        assert_eq!(std::fs::read(real).unwrap(), b"%PDF in");
+        let mine = secret.to_string_lossy().into_owned();
+        assert_eq!(super::attachment_real(&mine, Some(&root)).unwrap(), secret);
+        assert_eq!(super::attachment_real(&mine, None).unwrap(), secret);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     /// 実 DB（利用中の DB の .backup コピー）で open_attachment と同じ経路（attachment_path → open）。

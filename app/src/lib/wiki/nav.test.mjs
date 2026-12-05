@@ -9,12 +9,14 @@
    ④ ヘッダーの ‹ ›（実部品 WikiHeader）: 押せないときは disabled・押すと戻る / 進む
    ⑤ ⌘[ / ⌘]（実部品 WikiPage）: 戻る / 進む・入力欄の中では奪わない（shadow の中の入力欄も）・覆い（参照エディタ等）の下では動かさない・
       ⌘⇧[ はタブの巡回（ここでは扱わない）・戻った先の位置に後から伸びる中身で届かなければ伸びるたびに追う（利用者の操作で止める）
+   ⑤' 検索の結果一覧を出したまま戻る（‹ / ⌘[）= 結果一覧を畳んで今のページの読んでいた位置へ・履歴は動かさない・履歴の無いタブでも ‹ が押せる
    ⑥ リンクの右クリック（実部品 ShadowPage + WikiLinkMenu）: 既定のメニューを止めて種類ごとの項目（効く物だけ）・リンクの外は既定のまま・
       「新しいタブで開く」= onNavigate(nav, true)・「リンクをコピー」= 書かれたまま・文字を選んでいれば頭に「コピー」・
       閉じる = Esc（背後へ流さない）/ 外側の左ボタン / 外側の右クリック（右ボタンの mousedown では閉じない）/ メニューを出した部品を動かすスクロール
       （別の箱のスクロール = チャットの自動追従では閉じない）
    ⑦ 中クリック = 新しいタブ・右ボタンの auxclick では開かない
-   ⑧ linkItems（項目の表）: md / md 以外 / 参照フォルダ / 外部で開くだけ / 文献 / URL / 見出し / 未解決
+   ⑧ linkItems（項目の表）: md / md 以外 / 参照フォルダ / 外部で開くだけ / 文献 / URL / 見出し / 未解決・
+      参照フォルダのページから指す md（ワークスペースの外 = 外部のアプリで開く だけ・中 = 開く / 新しいタブで開く）と refNav の表
    ⑨ 隠しフォルダ（設定 › Note ▸ 隠しフォルダを表示 = wiki_settings の show_hidden・実部品 WikiSidebar / WikiDialogs / WikiPage / WikiInfo）:
       切 = 木に出ない・一覧も読まない・リンク / 最近 / 履歴から開こうとしても開かずに案内（readPage も読まずに断る）・
       入（wiki-state で読み直す）= いちばん上の隠しフォルダが薄い色の行・開いたときに直下を読む・多すぎれば一言・右クリックは「Finder で表示」だけ
@@ -358,6 +360,69 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   tests++;
 }
 
+// ---------- ⑤' 検索の結果一覧を出したままの戻る（実部品 WikiPage + WikiHeader） ----------
+{
+  const files = { "a.md": "# A\n", "b.md": "# B\n" + "本文\n\n".repeat(50) };
+  handlers.wiki_read_gui = (a) => page(a.path, files[a.path]);
+  W.wk.page = null;
+  tab.wiki = { path: "b.md", root: "/v", scrollTop: 0, editing: false, back: [{ path: "a.md", scrollTop: 5 }], fwd: [] };
+  S.app.tab = tab.id;
+  const { default: WikiPage } = await import("./WikiPage.svelte");
+  const { default: Header } = await import("./WikiHeader.svelte");
+  const target = document.createElement("div");
+  const htarget = document.createElement("div");
+  document.body.append(htarget, target);
+  const proto = HTMLElement.prototype;
+  Object.defineProperty(proto, "scrollTop", { configurable: true, get() { return this.__st ?? 0; }, set(v) { this.__st = v; } });
+  const cmp = mount(WikiPage, { target });
+  const hcmp = mount(Header, { target: htarget });
+  try {
+    assert.ok(await waitFor(() => W.wk.page?.path === "b.md" && target.querySelector(".wk-body")), "ページを描かない");
+    tab.wiki.scrollTop = 240;
+    const key = (k) => window.dispatchEvent(new KeyboardEvent("keydown", { key: k, metaKey: true, bubbles: true, cancelable: true }));
+    const showResults = async () => {
+      W.wk.q = "本文";
+      W.wk.results = [];
+      W.wk.showResults = true;
+      assert.ok(await waitFor(() => target.querySelector(".wk-res") && !target.querySelector(".wk-body")), "結果一覧が出ない");
+    };
+    // ⌘[ = 結果一覧を畳んで今のページの読んでいた位置へ（前のページへは行かない・履歴は動かさない）
+    await showResults();
+    key("[");
+    assert.ok(await waitFor(() => target.querySelector(".wk-body")), "⌘[ で結果一覧を畳まない");
+    assert.equal(tab.wiki.path, "b.md", "結果一覧を飛ばして前のページへ移った");
+    assert.equal(W.wk.showResults, false);
+    assert.deepEqual(hist(tab.wiki), { back: [["a.md", 5]], fwd: [] }, "履歴が動いた");
+    assert.ok(await waitFor(() => target.querySelector(".wk-body").scrollTop === 240), `読んでいた位置へ戻らない（${target.querySelector(".wk-body").scrollTop}）`);
+    // 畳んだ後の ⌘[ = いつもの戻る
+    key("[");
+    assert.ok(await waitFor(() => tab.wiki.path === "a.md" && W.wk.page?.path === "a.md"), "畳んだ後の ⌘[ で戻らない");
+    // 履歴の無いタブでも、結果一覧を出していれば ‹ は押せて畳む
+    tab.wiki = { path: "a.md", root: "/v", scrollTop: 0, editing: false };
+    flushSync();
+    const [back] = htarget.querySelectorAll(".wk-head-histbtn");
+    assert.equal(back.disabled, true, "履歴が無いのに押せる");
+    await showResults();
+    flushSync();
+    assert.equal(back.disabled, false, "結果一覧を出しているのに ‹ が押せない");
+    back.click();
+    assert.ok(await waitFor(() => !W.wk.showResults && target.querySelector(".wk-body")), "‹ で結果一覧を畳まない");
+    flushSync();
+    assert.deepEqual([tab.wiki.path, back.disabled], ["a.md", true]);
+    // 検索の語は残る（欄に戻れば結果一覧をまた出せる）
+    assert.equal(W.wk.q, "本文");
+  } finally {
+    delete proto.scrollTop;
+    W.wk.q = "";
+    W.wk.showResults = false;
+  }
+  unmount(hcmp);
+  unmount(cmp);
+  target.remove();
+  htarget.remove();
+  tests++;
+}
+
 // ---------- ⑥ リンクの右クリック（実部品 ShadowPage + WikiLinkMenu）・⑦ 中クリック ----------
 {
   const { default: ShadowPage } = await import("./render/ShadowPage.svelte");
@@ -505,11 +570,59 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
 // ---------- ⑧ linkItems（項目の表） ----------
 {
   const got = [];
-  const c = { go: (n, nt) => got.push([n, !!nt]), anchor: (id) => got.push(["anchor", id]), root: "/ref" };
+  W.wk.status = { enabled: true, root: "/v" };
+  // c = 参照フォルダのページ（描画の root = /ref・workspace = ワークスペースの root）・cv = ワークスペースのページ（workspace なし）
+  const c = { go: (n, nt) => got.push([n, !!nt]), anchor: (id) => got.push(["anchor", id]), root: "/ref", workspace: "/v" };
+  const cv = { ...c, root: "/v", workspace: undefined };
   const labels = (items) => items.map((x) => (x ? x.label : "—"));
-  assert.deepEqual(labels(LM.linkItems({ t: "page", path: "n/a.md", heading: "H" }, "[[a#H]]", c)), ["開く", "新しいタブで開く", "—", "リンクをコピー"]);
-  LM.linkItems({ t: "page", path: "n/a.md", heading: "H" }, "[[a#H]]", c)[1].run();
+  assert.deepEqual(labels(LM.linkItems({ t: "page", path: "n/a.md", heading: "H" }, "[[a#H]]", cv)), ["開く", "新しいタブで開く", "—", "リンクをコピー"]);
+  LM.linkItems({ t: "page", path: "n/a.md", heading: "H" }, "[[a#H]]", cv)[1].run();
   assert.deepEqual(got.at(-1), [{ kind: "page", path: "n/a.md", heading: "H" }, true], "見出しを落とした");
+  // 参照フォルダのページ（root = /ref）から指す md: ワークスペースの外 = ホストが開く = 外部のアプリで開く だけ（「新しいタブで開く」で外部のアプリを開かない）
+  const refMd = LM.linkItems({ t: "page", path: "n/a.md", heading: null }, "n/a.md", c);
+  assert.deepEqual(labels(refMd), ["外部のアプリで開く", "—", "リンクをコピー"], "参照フォルダの md に新しいタブの項目");
+  refMd[0].run();
+  assert.deepEqual(got.at(-1), [{ kind: "open", abs: "/ref/n/a.md" }, false]);
+  // 参照フォルダが vault を含む（/ref = /v の親）: vault の中の md は開く / 新しいタブで開く（onNavigate = refNav がワークスペースのページへ）
+  const cp = { ...c, root: "/", workspace: "/v" };
+  const inV = LM.linkItems({ t: "page", path: "v/n/a.md", heading: null }, "v/n/a.md", cp);
+  assert.deepEqual(labels(inV), ["開く", "新しいタブで開く", "—", "リンクをコピー"]);
+  inV[1].run();
+  assert.deepEqual(got.at(-1), [{ kind: "page", path: "v/n/a.md" }, true]);
+  assert.deepEqual(W.refNav(got.at(-1)[0], "/", "/v"), { kind: "page", path: "n/a.md" });
+  // 絶対パス（file://）でワークスペースの中の md を指す = 開く / 新しいタブで開く。md 以外 = 開く / 外部のアプリで開く
+  const absMd = LM.linkItems({ t: "open", abs: "/v/n/a.md" }, "file:///v/n/a.md", c);
+  assert.deepEqual(labels(absMd), ["開く", "新しいタブで開く", "—", "リンクをコピー"]);
+  absMd[1].run();
+  assert.deepEqual(got.at(-1), [{ kind: "open", abs: "/v/n/a.md" }, true]);
+  assert.deepEqual(W.refNav(got.at(-1)[0], "/ref", "/v"), { kind: "page", path: "n/a.md" }, "ワークスペースの中の md を外部のアプリで開く");
+  assert.deepEqual(labels(LM.linkItems({ t: "open", abs: "/v/s/x.pdf" }, "file:///v/s/x.pdf", c)), ["開く", "外部のアプリで開く", "—", "リンクをコピー"]);
+  // 参照フォルダのページかどうかは描画部品の props の workspace だけで決める（クリックの refNav と同じ出所）:
+  // 画面の状態の root（/v1）と描画の root（/v2 = タブの root）がずれている間も、ワークスペースのページの md は 開く / 新しいタブで開く
+  W.wk.status = { enabled: true, root: "/v1" };
+  assert.deepEqual(labels(LM.linkItems({ t: "page", path: "n/a.md", heading: null }, "n/a.md", { ...cv, root: "/v2" })), ["開く", "新しいタブで開く", "—", "リンクをコピー"], "状態の root とタブの root のずれで外部のアプリだけになった");
+  W.wk.status = { enabled: true, root: "/v" };
+  // 参照フォルダの html ページから file:// で vault の中の md の見出しを指す: 描画 → navOf → メニュー / クリック → refNav で見出しが残る
+  const { purify, finish, navOf } = await import("./render/sanitize.ts");
+  const frag = purify(window, `<a href="file:///v/n/a.md#%E8%A6%8B%E5%87%BA%E3%81%97">x</a><a href="file:///v/n/b.md">y</a>`);
+  finish(frag, { root: "/ref", path: "p.html", kind: "html", refs: ["/ref"], links: [], labels: { openExternal: "o", playFailed: "f", moreRows: (n) => `${n}`, externalImage: "i", unresolved: "u", pdf: "p" } });
+  const [ah, an] = frag.querySelectorAll("a");
+  assert.deepEqual(navOf(ah), { t: "open", abs: "/v/n/a.md", heading: "見出し" });
+  assert.deepEqual(navOf(an), { t: "open", abs: "/v/n/b.md" }, "見出しの無いリンクに heading が付いた");
+  const hm = LM.linkItems(navOf(ah), "file:///v/n/a.md#見出し", c);
+  hm[1].run();
+  assert.deepEqual(got.at(-1), [{ kind: "open", abs: "/v/n/a.md", heading: "見出し" }, true]);
+  assert.deepEqual(W.refNav(got.at(-1)[0], "/ref", "/v"), { kind: "page", path: "n/a.md", heading: "見出し" }, "file:// の見出しが落ちた");
+  // 相対リンクの page と同じ着地（参照フォルダが vault を含む）
+  assert.deepEqual(W.refNav({ kind: "page", path: "v/n/a.md", heading: "見出し" }, "/", "/v"), { kind: "page", path: "n/a.md", heading: "見出し" });
+  // ワークスペースの外の open は見出しごとそのまま（ホストの open は abs だけを使う）
+  assert.deepEqual(W.refNav({ kind: "open", abs: "/x/a.md", heading: "h" }, "/ref", "/v"), { kind: "open", abs: "/x/a.md", heading: "h" });
+  // refNav の表: root 相対のページ → 絶対パス（ref で開ける種類 = ref・md 等 = open）・見出しは保つ・ワークスペースの外の open はそのまま
+  assert.deepEqual(W.refNav({ kind: "page", path: "a.md" }, "/ref", "/v"), { kind: "open", abs: "/ref/a.md" });
+  assert.deepEqual(W.refNav({ kind: "page", path: "s/p.html" }, "/ref", "/v"), { kind: "ref", abs: "/ref/s/p.html" });
+  assert.deepEqual(W.refNav({ kind: "page", path: "v/a.md", heading: "H" }, "/", "/v"), { kind: "page", path: "a.md", heading: "H" });
+  assert.deepEqual(W.refNav({ kind: "open", abs: "/x/k.key" }, "/ref", "/v"), { kind: "open", abs: "/x/k.key" });
+  assert.deepEqual(W.refNav({ kind: "item", key: "K" }, "/ref", "/v"), { kind: "item", key: "K" });
   // html ページ・画像も自分のタブ = 開く / 外部のアプリで開く（root = 描画の root = 参照フォルダならそのフォルダ）
   for (const p of ["s/p.html", "img/a.png"]) {
     const it = LM.linkItems({ t: "page", path: p, heading: null }, p, c);

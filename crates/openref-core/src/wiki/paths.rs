@@ -308,7 +308,7 @@ mod tests {
         s.replace(&*f.base.to_string_lossy(), "<B>")
     }
 
-    /// core の 6 箇所の同値表: 3-1 の前（直前の main）と後で同じ文字列になること（commit 本文の手順で旧にも同じ試験を当てて確かめた）
+    /// core の 6 箇所の同値表: 入力ごとの結果の文字列を固定する（実装を入れ替えても同じ文字列であること）
     fn core_table() -> String {
         let f = fix("table");
         let _serial = index::test_serial();

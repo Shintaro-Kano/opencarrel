@@ -47,6 +47,15 @@ fn zjson(status: StatusCode, v: Value) -> impl IntoResponse {
     (status, ZHEADERS, Json(v))
 }
 
+/// 蔵書を変える `/capture/*`（保存・添付・取り寄せ）の始めの確かめ: 読むだけで繋いでいる蔵書なら 409 + 断りの文
+/// （書誌の確定・PDF の取り寄せの通信をする前に断る）
+fn readonly_refusal(st: &St) -> Option<Value> {
+    match openref_core::dbsync::ensure_writable(&st.db()) {
+        Ok(()) => None,
+        Err(e) => Some(json!({ "error": e.to_string() })),
+    }
+}
+
 /// 蔵書の件数（ゴミ箱外）。/capture/status の接続確認と Word の /api/status の診断表示。
 /// 読めなければ Err（0 件に畳まない。どちらも接続自体は成功なので、呼び手は件数を null・理由を error にして返す）
 fn live_item_count(db: &Db) -> openref_core::Result<i64> {
@@ -356,6 +365,9 @@ fn page_evidence(ev: Option<&Value>) -> pdfingest::PageEvidence {
 
 /// {doi?, pmid?, url?, title?, collection_id?, evidence?} → 書誌確定して登録（既存なら existing を返す）
 async fn capture_save(State(st): State<Arc<St>>, body: Bytes) -> impl IntoResponse {
+    if let Some(v) = readonly_refusal(&st) {
+        return zjson(StatusCode::CONFLICT, v);
+    }
     let p: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let clean = |k: &str| {
         p.get(k)
@@ -571,6 +583,9 @@ async fn capture_attachment(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    if let Some(v) = readonly_refusal(&st) {
+        return zjson(StatusCode::CONFLICT, v);
+    }
     let Some(key) = q.get("key").cloned() else {
         return zjson(StatusCode::BAD_REQUEST, json!({ "error": "key 必須" }));
     };
@@ -693,6 +708,9 @@ async fn capture_pdf(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    if let Some(v) = readonly_refusal(&st) {
+        return zjson(StatusCode::CONFLICT, v);
+    }
     if !body.starts_with(b"%PDF") {
         return zjson(StatusCode::UNPROCESSABLE_ENTITY, not_pdf(&body));
     }
@@ -760,6 +778,9 @@ fn stub_note(fail: &Option<String>, stub_reason: &Option<String>) -> String {
 /// {key} → サーバ側の連鎖（PMC → Unpaywall → Crossref link[] → doi.org 着地ページ）で取得を試みる（ページ内 fetch 不発時の fallback）。
 /// 各段の結果はエラー文とログに全部出る。
 async fn capture_fetch_oa(State(st): State<Arc<St>>, body: Bytes) -> impl IntoResponse {
+    if let Some(v) = readonly_refusal(&st) {
+        return zjson(StatusCode::CONFLICT, v);
+    }
     let p: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let Some(key) = p.get("key").and_then(|v| v.as_str()).map(str::to_string) else {
         return zjson(StatusCode::BAD_REQUEST, json!({ "error": "key 必須" }));

@@ -67,11 +67,15 @@ let shelfKids = []; // 本棚の木のサブフォルダ（パンくずの場面
 let qaGate = null; // Promise = quick_add の応答を止める（登録中）
 let qaFail = null; // quick_add が投げる文（null = 登録できる）
 // 置き場（OpenCarrel フォルダ）の窓の節: 起動時は蔵書のある利用者の形（first_run = false = 案内は出ない。ほかの節を覆わない）
-let carrelSt = { root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: null, first_run: false };
+let carrelSt = { root: null, display: null, reachable: false, reason: null, mark: null, pdf_write_mode: null, first_run: false, sync_on: false };
 let carrelMark = "mine";
 const carrelChosen = [];
 let carrelLater = 0;
 let carrelCleared = 0;
+let carrelLocal = 0;
+let carrelStFail = null; // carrel_status が投げる文（null = 読める）
+let carrelCandFail = null; // carrel_candidates が投げる文
+let carrelChooseGate = null; // Promise = carrel_choose の応答を止める（選んでいる最中の Esc の節）
 // 蔵書の同期の窓の節: 同期は切・置き場は未設定から
 const syncSt = () => ({
   enabled: syncOn, sync_id: syncOn ? "a".repeat(32) : null, reachable: true, stopped: null, last_ok_at: syncOn ? "2026-12-01T00:00:00.000Z" : null,
@@ -153,12 +157,20 @@ const inv = fakeInvoke(calls, {
       : { enabled: true, root: null, workspaces: [], error: "ワークスペースのフォルダが未設定です（OpenCarrel の NOTE でフォルダを選ぶ）" },
   wiki_pick_root: () => pickRoot(),
   migration_status: () => migJob,
-  carrel_status: () => carrelSt,
-  carrel_candidates: () => [
-    { path: "/Users/u/OpenCarrel", display: "~/OpenCarrel", kind: "default", exists: false },
-    { path: "/Users/u/Library/CloudStorage/Dropbox/OpenCarrel", display: "Dropbox/OpenCarrel", kind: "cloud", exists: true },
-  ],
-  carrel_choose: (a) => {
+  carrel_status: () => {
+    if (carrelStFail) throw new Error(carrelStFail);
+    return carrelSt;
+  },
+  carrel_candidates: () => {
+    if (carrelCandFail) throw new Error(carrelCandFail);
+    // current = 本物は包み（carrel_gui::candidates）が今の OpenCarrel フォルダと同じ候補に付ける。偽物は表示で比べる
+    return [
+      { path: "/Users/u/OpenCarrel", display: "~/OpenCarrel", kind: "default", exists: false },
+      { path: "/Users/u/Library/CloudStorage/Dropbox/OpenCarrel", display: "Dropbox/OpenCarrel", kind: "cloud", exists: true },
+    ].map((c) => ({ ...c, current: c.display === carrelSt.display }));
+  },
+  carrel_choose: async (a) => {
+    await carrelChooseGate;
     carrelChosen.push(a.path);
     carrelSt = { ...carrelSt, display: "Dropbox/OpenCarrel", reachable: true, mark: carrelMark, first_run: false };
     return { display: "Dropbox/OpenCarrel", mark: carrelMark };
@@ -169,6 +181,12 @@ const inv = fakeInvoke(calls, {
     const mode = carrelSt.pdf_write_mode ?? "managed";
     carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, pdf_write_mode: mode };
     return mode;
+  },
+  // 本物と同じ: 以前の設定の Google Drive から Mac 内へ（pdf_write_mode = managed）
+  carrel_local: () => {
+    carrelLocal++;
+    carrelSt = { ...carrelSt, pdf_write_mode: "managed" };
+    return null;
   },
   dbsync_status: () => ({ carrel: syncCarrel, status: syncSt() }),
   dbsync_preview: async () => {
@@ -221,7 +239,7 @@ const inv = fakeInvoke(calls, {
   },
   dbsync_run_now: () => {
     syncRuns++;
-    return { outcome: "waiting", reason: "置き場のフォルダが見えません", applied: 0, published: 0, state: "unreachable" };
+    return { outcome: "waiting", reason: "OpenCarrel フォルダが見えません", applied: 0, published: 0, state: "unreachable" };
   },
   carrel_later: () => {
     carrelLater++;
@@ -2836,9 +2854,17 @@ tests++;
   tests++;
 }
 
-// 置き場（OpenCarrel フォルダ）: 新しい利用者の起動で最初の 1 回の案内（「後で」= carrel_later・覆いの押しでは閉じない）→ 2 度目は出ない。
-// Settings › Library › 置き場…（Rust の "carrel-open"）で開く・候補を押すと carrel_choose(path)・別の Mac の印なら警告を出して窓を残す
+// 保存先と同期の窓（app.modal = "storage"）の保存先タブ（CarrelPane）: 新しい利用者の起動で最初の 1 回の案内（タブなし・題「PDF の保存先を選ぶ」・
+// 候補から・戻るなし・「後で」= carrel_later・覆いの押しでは閉じない）→ 2 度目は出ない。
+// Settings › Library › 保存先と同期…（Rust の "carrel-open"）は常に保存先タブ・主の段は今の状態と操作だけ（候補を並べない）・
+// [OpenCarrel フォルダを選ぶ…] / [変更…] = 候補を選ぶ段（タブの列を隠す・Esc / 戻るで主の段）・選べたら主の段へ戻って新しい状態・
+// 別の Mac の印は警告 + [同期・共有を開く]・使うのをやめるは確かめてから・以前の設定の Google Drive の 1 行と [Mac 内に切り替える]（確かめてから）
 {
+  const pane = () => $(".ss-modal .cr-pane");
+  const btn = (txt) => [...document.querySelectorAll(".ss-modal .cr-pane button")].find((b) => b.textContent.trim() === txt);
+  const tabBtn = (txt) => [...document.querySelectorAll(".ss-modal .ss-tabs [role=tab]")].find((b) => b.textContent.trim() === txt);
+  const esc = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  const now = () => $(".ss-modal .cr-now")?.textContent ?? "";
   assert.ok(calls.some((c) => c.name === "carrel_status"), "起動時に置き場の様子を読まない");
   assert.equal(S.app.modal, null, "first_run でないのに起動で案内が開いた");
   await S.maybeOpenCarrelFirstRun();
@@ -2847,90 +2873,303 @@ tests++;
   carrelSt = { ...carrelSt, first_run: true };
   await S.maybeOpenCarrelFirstRun();
   await settle();
-  assert.equal(S.app.modal, "carrel", "first_run なのに案内が開かない");
+  assert.equal(S.app.modal, "storage", "first_run なのに案内が開かない");
   assert.ok(S.app.carrelFirstRun);
-  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000), "候補 2 つ + ほかのフォルダ が出ない");
-  assert.ok(await waitFor(() => document.activeElement === $(".cr-modal .cr-cand"), 2000), "開いたら最初の候補へ焦点を入れる");
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000), "初回の案内に候補 2 つ + ほかのフォルダ が出ない");
+  assert.ok(await waitFor(() => document.activeElement === $(".ss-modal .cr-cand"), 2000), "開いたら最初の候補へ焦点を入れる");
+  assert.equal($(".ss-modal .ss-tabs"), null, "初回の案内にタブを出した");
+  assert.equal($(".ss-modal .sy-pane"), null, "初回の案内に同期・共有のペインを置いた");
+  assert.equal($(".ss-modal .modal-head h3").textContent, "PDF の保存先を選ぶ", "初回の案内の題が違う");
+  assert.equal(btn("戻る"), undefined, "初回の案内に「戻る」を出した");
+  assert.ok(![...document.querySelectorAll(".ss-modal .cr-tag")].some((e) => e.textContent === "今の保存先"), "初回の案内に「今の保存先」の印を出した");
+  // 覆いの押しでは閉じない
+  const overlay = $(".overlay");
+  overlay.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+  overlay.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+  overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await settle();
+  assert.equal(S.app.modal, "storage", "初回の案内が覆いの押しで閉じた");
   const n = carrelLater;
-  [...document.querySelectorAll(".cr-modal .modal-foot button")].find((b) => b.textContent.trim() === "後で").click();
+  [...document.querySelectorAll(".ss-modal .modal-foot button")].find((b) => b.textContent.trim() === "後で").click();
   await settle();
   assert.deepEqual([S.app.modal, carrelLater], [null, n + 1], "「後で」が carrel_later を呼んで閉じない");
-  // メニューから開く = 初回ではない（「後で」でなく「閉じる」）・候補を押す → choose・mine なら閉じる
+  // メニューから開く = 初回ではない（題「保存先と同期」・タブ・「閉じる」）・保存先タブ・主の段は今の状態と操作だけ
   emit("carrel-open");
   await settle();
-  assert.equal(S.app.modal, "carrel");
+  assert.equal(S.app.modal, "storage");
   assert.equal(S.app.carrelFirstRun, false);
-  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000));
-  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
-  assert.ok(await waitFor(() => S.app.modal === null, 2000), "選んだら閉じない");
+  assert.equal(S.app.storageTab, "storage", "メニューから開いたのに保存先タブでない");
+  assert.ok(await waitFor(() => /Mac 内（アプリ管理）/.test(now()), 2000), "未設定のときの保存先が Mac 内（アプリ管理）でない");
+  assert.equal($(".ss-modal .modal-head h3").textContent, "保存先と同期");
+  assert.deepEqual([...document.querySelectorAll(".ss-modal .ss-tabs [role=tab]")].map((b) => [b.textContent.trim(), b.getAttribute("aria-selected")]), [["保存先", "true"], ["同期・共有", "false"]], "タブが出ない / 選ばれた印が違う");
+  assert.equal(pane().getAttribute("role"), "tabpanel");
+  assert.equal(document.querySelectorAll(".ss-modal .cr-cand").length, 0, "主の段に候補を並べた");
+  assert.ok(btn("Finder で開く"), "主の段に Finder で開くが無い");
+  assert.equal(btn("Mac 内に切り替える"), undefined, "以前の設定の Google Drive でないのに切り替えを出した");
+  assert.equal(btn("OpenCarrel フォルダを使うのをやめる…"), undefined, "未設定なのにやめるを出した");
+  assert.ok(await waitFor(() => document.activeElement === btn("OpenCarrel フォルダを選ぶ…"), 2000), "開いたら主の段の最初のボタンへ焦点を入れる");
+  // 候補を選ぶ段: タブを隠す・Esc で主の段（窓は閉じない）
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000), "候補を選ぶ段に候補が出ない");
+  assert.equal($(".ss-modal .ss-tabs"), null, "候補を選ぶ段でタブを隠さない");
+  assert.ok(btn("戻る"), "候補を選ぶ段に「戻る」が無い");
+  assert.ok(await waitFor(() => document.activeElement === $(".ss-modal .cr-cand"), 2000), "候補を選ぶ段で最初の候補へ焦点を入れない");
+  esc();
+  await settle();
+  assert.equal(S.app.modal, "storage", "候補を選ぶ段の Esc で窓が閉じた");
+  assert.ok(await waitFor(() => !!$(".ss-modal .ss-tabs") && document.querySelectorAll(".ss-modal .cr-cand").length === 0, 2000), "Esc で主の段へ戻らない");
+  assert.deepEqual(carrelChosen, [], "選ばずに選んだ");
+  // 選ぶ → 窓は閉じずに主の段へ戻って新しい状態
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000));
+  document.querySelectorAll(".ss-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => /OpenCarrel フォルダ: Dropbox\/OpenCarrel/.test(now()), 2000), "選んだ後に主の段で新しい状態を見せない");
+  assert.equal(S.app.modal, "storage", "選んだら窓を閉じた（主の段へ戻る）");
   assert.deepEqual(carrelChosen, ["/Users/u/Library/CloudStorage/Dropbox/OpenCarrel"]);
-  // 別の Mac の印 = 警告を出して窓を残す（拒まない）
+  assert.ok($(".ss-modal .ss-tabs"), "主の段へ戻ってもタブが戻らない");
+  assert.ok(btn("変更…") && btn("既にある PDF をまとめる…") && btn("OpenCarrel フォルダを使うのをやめる…"), "設定済みの主の段のボタンが揃わない");
+  assert.equal(btn("OpenCarrel フォルダを選ぶ…"), undefined, "設定済みなのに「選ぶ…」のまま");
+  // 別の Mac の印 = 警告 +［同期・共有を開く］（拒まない・窓を残す）
   carrelMark = "other_mac";
-  emit("carrel-open");
+  btn("変更…").click();
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000));
+  // 今の OpenCarrel フォルダと同じ候補にだけ「今の保存先」の印（既にある cr-tag と同じ見た目）
+  const curTags = () => [...document.querySelectorAll(".ss-modal .cr-cand")].map((b) => [...b.querySelectorAll(".cr-tag")].some((e) => e.textContent === "今の保存先"));
+  assert.deepEqual(curTags(), [false, true, false], "今の保存先の印が今のフォルダの候補にだけ付かない");
+  document.querySelectorAll(".ss-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => /別の Mac が作りました/.test(pane()?.textContent ?? ""), 2000), "別の Mac の印の警告が出ない");
+  assert.doesNotMatch(pane().textContent, /設定 › Library › 同期…/, "別の Mac の印の文がメニューの場所を案内した");
+  assert.doesNotMatch(pane().textContent, /今の版にはありません/, "別の Mac の印の文が同期できないと言った");
+  assert.equal(S.app.modal, "storage", "警告のときは窓を残す");
+  btn("同期・共有を開く").click();
   await settle();
-  assert.ok(await waitFor(() => document.querySelectorAll(".cr-modal .cr-cand").length === 3, 2000));
-  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
-  assert.ok(await waitFor(() => /別の Mac が作りました/.test($(".cr-modal")?.textContent ?? ""), 2000), "別の Mac の印の警告が出ない");
-  assert.match($(".cr-modal").textContent, /設定 › Library › 同期… から同期を始めてください/, "別の Mac の印の文が同期の始め方を言わない");
-  assert.doesNotMatch($(".cr-modal").textContent, /今の版にはありません/, "別の Mac の印の文が同期できないと言った");
-  assert.equal(S.app.modal, "carrel", "警告のときは窓を残す");
-  assert.match($(".cr-modal .cr-now")?.textContent ?? "", /Dropbox\/OpenCarrel/, "今の置き場が出ない");
-  // 置き場の設定を外す = 確かめてから（取り消せば呼ばない）
-  const btn = (txt) => [...document.querySelectorAll(".cr-modal button")].find((b) => b.textContent.trim() === txt);
-  btn("置き場の設定を外す").click();
+  assert.equal(S.app.storageTab, "sync", "［同期・共有を開く］でタブが替わらない");
+  assert.ok(pane().hidden && !$(".ss-modal .sy-pane").hidden, "替えたタブのペインが出ない");
+  assert.equal(tabBtn("同期・共有").getAttribute("aria-selected"), "true");
+  tabBtn("保存先").click();
   await settle();
-  assert.match($(".cr-confirm")?.textContent ?? "", /既にある PDF は動きません/, "確かめの文が出ない");
+  assert.equal(S.app.storageTab, "storage");
+  assert.ok(await waitFor(() => /別の Mac が作りました/.test(pane().textContent) && /Dropbox\/OpenCarrel/.test(now()), 2000), "保存先タブへ戻ると状態と警告が出ない");
+  assert.ok(await waitFor(() => document.activeElement === btn("変更…"), 2000), "タブを替えたらそのペインの最初の焦点へ入れない");
+  carrelMark = "mine";
+  // OpenCarrel フォルダを使うのをやめる = 確かめてから（取り消せば呼ばない・確かめの焦点はキャンセル・タブを隠す）
+  btn("OpenCarrel フォルダを使うのをやめる…").click();
+  await settle();
+  assert.match($(".ss-modal .cr-confirm")?.textContent ?? "", /既にある PDF は動きません/, "確かめの文が出ない");
+  assert.equal($(".ss-modal .ss-tabs"), null, "確かめの段でタブを隠さない");
+  assert.ok(await waitFor(() => document.activeElement === btn("キャンセル"), 2000), "確かめの焦点がキャンセルに無い");
   btn("キャンセル").click();
   await settle();
-  assert.equal($(".cr-confirm"), null);
+  assert.equal($(".ss-modal .cr-confirm"), null);
   assert.equal(carrelCleared, 0, "確かめずに外した");
-  btn("置き場の設定を外す").click();
+  btn("OpenCarrel フォルダを使うのをやめる…").click();
   await settle();
-  btn("外す").click();
-  assert.ok(await waitFor(() => carrelCleared === 1 && /Mac 内/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "外すが carrel_clear を呼ばない / 表示が戻らない");
-  // drive の利用者（Paperpile と併用）が選んで外す = 確かめの文は元の保存先（Google Drive）・外した後の表示も Google Drive
+  btn("やめる").click();
+  assert.ok(await waitFor(() => carrelCleared === 1 && /Mac 内（アプリ管理）/.test(now()), 2000), "やめるが carrel_clear を呼ばない / 表示が戻らない");
+  // drive の利用者（Paperpile と併用）が選んでやめる = 確かめの文は元の保存先（Google Drive）・やめた後は以前の設定の Google Drive の 1 行
   carrelSt = { ...carrelSt, pdf_write_mode: "drive" };
-  document.querySelectorAll(".cr-modal .cr-cand")[1].click();
-  assert.ok(await waitFor(() => /Dropbox\/OpenCarrel/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "選び直せない");
-  btn("置き場の設定を外す").click();
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000));
+  document.querySelectorAll(".ss-modal .cr-cand")[1].click();
+  assert.ok(await waitFor(() => /Dropbox\/OpenCarrel/.test(now()), 2000), "選び直せない");
+  assert.equal(btn("Mac 内に切り替える"), undefined, "OpenCarrel フォルダがあるのに Mac 内への切り替えを出した");
+  btn("OpenCarrel フォルダを使うのをやめる…").click();
   await settle();
-  const driveConfirm = $(".cr-confirm")?.textContent ?? "";
+  const driveConfirm = $(".ss-modal .cr-confirm")?.textContent ?? "";
   assert.match(driveConfirm, /元の保存先（Google Drive）に保存します/, "drive のときの確かめの文が出ない");
   assert.doesNotMatch(driveConfirm, /Mac 内/, "drive のときに Mac 内と言った");
-  btn("外す").click();
-  assert.ok(await waitFor(() => carrelCleared === 2 && /Google Drive/.test($(".cr-modal .cr-now")?.textContent ?? ""), 2000), "drive で外した後の表示が Google Drive でない");
+  btn("やめる").click();
+  assert.ok(await waitFor(() => carrelCleared === 2 && /Google Drive（以前の設定）/.test(now()), 2000), "drive でやめた後の表示が Google Drive（以前の設定）でない");
+  // 以前の設定の Google Drive → Mac 内に切り替える（確かめの段・焦点はキャンセル・Esc で主の段・確かめてから carrel_local）
+  assert.ok(btn("Mac 内に切り替える"), "以前の設定の Google Drive の 1 行に切り替えのボタンが無い");
+  btn("Mac 内に切り替える").click();
+  await settle();
+  assert.match($(".ss-modal .cr-confirm")?.textContent ?? "", /これからの新しい PDF は Mac 内に保存します。既にある PDF は動きません。この画面からは Google Drive（以前の設定）に戻せません。/, "切り替えの確かめの文が出ない");
+  assert.ok(await waitFor(() => document.activeElement === btn("キャンセル"), 2000), "切り替えの確かめの焦点がキャンセルに無い");
+  esc();
+  await settle();
+  assert.equal(S.app.modal, "storage", "確かめの段の Esc で窓が閉じた");
+  assert.equal($(".ss-modal .cr-confirm"), null, "Esc で主の段へ戻らない");
+  assert.equal(carrelLocal, 0, "確かめずに切り替えた");
+  btn("Mac 内に切り替える").click();
+  await settle();
+  btn("切り替える").click();
+  assert.ok(await waitFor(() => carrelLocal === 1 && /Mac 内（アプリ管理）/.test(now()) && !btn("Mac 内に切り替える"), 2000), "切り替えが carrel_local を呼んで表示を Mac 内にしない");
   carrelSt = { ...carrelSt, pdf_write_mode: null };
-  [...document.querySelectorAll(".cr-modal .modal-foot button")].find((b) => b.textContent.trim() === "閉じる").click();
+  // 主の段の Esc で閉じる
+  esc();
+  await settle();
+  assert.equal(S.app.modal, null, "主の段の Esc で閉じない");
+  // 初回の案内で別の Mac の印のフォルダを選んだ = 閉じずに普通の窓の主の段で警告を見せる
+  carrelSt = { ...carrelSt, display: null, reachable: false, first_run: true };
+  carrelMark = "other_mac";
+  await S.maybeOpenCarrelFirstRun();
+  assert.ok(await waitFor(() => document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000));
+  document.querySelectorAll(".ss-modal .cr-cand")[0].click();
+  assert.ok(await waitFor(() => /別の Mac が作りました/.test(pane()?.textContent ?? "") && !!$(".ss-modal .ss-tabs"), 2000), "初回の案内で印の警告を見せない");
+  assert.equal(S.app.carrelFirstRun, false);
+  carrelMark = "mine";
+  [...document.querySelectorAll(".ss-modal .modal-foot button")].find((b) => b.textContent.trim() === "閉じる" && !b.closest("[hidden]")).click();
   await settle();
   assert.equal(S.app.modal, null);
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, first_run: false };
   tests++;
 }
 
-// 蔵書の同期（Rust の "dbsync-open"）: 置き場が未設定なら始められず置き場の窓へ案内・下見を見せて確かめてから始める・
-// 状態と今すぐ同期・やめるは確かめてから・Esc で閉じ、開く前の焦点へ戻す・Tab は窓の中に留まる
+// 保存先タブの同期が入の守り: [変更…]・[OpenCarrel フォルダを使うのをやめる…] を押せず、理由の 1 行と［同期・共有を開く］。
+// 保存先タブで開いている間は同期・共有のペインは読まない（10 秒ごとの読み直しもしない = 出ている間だけ）
 {
-  const btn = (txt) => [...document.querySelectorAll(".sy-modal button")].find((b) => b.textContent.trim() === txt);
+  const btn = (txt) => [...document.querySelectorAll(".ss-modal .cr-pane button")].find((b) => b.textContent.trim() === txt);
+  carrelSt = { ...carrelSt, display: "Dropbox/OpenCarrel", reachable: true, mark: "mine", pdf_write_mode: "managed", sync_on: true };
+  const st0 = calls.filter((c) => c.name === "dbsync_status").length;
+  emit("carrel-open");
+  assert.ok(await waitFor(() => !!btn("変更…"), 2000));
+  assert.equal(btn("変更…").disabled, true, "同期が入なのに変更を押せる");
+  assert.equal(btn("OpenCarrel フォルダを使うのをやめる…").disabled, true, "同期が入なのにやめるを押せる");
+  assert.match($(".ss-modal .cr-pane").textContent, /同期している間は保存先を変えられません。先に同期をやめてください。/, "同期が入の理由が出ない");
+  assert.equal(btn("Finder で開く").disabled, false, "同期が入でも Finder で開くは押せる");
+  // 押せないボタンは本文でも足でも同じ薄さ（足の［やめる…］が押せるように見えた）・押せるボタンは薄くしない
+  const look = (b) => getComputedStyle(b).opacity;
+  assert.deepEqual([look(btn("変更…")), look(btn("OpenCarrel フォルダを使うのをやめる…")), look(btn("Finder で開く"))], ["0.5", "0.5", "1"], "押せないボタンの見た目が揃わない");
+  await sleep(30);
+  assert.equal(calls.filter((c) => c.name === "dbsync_status").length, st0, "保存先タブなのに同期・共有のペインが状態を読んだ");
+  btn("同期・共有を開く").click();
+  assert.ok(await waitFor(() => S.app.storageTab === "sync" && calls.filter((c) => c.name === "dbsync_status").length === st0 + 1, 2000), "［同期・共有を開く］で同期・共有タブを出して状態を読まない");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await settle();
+  assert.equal(S.app.modal, null);
+  // メニューからは常に保存先タブ（前の回の同期・共有タブを覚えない）
+  emit("carrel-open");
+  await settle();
+  assert.equal(S.app.storageTab, "storage", "メニューから開いたのに前の回のタブのまま");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await settle();
+  assert.equal(S.app.modal, null);
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, pdf_write_mode: null, sync_on: false };
+  tests++;
+}
+
+// 保存先タブの読めない・最中・名前の守り:
+// ① 様子（carrel_status）か候補（carrel_candidates）の片方が読めなくても選び直す道が残る（主の段の［OpenCarrel フォルダを選ぶ…］・
+//    候補の段の「ほかのフォルダを選ぶ…」）・理由を出す
+// ② 選んでいる最中（carrel_choose の応答待ち）の Esc は段を戻さず窓も閉じない
+// ③ 同期が入で候補の段まで来ても（同期・共有タブの［保存先を選ぶ…］）候補は押せない
+// ④ タブの列が無い間（サブ段階）も、窓の中の aria-labelledby はすべて在る要素を指す
+{
+  const btn = (txt) => [...document.querySelectorAll(".ss-modal .cr-pane button")].find((b) => b.textContent.trim() === txt);
+  const cands = () => [...document.querySelectorAll(".ss-modal .cr-cand")];
+  const esc = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  const dangling = () =>
+    [...document.querySelectorAll(".ss-modal [aria-labelledby]")].flatMap((el) => el.getAttribute("aria-labelledby").split(/\s+/)).filter((id) => !document.getElementById(id));
+  const close = async () => {
+    esc();
+    await settle();
+    assert.equal(S.app.modal, null);
+  };
+  // ① 様子が読めない = 状態の 1 行は出さず、理由と［OpenCarrel フォルダを選ぶ…］→ 候補 → 選べる
+  carrelStFail = "様子の試験の失敗";
+  emit("carrel-open");
+  assert.ok(await waitFor(() => /様子の試験の失敗/.test($(".ss-modal .cr-pane")?.textContent ?? ""), 2000), "様子が読めない理由が出ない");
+  assert.ok(btn("OpenCarrel フォルダを選ぶ…") && !btn("OpenCarrel フォルダを選ぶ…").disabled, "様子が読めないと選び直す口が無い");
+  assert.equal($(".ss-modal .cr-now"), null, "様子が読めないのに状態の 1 行を出した");
+  assert.deepEqual(dangling(), [], "主の段の aria-labelledby が無い要素を指す");
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => cands().length === 3, 2000), "様子が読めなくても候補を選ぶ段に候補が出ない");
+  carrelStFail = null;
+  cands()[1].click();
+  assert.ok(await waitFor(() => /OpenCarrel フォルダ: Dropbox\/OpenCarrel/.test($(".ss-modal .cr-now")?.textContent ?? ""), 2000), "様子が読めなかった後に選んで状態が出ない");
+  assert.doesNotMatch($(".ss-modal .cr-pane").textContent, /様子の試験の失敗/, "読めた後も前の理由が残る");
+  await close();
+  // ① 候補が読めない = 候補の段に「ほかのフォルダを選ぶ…」だけが残り、理由を出す
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null };
+  carrelCandFail = "候補の試験の失敗";
+  const chosen0 = carrelChosen.length;
+  emit("carrel-open");
+  assert.ok(await waitFor(() => !!btn("OpenCarrel フォルダを選ぶ…") && /候補の試験の失敗/.test($(".ss-modal .cr-pane").textContent), 2000), "候補が読めない理由が出ない / 主の段が出ない");
+  assert.match($(".ss-modal .cr-now")?.textContent ?? "", /Mac 内（アプリ管理）/, "候補が読めないと状態の 1 行まで消えた");
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => cands().length === 1, 2000), "候補が読めないと候補の段に何も出ない");
+  assert.equal(cands()[0].textContent.trim(), "ほかのフォルダを選ぶ…");
+  assert.equal(cands()[0].disabled, false, "候補が読めないとほかのフォルダを選ぶを押せない");
+  carrelCandFail = null;
+  cands()[0].click();
+  assert.ok(await waitFor(() => carrelChosen.length === chosen0 + 1 && carrelChosen.at(-1) === null, 2000), "ほかのフォルダを選ぶが carrel_choose(null) を呼ばない");
+  await close();
+  // ② 選んでいる最中の Esc = 候補の段に留まり、窓も閉じない（応答が来たら主の段へ）
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null };
+  let release;
+  carrelChooseGate = new Promise((r) => (release = r));
+  emit("carrel-open");
+  assert.ok(await waitFor(() => !!btn("OpenCarrel フォルダを選ぶ…"), 2000));
+  btn("OpenCarrel フォルダを選ぶ…").click();
+  assert.ok(await waitFor(() => cands().length === 3, 2000));
+  assert.deepEqual(dangling(), [], "候補の段（タブの列なし）の aria-labelledby が無い要素を指す");
+  assert.equal($(".ss-modal .cr-pane").getAttribute("aria-label"), "保存先", "タブの列が無い間のペインに名前が無い");
+  assert.equal($(".ss-modal .sy-pane").getAttribute("aria-label"), "同期・共有", "タブの列が無い間の同期・共有のペインに名前が無い");
+  cands()[1].click();
+  await settle();
+  assert.ok(cands().every((b) => b.disabled), "選んでいる最中に候補を押せる");
+  esc();
+  await settle();
+  assert.equal(S.app.modal, "storage", "選んでいる最中の Esc で窓が閉じた");
+  assert.equal(cands().length, 3, "選んでいる最中の Esc で候補の段から戻った");
+  release();
+  carrelChooseGate = null;
+  assert.ok(await waitFor(() => /OpenCarrel フォルダ: Dropbox\/OpenCarrel/.test($(".ss-modal .cr-now")?.textContent ?? ""), 2000), "応答の後に主の段へ戻らない");
+  assert.equal($(".ss-modal .cr-pane").getAttribute("aria-labelledby"), "ss-tab-storage", "主の段へ戻ってもペインがタブを指さない");
+  await close();
+  // ③ 同期が入で候補の段（同期・共有タブの［保存先を選ぶ…］）= 候補を押せない
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, sync_on: true };
+  const chosen1 = carrelChosen.length;
+  S.openSync();
+  assert.ok(await waitFor(() => [...document.querySelectorAll(".ss-modal .sy-pane button")].some((b) => b.textContent.trim() === "保存先を選ぶ…"), 2000));
+  [...document.querySelectorAll(".ss-modal .sy-pane button")].find((b) => b.textContent.trim() === "保存先を選ぶ…").click();
+  assert.ok(await waitFor(() => S.app.storageTab === "storage" && cands().length === 3, 2000), "候補の段へ替えない");
+  assert.ok(await waitFor(() => cands().every((b) => b.disabled), 2000), "同期が入なのに候補の段の候補を押せる");
+  cands()[0].click();
+  await settle();
+  assert.equal(carrelChosen.length, chosen1, "同期が入なのに候補を選んだ");
+  esc();
+  await settle();
+  await close();
+  carrelSt = { ...carrelSt, display: null, reachable: false, mark: null, pdf_write_mode: null, sync_on: false };
+  tests++;
+}
+
+// 同期・共有タブ（SyncPane）: メニューの窓のタブで出す・OpenCarrel フォルダが未設定なら始められず［保存先を選ぶ…］= 保存先タブの候補を選ぶ段・
+// 下見を見せて確かめてから始める（下見の間はタブを隠す）・状態と今すぐ同期・やめるは確かめてから・Esc で閉じ、開く前の焦点へ戻す・
+// Tab は窓の中に留まる・ヘッダーの印の口（openSync）は同期・共有タブで開く
+{
+  const btn = (txt) => [...document.querySelectorAll(".ss-modal .sy-pane button")].find((b) => b.textContent.trim() === txt);
+  const tabBtn = (txt) => [...document.querySelectorAll(".ss-modal .ss-tabs [role=tab]")].find((b) => b.textContent.trim() === txt);
   const opener = document.createElement("button");
   document.body.append(opener);
   opener.focus();
-  emit("dbsync-open");
+  emit("carrel-open");
+  assert.ok(await waitFor(() => !!tabBtn("同期・共有"), 2000), "タブが出ない");
+  tabBtn("同期・共有").click();
   await settle();
-  assert.equal(S.app.modal, "sync", "同期の窓が開かない");
-  assert.ok(await waitFor(() => !!btn("置き場を選ぶ…"), 2000), "置き場が未設定のときに置き場の窓への案内が出ない");
-  assert.equal(btn("同期を始める…"), undefined, "置き場が未設定なのに始められる");
-  assert.ok(await waitFor(() => document.activeElement === btn("置き場を選ぶ…"), 2000), "開いたら最初のボタンへ焦点を入れる");
-  btn("置き場を選ぶ…").click();
-  assert.ok(await waitFor(() => S.app.modal === "carrel", 2000), "置き場の窓へ案内しない");
-  S.closeCarrel();
-  await settle();
+  assert.deepEqual([S.app.modal, S.app.storageTab], ["storage", "sync"], "同期・共有タブが出ない");
+  assert.ok(await waitFor(() => !!btn("保存先を選ぶ…"), 2000), "OpenCarrel フォルダが未設定のときに保存先を選ぶ口が出ない");
+  assert.equal(btn("同期を始める…"), undefined, "OpenCarrel フォルダが未設定なのに始められる");
+  assert.ok(await waitFor(() => document.activeElement === btn("保存先を選ぶ…"), 2000), "タブを替えたら最初のボタンへ焦点を入れる");
+  // ［保存先を選ぶ…］= 保存先タブに替えて候補を選ぶ段（窓は閉じない・タブを隠す）→ 戻るで保存先タブの主の段
+  btn("保存先を選ぶ…").click();
+  assert.ok(await waitFor(() => S.app.storageTab === "storage" && document.querySelectorAll(".ss-modal .cr-cand").length === 3, 2000), "保存先タブの候補を選ぶ段へ替えない");
+  assert.equal(S.app.modal, "storage", "保存先を選ぶで窓を閉じた");
+  assert.equal($(".ss-modal .ss-tabs"), null, "候補を選ぶ段でタブを隠さない");
+  assert.ok(await waitFor(() => document.activeElement === $(".ss-modal .cr-cand"), 2000), "候補を選ぶ段で最初の候補へ焦点を入れない");
+  [...document.querySelectorAll(".ss-modal .cr-pane button")].find((b) => b.textContent.trim() === "戻る").click();
+  assert.ok(await waitFor(() => !!tabBtn("同期・共有"), 2000), "戻るでタブが戻らない");
   // 置き場あり → 下見 → 繋ぐ
   syncCarrel = "Dropbox/OpenCarrel";
-  emit("dbsync-open");
-  assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000), "置き場があるのに始める口が出ない");
+  tabBtn("同期・共有").click();
+  assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000), "置き場があるのに始める口が出ない（タブを出し直しても読み直さない）");
   assert.equal(syncEnabled, 0);
   btn("同期を始める…").click();
-  assert.ok(await waitFor(() => /既にある蔵書に繋ぐ/.test($(".sy-modal")?.textContent ?? ""), 2000), "既にある蔵書に繋ぐ下見が出ない");
-  const pvText = $(".sy-modal").textContent;
+  assert.ok(await waitFor(() => /既にある蔵書に繋ぐ/.test($(".sy-pane")?.textContent ?? ""), 2000), "既にある蔵書に繋ぐ下見が出ない");
+  assert.equal($(".ss-modal .ss-tabs"), null, "下見の間にタブを隠さない");
+  const pvText = $(".sy-pane").textContent;
   assert.match(pvText, /他の Mac の文献 \(Mac bbbb\)\s*40/, "相手の件数が出ない");
   assert.match(pvText, /他の Mac の文献 \(Mac cccc\)\s*7/, "log から数えた件数が出ない");
   assert.match(pvText, /他の Mac の文献 \(Mac dddd\)\s*件数はまだ分かりません/, "数えられなかった Mac に件数を出した");
@@ -2939,21 +3178,22 @@ tests++;
   assert.ok(await waitFor(() => document.activeElement === btn("繋ぐ"), 2000), "下見で確かめのボタンに焦点が無い");
   btn("繋ぐ").click();
   assert.ok(await waitFor(() => syncEnabled === 1 && !!btn("今すぐ同期"), 2000), "繋ぐが dbsync_enable を呼んで状態を出さない");
-  const stText = $(".sy-modal").textContent;
+  assert.ok($(".ss-modal .ss-tabs"), "状態（主の段）に戻ってもタブが出ない");
+  const stText = $(".sy-pane").textContent;
   for (const want of [/Mac bbbb/, /眠っています/, /上書きされた変更\s*2/, /止まった物\s*4/, /届いていない PDF\s*4/]) assert.match(stText, want, `状態に ${want} が無い`);
   // 今すぐ同期: 見えない回は窓の中に理由（toast は出さない）
   btn("今すぐ同期").click();
-  assert.ok(await waitFor(() => syncRuns === 1 && /待っています: 置き場のフォルダが見えません/.test($(".sy-modal").textContent), 2000), "今すぐ同期の結果が窓に出ない");
+  assert.ok(await waitFor(() => syncRuns === 1 && /待っています: OpenCarrel フォルダが見えません/.test($(".sy-pane").textContent), 2000), "今すぐ同期の結果が窓に出ない");
   // Tab は窓の中に留まる
   const last = btn("閉じる");
   last.focus();
   document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
   await settle();
-  assert.ok($(".sy-modal").contains(document.activeElement), "Tab で窓の外へ出た");
+  assert.ok($(".ss-modal").contains(document.activeElement), "Tab で窓の外へ出た");
   // やめる = 確かめてから（取り消せば呼ばない）
   btn("同期をやめる…").click();
   await settle();
-  assert.match($(".sy-modal [role=alertdialog]")?.textContent ?? "", /置き場のファイルとこの Mac の控えは消しません/, "やめるの確かめの文が出ない");
+  assert.match($(".sy-pane [role=alertdialog]")?.textContent ?? "", /OpenCarrel フォルダのファイルとこの Mac の控えは消しません/, "やめるの確かめの文が出ない");
   assert.ok(await waitFor(() => document.activeElement === btn("キャンセル"), 2000), "やめるの確かめで焦点がキャンセルに無い（Enter でやめる）");
   btn("キャンセル").click();
   await settle();
@@ -2965,9 +3205,11 @@ tests++;
   btn("閉じる").click();
   await settle();
   assert.equal(S.app.modal, null);
-  // Esc で閉じ、開く前の焦点へ戻す
+  // ヘッダーの印の口（openSync）= 同期・共有タブで開く。Esc で閉じ、開く前の焦点へ戻す
   opener.focus();
-  emit("dbsync-open");
+  S.openSync();
+  await settle();
+  assert.deepEqual([S.app.modal, S.app.storageTab], ["storage", "sync"], "openSync が同期・共有タブで開かない");
   assert.ok(await waitFor(() => document.activeElement === btn("同期を始める…"), 2000));
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await settle();
@@ -2977,59 +3219,59 @@ tests++;
   tests++;
 }
 
-// 同期の窓: 下見の最中に Esc で閉じて開き直すと、開き直した窓に古い下見を出さない（開くたびに取り直す）
+// 同期・共有タブ: 下見の最中に Esc で閉じて開き直すと、開き直した窓に古い下見を出さない（開くたびに取り直す）
 {
-  const btn = (txt) => [...document.querySelectorAll(".sy-modal button")].find((b) => b.textContent.trim() === txt);
+  const btn = (txt) => [...document.querySelectorAll(".sy-pane button")].find((b) => b.textContent.trim() === txt);
   syncOn = false;
   syncCarrel = "Dropbox/OpenCarrel";
   let release;
   syncPvGate = new Promise((r) => (release = r));
   const calls0 = syncPvCalls;
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000));
   btn("同期を始める…").click();
-  assert.ok(await waitFor(() => syncPvCalls === calls0 + 1 && /下見をしています/.test($(".sy-modal")?.textContent ?? ""), 2000), "下見を頼まない");
+  assert.ok(await waitFor(() => syncPvCalls === calls0 + 1 && /下見をしています/.test($(".sy-pane")?.textContent ?? ""), 2000), "下見を頼まない");
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await settle();
   assert.equal(S.app.modal, null, "下見の最中の Esc で閉じない");
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000), "開き直した窓が状態から始まらない");
   release();
   syncPvGate = null;
   await settle();
   await sleep(30);
-  assert.doesNotMatch($(".sy-modal").textContent, /既にある蔵書に繋ぐ/, "閉じる前に頼んだ古い下見を開き直した窓に出した");
+  assert.doesNotMatch($(".sy-pane").textContent, /既にある蔵書に繋ぐ/, "閉じる前に頼んだ古い下見を開き直した窓に出した");
   assert.ok(btn("同期を始める…"), "古い下見の応答で窓の段が変わった");
   // もう一度始めると取り直す
   btn("同期を始める…").click();
-  assert.ok(await waitFor(() => syncPvCalls === calls0 + 2 && /既にある蔵書に繋ぐ/.test($(".sy-modal").textContent), 2000), "開き直した窓で下見を取り直さない");
+  assert.ok(await waitFor(() => syncPvCalls === calls0 + 2 && /既にある蔵書に繋ぐ/.test($(".sy-pane").textContent), 2000), "開き直した窓で下見を取り直さない");
   btn("閉じる").click();
   await settle();
   assert.equal(S.app.modal, null);
   tests++;
 }
 
-// 同期の窓の繋ぎ方: 既定は合わせる（繋ぐ = dbsync_enable）・置き換えるは 2 段（確かめの段の焦点はキャンセル・Esc で下見へ戻る）・
+// 同期・共有タブの繋ぎ方: 既定は合わせる（繋ぐ = dbsync_enable）・置き換えるは 2 段（確かめの段の焦点はキャンセル・Esc で下見へ戻る）・
 // 選べない DB では選べず理由が 1 行・同じ DOI の組があれば置き換えの案内・Tab で選び方へ届く
 {
-  const btn = (txt) => [...document.querySelectorAll(".sy-modal button")].find((b) => b.textContent.trim() === txt);
-  const radio = (v) => $(`.sy-modal input[name="sy-how"][value="${v}"]`);
+  const btn = (txt) => [...document.querySelectorAll(".sy-pane button")].find((b) => b.textContent.trim() === txt);
+  const radio = (v) => $(`.sy-pane input[name="sy-how"][value="${v}"]`);
   const esc = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   syncOn = false;
   syncCarrel = "Dropbox/OpenCarrel";
   syncReplaceBlock = null;
   const enabled0 = syncEnabled;
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000));
   btn("同期を始める…").click();
   assert.ok(await waitFor(() => !!radio("merge"), 2000), "既にある蔵書に繋ぐときに繋ぎ方が出ない");
   assert.equal(radio("merge").checked, true, "既定が合わせるでない");
   assert.equal(radio("replace").checked, false);
   assert.equal(radio("replace").disabled, false, "選べるのに選べない");
-  assert.match($(".sy-modal").textContent, /同じ文献が両方にあります（1 組）。この Mac の蔵書が置き場の蔵書と同じ物なら「置き換えて繋ぐ」が向いています/, "同じ DOI の組があるのに案内が出ない");
+  assert.match($(".sy-pane").textContent, /同じ文献が両方にあります（1 組）。この Mac の蔵書が OpenCarrel フォルダの蔵書と同じ物なら「置き換えて繋ぐ」が向いています/, "同じ DOI の組があるのに案内が出ない");
   // Tab で選び方へ届く（焦点は主のボタン → 窓の中を回って選び方に止まる）
   assert.ok(await waitFor(() => document.activeElement === btn("繋ぐ"), 2000), "下見の焦点が繋ぐに無い");
-  const focusables = [...$(".sy-modal").querySelectorAll("button:not(:disabled), input:not(:disabled)")];
+  const focusables = [...$(".sy-pane").querySelectorAll("button:not(:disabled), input:not(:disabled)")];
   assert.ok(focusables.includes(radio("replace")) && focusables.includes(radio("merge")), "選び方に Tab で届かない");
   // 置き換えを選ぶ → 主のボタンは確かめの段へ（まだ呼ばない）
   radio("replace").click();
@@ -3038,14 +3280,14 @@ tests++;
   btn("置き換えて繋ぐ…").click();
   await settle();
   assert.equal(syncReplaced, 0, "確かめの段の前に置き換えた");
-  const confirmText = $(".sy-modal [role=alertdialog]")?.textContent ?? "";
-  for (const want of [/この Mac の文献 12 件と、フォルダ・タグ・注釈・ノート・保存した検索を蔵書から外します/, /他の Mac の文献 40 件/, /始める前にこの Mac の蔵書の写しを取ります/, /置き換えた後にこの Mac の一覧から開ける PDF は、置き場の蔵書の PDF（置き場の Library フォルダの中にある物）だけです/, /Word の引用と Note のリンクは、置き場の蔵書の同じ文献を指さなくなります/])
+  const confirmText = $(".sy-pane [role=alertdialog]")?.textContent ?? "";
+  for (const want of [/この Mac の文献 12 件と、フォルダ・タグ・注釈・ノート・保存した検索を蔵書から外します/, /他の Mac の文献 40 件/, /始める前にこの Mac の蔵書の写しを取ります/, /置き換えた後にこの Mac の一覧から開ける PDF は、OpenCarrel フォルダの蔵書の PDF（このフォルダの Library フォルダの中にある物）だけです/, /Word の引用と Note のリンクは、OpenCarrel フォルダの蔵書の同じ文献を指さなくなります/])
     assert.match(confirmText, want, `確かめの文に ${want} が無い`);
   assert.ok(await waitFor(() => document.activeElement === btn("キャンセル"), 2000), "置き換えの確かめで焦点がキャンセルに無い（Enter で置き換える）");
   // Esc = 下見へ戻る（窓は閉じない・選び方は置き換えのまま）
   esc();
   await settle();
-  assert.equal(S.app.modal, "sync", "確かめの段の Esc で窓が閉じた");
+  assert.equal(S.app.modal, "storage", "確かめの段の Esc で窓が閉じた");
   assert.ok(radio("replace")?.checked, "Esc で下見へ戻らない");
   assert.equal(syncReplaced, 0);
   // キャンセルも下見へ戻る
@@ -3060,8 +3302,8 @@ tests++;
   btn("置き換えて繋ぐ…").click();
   await settle();
   btn("置き換えて繋ぐ").click();
-  assert.ok(await waitFor(() => /置き換えて繋げません: 試験/.test($(".sy-modal").textContent) && !!btn("同期を始める…"), 2000), "失敗の後に理由を出して状態へ戻らない");
-  assert.equal($(".sy-modal [role=alertdialog]"), null, "失敗の後も古い確かめを出している");
+  assert.ok(await waitFor(() => /置き換えて繋げません: 試験/.test($(".sy-pane").textContent) && !!btn("同期を始める…"), 2000), "失敗の後に理由を出して状態へ戻らない");
+  assert.equal($(".sy-pane [role=alertdialog]"), null, "失敗の後も古い確かめを出している");
   syncReplaceFail = null;
   // 外した後で止まった = 何が起きたか・空である事・写し・繋ぎ直し方・元の理由が窓に出て、状態の読み直しでも消えない。成功の toast は出さない
   syncReplaceStopped = "I/O error: File exists (os error 17)";
@@ -3072,13 +3314,13 @@ tests++;
   btn("置き換えて繋ぐ…").click();
   await settle();
   btn("置き換えて繋ぐ").click();
-  assert.ok(await waitFor(() => !!$(".sy-modal .sy-stopped") && !!btn("同期を始める…"), 2000), "外した後で止まった事が窓に出ない");
-  const stoppedText = $(".sy-modal .sy-stopped").textContent;
+  assert.ok(await waitFor(() => !!$(".sy-pane .sy-stopped") && !!btn("同期を始める…"), 2000), "外した後で止まった事が窓に出ない");
+  const stoppedText = $(".sy-pane .sy-stopped").textContent;
   for (const want of [/蔵書を外した後で止まりました/, /同期は始まっていません/, /今は空です/, /置き換える前の蔵書の写し: pre-replace-20261201-000002\.sqlite（アプリのデータのフォルダの中）/, /もう一度「同期を始める…」から繋げます/, /理由: I\/O error: File exists \(os error 17\)/])
     assert.match(stoppedText, want, `外した後で止まった文に ${want} が無い`);
   assert.equal(syncOn, false);
   await sleep(30);
-  assert.ok($(".sy-modal .sy-stopped"), "状態の読み直しで止まった文が消えた");
+  assert.ok($(".sy-pane .sy-stopped"), "状態の読み直しで止まった文が消えた");
   syncReplaceStopped = null;
   btn("同期を始める…").click();
   assert.ok(await waitFor(() => !!radio("replace"), 2000));
@@ -3089,8 +3331,8 @@ tests++;
   await settle();
   btn("置き換えて繋ぐ").click();
   assert.ok(await waitFor(() => syncReplaced === 1 && !!btn("今すぐ同期"), 2000), "置き換えて繋ぐが dbsync_enable_replace を呼んで状態を出さない");
-  assert.match($(".sy-modal .sy-replaced")?.textContent ?? "", /置き換える前の蔵書の写し: pre-replace-20261201-000001\.sqlite（アプリのデータのフォルダの中）/, "済んだ後に写しのファイル名が出ない");
-  assert.doesNotMatch($(".sy-modal").textContent, /\/Users\//, "写しの場所に app_dir を出した");
+  assert.match($(".sy-pane .sy-replaced")?.textContent ?? "", /置き換える前の蔵書の写し: pre-replace-20261201-000001\.sqlite（アプリのデータのフォルダの中）/, "済んだ後に写しのファイル名が出ない");
+  assert.doesNotMatch($(".sy-pane").textContent, /\/Users\//, "写しの場所に app_dir を出した");
   assert.doesNotMatch(confirmText, /写しから戻せます/, "戻す操作が無いのに戻せると書いた");
   assert.equal(syncEnabled, enabled0, "置き換えなのに dbsync_enable を呼んだ");
   // 置き換えた後の最初の取り込みが済まなかった = 状態に理由が出る（今すぐ同期が揃えたら消える）
@@ -3098,7 +3340,7 @@ tests++;
   btn("閉じる").click();
   await settle();
   syncReplaceRun = { outcome: "waiting", reason: "別のプロセスが同期しています", applied: 0, published: 0, log: null, state: "busy" };
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000));
   btn("同期を始める…").click();
   assert.ok(await waitFor(() => !!radio("replace"), 2000));
@@ -3107,13 +3349,13 @@ tests++;
   btn("置き換えて繋ぐ…").click();
   await settle();
   btn("置き換えて繋ぐ").click();
-  assert.ok(await waitFor(() => /最初の取り込みはまだ済んでいません。 別のプロセスが同期しています/.test($(".sy-modal .sy-first")?.textContent ?? ""), 2000), "最初の取り込みが済まなかった理由が状態に出ない");
+  assert.ok(await waitFor(() => /最初の取り込みはまだ済んでいません。 別のプロセスが同期しています/.test($(".sy-pane .sy-first")?.textContent ?? ""), 2000), "最初の取り込みが済まなかった理由が状態に出ない");
   syncReplaceRun = { outcome: "ok", reason: null, applied: 10, published: 0, log: null, state: "ok" };
   // 既定のまま繋ぐ = 合わせる
   syncOn = false;
   btn("閉じる").click();
   await settle();
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000));
   btn("同期を始める…").click();
   assert.ok(await waitFor(() => !!radio("merge"), 2000));
@@ -3125,24 +3367,24 @@ tests++;
   syncReplaceBlock = "synced_before";
   btn("閉じる").click();
   await settle();
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!btn("同期を始める…"), 2000));
   btn("同期を始める…").click();
   assert.ok(await waitFor(() => !!radio("replace"), 2000));
   assert.equal(radio("replace").disabled, true, "選べない DB で置き換えを選べる");
-  assert.match($(".sy-modal .sy-why")?.textContent ?? "", /一度同期しているため、置き換えられません/, "選べない理由が出ない");
-  assert.doesNotMatch($(".sy-modal").textContent, /「置き換えて繋ぐ」が向いています/, "選べないのに置き換えを勧めた");
-  assert.match($(".sy-modal").textContent, /同じ文献が両方にあります（1 組）/, "選べないときに組の数の事実が出ない");
+  assert.match($(".sy-pane .sy-why")?.textContent ?? "", /一度同期しているため、置き換えられません/, "選べない理由が出ない");
+  assert.doesNotMatch($(".sy-pane").textContent, /「置き換えて繋ぐ」が向いています/, "選べないのに置き換えを勧めた");
+  assert.match($(".sy-pane").textContent, /同じ文献が両方にあります（1 組）/, "選べないときに組の数の事実が出ない");
   syncReplaceBlock = "no_other_mac";
   esc();
   await settle();
   btn("同期を始める…").click();
-  assert.ok(await waitFor(() => /置き場に他の Mac の蔵書が無いため/.test($(".sy-modal .sy-why")?.textContent ?? ""), 2000), "他の Mac が無い理由が出ない");
+  assert.ok(await waitFor(() => /OpenCarrel フォルダに他の Mac の蔵書が無いため/.test($(".sy-pane .sy-why")?.textContent ?? ""), 2000), "他の Mac が無い理由が出ない");
   syncReplaceBlock = "remote_unknown";
   esc();
   await settle();
   btn("同期を始める…").click();
-  assert.ok(await waitFor(() => /置き場の蔵書の件数を確かめられない（または 0 件の）ため/.test($(".sy-modal .sy-why")?.textContent ?? ""), 2000), "相手を数えられない理由が出ない");
+  assert.ok(await waitFor(() => /OpenCarrel フォルダの蔵書の件数を確かめられない（または 0 件の）ため/.test($(".sy-pane .sy-why")?.textContent ?? ""), 2000), "相手を数えられない理由が出ない");
   assert.equal(radio("replace").disabled, true, "相手を数えられないのに置き換えを選べる");
   syncReplaceBlock = null;
   syncOn = false;
@@ -3152,12 +3394,12 @@ tests++;
   tests++;
 }
 
-// 同期の窓の 3 つの一覧: 件数の横の「見る…」で一覧へ・上書きされた変更を戻す / 片付ける（全部は確かめてから）・戻せない行は理由だけ・
+// 同期・共有タブの 3 つの一覧: 件数の横の「見る…」で一覧へ・上書きされた変更を戻す / 片付ける（全部は確かめてから）・戻せない行は理由だけ・
 // 長い値は畳む・重複の候補を片方ゴミ箱へ・題名で一覧の文献を開く・止まった物は理由つき（見るだけ）・Esc と「戻る」で状態へ戻り
 // 開いたボタンへ焦点が戻る・Tab は窓の中に留まる
 {
-  const btn = (txt, root = ".sy-modal") => [...document.querySelectorAll(`${root} button`)].find((b) => b.textContent.trim() === txt);
-  const openBtn = (k) => $(`.sy-modal button[data-list="${k}"]`);
+  const btn = (txt, root = ".sy-pane") => [...document.querySelectorAll(`${root} button`)].find((b) => b.textContent.trim() === txt);
+  const openBtn = (k) => $(`.sy-pane button[data-list="${k}"]`);
   /** 「戻る」（前の操作が終わって押せるようになってから） */
   const back = async () => {
     assert.ok(await waitFor(() => btn("← 戻る") && !btn("← 戻る").disabled, 2000), "「戻る」が押せない");
@@ -3167,15 +3409,15 @@ tests++;
   syncCarrel = "Dropbox/OpenCarrel";
   syncConflicts = conflictRows();
   syncDups = dupGroups();
-  emit("dbsync-open");
+  S.openSync();
   assert.ok(await waitFor(() => !!openBtn("conflicts") && !!openBtn("dups") && !!openBtn("stopped"), 2000), "件数の横に「見る…」が出ない");
-  assert.match($(".sy-modal").textContent, /重複の候補\s*1/, "状態に重複の候補の件数が無い");
+  assert.match($(".sy-pane").textContent, /重複の候補\s*1/, "状態に重複の候補の件数が無い");
   // 上書きされた変更
   openBtn("conflicts").focus();
   openBtn("conflicts").click();
-  assert.ok(await waitFor(() => $(".sy-modal .sy-row") !== null && document.querySelectorAll(".sy-modal .sy-row").length === 4, 2000), "上書きされた変更の一覧が出ない");
-  assert.ok(await waitFor(() => $(".sy-modal .sy-lists").contains(document.activeElement), 2000), "一覧を開いたら焦点が一覧に入らない");
-  const rows = [...document.querySelectorAll(".sy-modal .sy-row")];
+  assert.ok(await waitFor(() => $(".sy-pane .sy-row") !== null && document.querySelectorAll(".sy-pane .sy-row").length === 4, 2000), "上書きされた変更の一覧が出ない");
+  assert.ok(await waitFor(() => $(".sy-pane .sy-lists").contains(document.activeElement), 2000), "一覧を開いたら焦点が一覧に入らない");
+  const rows = [...document.querySelectorAll(".sy-pane .sy-row")];
   assert.match(rows[0].textContent, /文献\s*題名 1\s*· 題名/, "物と項目の名前が出ない");
   assert.match(rows[0].textContent, /上書きされた値\s*負けた題名/);
   assert.match(rows[0].textContent, /今の値\s*題名 1/);
@@ -3194,12 +3436,12 @@ tests++;
   last.focus();
   document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
   await settle();
-  assert.ok($(".sy-modal").contains(document.activeElement), "一覧で Tab が窓の外へ出た");
+  assert.ok($(".ss-modal").contains(document.activeElement), "一覧で Tab が窓の外へ出た");
   // 戻す → core の口を呼ぶ・行が消える
   rows[0].querySelector(".sy-restore").click();
-  assert.ok(await waitFor(() => syncRestored.join() === "1" && document.querySelectorAll(".sy-modal .sy-row").length === 3, 2000), "戻すが dbsync_restore_conflict を呼ばない");
+  assert.ok(await waitFor(() => syncRestored.join() === "1" && document.querySelectorAll(".sy-pane .sy-row").length === 3, 2000), "戻すが dbsync_restore_conflict を呼ばない");
   // 片付ける（1 行）
-  document.querySelectorAll(".sy-modal .sy-row")[1].querySelector(".sy-dismiss").click();
+  document.querySelectorAll(".sy-pane .sy-row")[1].querySelector(".sy-dismiss").click();
   assert.ok(await waitFor(() => JSON.stringify(syncDismissed) === "[[3]]", 2000), "片付けるが行の id で呼ばない");
   // 全部片付ける = 確かめてから（1 行しか残らないと出さない = 行を足して）
   syncConflicts = conflictRows().slice(1);
@@ -3209,43 +3451,43 @@ tests++;
   assert.ok(await waitFor(() => !!btn("全部片付ける…"), 2000), "全部片付けるが出ない");
   btn("全部片付ける…").click();
   await settle();
-  assert.match($(".sy-modal [role=alertdialog]")?.textContent ?? "", /蔵書の今の値は変わりません/, "全部片付けるの確かめの文が出ない");
+  assert.match($(".sy-pane [role=alertdialog]")?.textContent ?? "", /蔵書の今の値は変わりません/, "全部片付けるの確かめの文が出ない");
   assert.ok(await waitFor(() => document.activeElement === btn("キャンセル"), 2000), "確かめで焦点がキャンセルに無い");
   btn("キャンセル").click();
   await settle();
   assert.equal(syncDismissed.length, 1, "確かめずに全部片付けた");
   btn("全部片付ける…").click();
   await settle();
-  btn("片付ける", ".sy-modal [role=alertdialog]").click();
+  btn("片付ける", ".sy-pane [role=alertdialog]").click();
   assert.ok(await waitFor(() => syncDismissed.length === 2 && syncDismissed[1] === null, 2000), "全部片付けるが ids = null で呼ばない");
   // Esc で状態へ戻り、開いたボタンへ焦点が戻る（窓は閉じない）
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await settle();
-  assert.equal(S.app.modal, "sync", "一覧の Esc で窓を閉じた");
+  assert.equal(S.app.modal, "storage", "一覧の Esc で窓を閉じた");
   assert.ok(await waitFor(() => document.activeElement === openBtn("conflicts"), 2000), "一覧から戻ったら開いたボタンへ焦点が戻らない");
   // 止まった物（見るだけ）
   openBtn("stopped").click();
-  assert.ok(await waitFor(() => /識別子の衝突で止めた物/.test($(".sy-modal").textContent), 2000), "止まった物の一覧が出ない");
-  const stopText = $(".sy-modal").textContent;
+  assert.ok(await waitFor(() => /識別子の衝突で止めた物/.test($(".sy-pane").textContent), 2000), "止まった物の一覧が出ない");
+  const stopText = $(".sy-pane").textContent;
   for (const want of [/相手の題名.*別の蔵書で作られた同じ識別子の物 \(2 行\)/, /表に書けません: CHECK constraint failed/, /原因が無くなると次の同期で書き直します/, /行を解釈できない\s*\(1\)/, /アプリを新しい版にすると読み直します/])
     assert.match(stopText, want, `止まった物に ${want} が無い`);
-  assert.equal($(".sy-modal .sy-lists .sy-restore, .sy-modal .sy-lists .sy-trash"), null, "止まった物に操作を出した");
+  assert.equal($(".sy-pane .sy-lists .sy-restore, .sy-pane .sy-lists .sy-trash"), null, "止まった物に操作を出した");
   await back();
   assert.ok(await waitFor(() => document.activeElement === openBtn("stopped"), 2000), "「戻る」で開いたボタンへ焦点が戻らない");
   // 重複の候補: 片方をゴミ箱へ（既存のゴミ箱の操作）
   openBtn("dups").click();
-  assert.ok(await waitFor(() => document.querySelectorAll(".sy-modal .sy-item").length === 2, 2000), "重複の候補の一覧が出ない");
-  assert.match($(".sy-modal .sy-group").textContent, /DOI\s*10\.5555\/dup/);
-  assert.match($(".sy-modal .sy-group").textContent, /A ほか · 2020 · 追加した日 2026-01-01 · PDF あり/, "組の行の著者・年・追加した日・PDF の有無が出ない");
-  document.querySelectorAll(".sy-modal .sy-item")[1].querySelector(".sy-trash").click();
-  assert.ok(await waitFor(() => syncTrashed.join() === "K3" && /重複の候補はありません/.test($(".sy-modal").textContent), 2000), "ゴミ箱へが trash_item を呼んで一覧を読み直さない");
+  assert.ok(await waitFor(() => document.querySelectorAll(".sy-pane .sy-item").length === 2, 2000), "重複の候補の一覧が出ない");
+  assert.match($(".sy-pane .sy-group").textContent, /DOI\s*10\.5555\/dup/);
+  assert.match($(".sy-pane .sy-group").textContent, /A ほか · 2020 · 追加した日 2026-01-01 · PDF あり/, "組の行の著者・年・追加した日・PDF の有無が出ない");
+  document.querySelectorAll(".sy-pane .sy-item")[1].querySelector(".sy-trash").click();
+  assert.ok(await waitFor(() => syncTrashed.join() === "K3" && /重複の候補はありません/.test($(".sy-pane").textContent), 2000), "ゴミ箱へが trash_item を呼んで一覧を読み直さない");
   // 題名で一覧の文献を開く（窓を閉じて一覧で選ぶ）
   syncDups = dupGroups();
   await back();
   assert.ok(await waitFor(() => !!openBtn("dups"), 2000));
   openBtn("dups").click();
-  assert.ok(await waitFor(() => document.querySelectorAll(".sy-modal .sy-item").length === 2, 2000));
-  document.querySelector(".sy-modal .sy-item .sy-link").click();
+  assert.ok(await waitFor(() => document.querySelectorAll(".sy-pane .sy-item").length === 2, 2000));
+  document.querySelector(".sy-pane .sy-item .sy-link").click();
   assert.ok(await waitFor(() => S.app.modal === null && S.app.selected === "K1", 2000), "題名で窓を閉じて一覧の文献を選ばない");
   syncOn = false;
   tests++;

@@ -150,6 +150,13 @@ async function check() {
   const BOOK_REF = /参照エディタ|参照を(編集|新規作成)/;
   for (const [k, at] of jaKeys) if ((/論文|アイテム/.test(k) || BOOK_REF.test(k)) && !WORD_KEEP.some(([ok]) => ok(k))) wordLeft.push(`${at} ${JSON.stringify(k)}`);
   for (const o of wordLeft) console.log(`日本語の鍵に「論文」「アイテム」「参照エディタ」等（蔵書の 1 件は「文献」）: ${o}`);
+  // PDF と棚を置くフォルダの画面の呼び名 = 設定は「保存先」・物は「OpenCarrel フォルダ」（英語は storage / OpenCarrel folder）。
+  // 日本語の鍵に「置き場」、英語の値に "storage location" を残さない（技術名の carrel_* やコメントは縛らない）
+  const placeLeft = [
+    ...[...jaKeys].filter(([k]) => k.includes("置き場")).map(([k, at]) => `${at} ${JSON.stringify(k)}`),
+    ...Object.entries(en).filter(([, v]) => /storage location/i.test(v)).map(([k, v]) => `i18n-en.ts ${JSON.stringify(k)} → ${JSON.stringify(v)}`),
+  ];
+  for (const o of placeLeft) console.log(`画面の文に「置き場」/ storage location（保存先・OpenCarrel フォルダと呼ぶ）: ${o}`);
   console.log(`t() の鍵 ${keys.size}(呼び出し ${found.filter((f) => f.kind === "t").length})・types.rs のラベル ${catalog.size}・辞書 ${Object.keys(en).length}・辞書に無い ${missing.length}・t() の外 ${loose.length}・未使用 ${unused.length}`);
-  process.exitCode = missing.length || loose.length || unused.length || old.length || enLeft.length || wordLeft.length ? 1 : 0;
+  process.exitCode = missing.length || loose.length || unused.length || old.length || enLeft.length || wordLeft.length || placeLeft.length ? 1 : 0;
 }

@@ -4,7 +4,10 @@
 //!
 //! - 接続は WAL・busy_timeout 5s。プロセスに 1 つ（`with_index` = `OnceLock<Mutex<Option<Index>>>`・索引パスか root が変われば開き直す）
 //! - 鮮度: meta の最終走査（プロセス間で共有）から 5 秒以上なら stat 走査 → mtime / size の変わったものだけ再解析
-//! - 大きな走査（初回・作り直し・変更 500 件超）は `meta.rebuilding = <pid>:<開始 unix 秒>` を `BEGIN IMMEDIATE` で立ててから行う。
+//! - 変わったページの読み・解析は `READERS` 本の thread で並べる（クラウドの未ダウンロードのファイルは 1 個ごとに待つ）。書込は索引の
+//!   接続 1 本で、走査の順（パス順）に行う = 並べても索引の中身は同じ
+//! - 読む件数が `PROGRESS_MIN` 以上の適用は、このプロセスの進み具合（`progress`）を読むたびに出す（`wiki_status` が待たずに返す）
+//! - 大きな走査（初回 = 索引が空で `PROGRESS_MIN` 件以上・作り直し・変更 500 件超）は `meta.rebuilding = <pid>:<開始 unix 秒>` を `BEGIN IMMEDIATE` で立ててから行う。
 //!   他のプロセスは待たずに「作り直し中（n%）」を返す。10 分を過ぎた旗（落ちたプロセスの物）と自分の pid の旗は引き継ぐ
 //! - 索引が壊れている（SQLITE_CORRUPT / SQLITE_NOTADB = malformed・not a database）と分かったら、ファイルを
 //!   `<名前>.sqlite.corrupt-<unix 秒>`（1 世代だけ）へ退避して作り直す（`with_index`。索引は再生成できるキャッシュ）。
@@ -30,9 +33,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
 /// 表の版。表の形を変えたら上げる（開いたときに作り直す）
@@ -45,6 +48,12 @@ const FLAG_TTL_S: i64 = 600;
 const BIG_SCAN: usize = 500;
 /// 1 トランザクションで書くページ数
 const BATCH: usize = 300;
+/// 読み・解析を並べる thread の数
+const READERS: usize = 8;
+/// 進み具合を出す読みの件数（これ以上の適用はこのプロセスの progress に出す・索引が空ならこれ以上の初回は旗を立てる）
+const PROGRESS_MIN: usize = 50;
+/// 旗を立てた走査が読みの間に meta の progress と heartbeat を書く間隔
+const META_TICK: Duration = Duration::from_secs(1);
 /// 本文を読む上限（これより大きい md / html は本文を解析しない = リンク・tags なし）
 pub const BODY_MAX: i64 = 16 * 1024 * 1024;
 /// 旧の索引のファイル名（app_dir の直下）。以前の置き場 = GUI の起動時の掃除が消す（今の置き場は `index_path`。他は quarantine の名前の控えだけ）
@@ -113,6 +122,36 @@ pub struct Index {
     rules: Rules,
     /// 自分が立てた rebuilding の旗の開始時刻（立てていなければ None）
     flag_start: Option<i64>,
+    /// 読み・解析を並べる thread の数
+    readers: usize,
+    /// 試験用: 1 件の読みの前に通す門（クラウドの冷えたファイルの待ちの代わり）
+    #[cfg(test)]
+    read_gate: Option<std::sync::Arc<ReadGate>>,
+}
+
+/// 試験用: 読みを止めておく門。閉じている間、読み手は open まで待つ（走査が読みの最中であることを時間に依らずに作る）
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReadGate {
+    open: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ReadGate {
+    pub(crate) fn closed() -> std::sync::Arc<ReadGate> {
+        std::sync::Arc::new(ReadGate::default())
+    }
+    pub(crate) fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    fn pass(&self) {
+        let mut g = self.open.lock().unwrap();
+        while !*g {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
 }
 
 /// pages の 1 行
@@ -234,6 +273,38 @@ static PROGRESS: AtomicI32 = AtomicI32::new(-1);
 pub fn progress() -> Option<u32> {
     let p = PROGRESS.load(Ordering::Relaxed);
     (p >= 0).then_some(p as u32)
+}
+
+/// 索引が握られている間、進み具合が出るまで最長 wait だけ待つ（握った直後は走査の stat がまだ済んでいない）。
+/// Some = 握られていて進み具合がある。None = 握られていない・待っても進み具合が出ない（短い処理 = 呼び手は今どおり索引を待つ）
+pub fn busy_progress(wait: Duration) -> Option<u32> {
+    let until = Instant::now() + wait;
+    loop {
+        if !busy() {
+            return None;
+        }
+        if let Some(p) = progress() {
+            return Some(p);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 旗を立てずに進み具合を出す適用の間だけ PROGRESS を 0 にし、drop で -1 に戻す（旗を立てた走査は drop_flag が戻す）
+struct ShowProgress;
+impl ShowProgress {
+    fn start() -> ShowProgress {
+        PROGRESS.store(0, Ordering::Relaxed);
+        ShowProgress
+    }
+}
+impl Drop for ShowProgress {
+    fn drop(&mut self) {
+        PROGRESS.store(-1, Ordering::Relaxed);
+    }
 }
 
 static GLOBAL: OnceLock<Mutex<Option<Index>>> = OnceLock::new();
@@ -423,7 +494,7 @@ impl Index {
             Ok(())
         })?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let ix = Index { conn, path: index_path.to_path_buf(), root: root.to_path_buf(), rules: at.rules.clone(), flag_start: None };
+        let ix = Index { conn, path: index_path.to_path_buf(), root: root.to_path_buf(), rules: at.rules.clone(), flag_start: None, readers: READERS, #[cfg(test)] read_gate: None };
         let root_s = root.to_string_lossy().to_string();
         let mut dropped = false;
         if ix.needs_setup(&root_s)? {
@@ -490,6 +561,11 @@ impl Index {
         &self.conn
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_read_gate(&mut self, g: Option<std::sync::Arc<ReadGate>>) {
+        self.read_gate = g;
+    }
+
     pub fn meta(&self, k: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional()?)
     }
@@ -544,7 +620,9 @@ impl Index {
         // 大きな走査の判定から、読めなかったページの再試行分を除く（読めないページが何百件も続く = Drive がオフライン等の間、
         // 毎回の走査が旗を取りに行って他のプロセスの wiki_* が「作り直し中」になるのを防ぐ）
         let retries = changed.iter().filter(|e| known.get(&e.rel).is_some_and(|&(m, _)| m == READ_ERROR_MTIME)).count();
-        let big = held || changed.len() - retries > BIG_SCAN;
+        // 索引が空のときの多い件数 = 初回の索引づくり（クラウドの冷えたワークスペースでは分の単位）= 旗を立てて進み具合を出す
+        let first = known.is_empty() && changed.len() >= PROGRESS_MIN;
+        let big = held || first || changed.len() - retries > BIG_SCAN;
         if big && !held && !self.take_flag()? {
             return Ok(Fresh::Rebuilding(self.foreign_flag()?.unwrap_or(0)));
         }
@@ -620,15 +698,19 @@ impl Index {
             return Ok(0);
         }
         let only: Vec<String> = changed.iter().map(|e| e.rel.clone()).collect();
+        let total = changed.len().max(1);
+        // 旗を立てた走査は take_flag が PROGRESS を出している。旗なしでも読む件数が多ければ出す（適用が終われば戻す）
+        let _shown = (!report && changed.len() >= PROGRESS_MIN).then(ShowProgress::start);
+        let shown = report || _shown.is_some();
         if !report && changed.len() <= BATCH {
             // 小さな適用は書込と解決を 1 つの tx で行う = 差分解決の前提（前の links 表が全解決と同じ）を崩さない:
             // 途中で止まっても（kill・解決の BUSY）pages と links が割れず、別のプロセスの書込とも混ざらない（同じスナップショットで読む）。
             // 増減の有無は tx の中で実際の行から決める（呼び手の known は別のプロセスの書込の前の物でありうる）
-            let parsed: Vec<(&Entry, PageData)> = changed.iter().map(|e| (*e, read_page(&self.root, e))).collect();
-            let read_errors = parsed.iter().filter(|(_, d)| d.read_error).count();
+            let parsed = self.read_chunk(changed, 0, total, shown)?;
+            let read_errors = parsed.iter().filter(|d| d.read_error).count();
             let tx = wtx(&self.conn)?;
             let mut grew = set_changed;
-            for (e, d) in &parsed {
+            for (e, d) in changed.iter().zip(&parsed) {
                 grew |= !write_page(&tx, e, d)?;
             }
             for p in removed {
@@ -646,18 +728,17 @@ impl Index {
         }
         // 大きな適用（大きな走査・作り直し・BATCH 件を超える refresh_paths）は区切って書き（書込のロックを短く）、最後に全部を解決し直す
         // （解析に比べて解決の手間は小さい・区切りの途中で止まった回の残りもここで直る）
-        let total = changed.len().max(1);
         let mut read_errors = 0;
         for (n, chunk) in changed.chunks(BATCH).enumerate() {
             // 読み・解析はトランザクションの外（書込のロックを短く）
-            let parsed: Vec<(&Entry, PageData)> = chunk.iter().map(|e| (*e, read_page(&self.root, e))).collect();
-            read_errors += parsed.iter().filter(|(_, d)| d.read_error).count();
+            let parsed = self.read_chunk(chunk, n * BATCH, total, shown)?;
+            read_errors += parsed.iter().filter(|d| d.read_error).count();
             let tx = wtx(&self.conn)?;
-            for (e, d) in &parsed {
+            for (e, d) in chunk.iter().zip(&parsed) {
                 write_page(&tx, e, d)?;
             }
             if report {
-                let pct = (((n * BATCH + chunk.len()) * 100) / total).min(99) as u32;
+                let pct = progress_pct(n * BATCH + chunk.len(), total);
                 set_meta(&tx, "progress", &pct.to_string())?;
                 if let Some(start) = self.flag_start {
                     set_meta(&tx, "rebuilding", &flag_value(start))?; // heartbeat
@@ -673,6 +754,46 @@ impl Index {
         resolve_links(&tx, &self.root, None)?;
         tx.commit()?;
         Ok(read_errors)
+    }
+
+    /// chunk を並べて読み・解析する（戻りは chunk と同じ順）。shown なら 1 件読むごとに PROGRESS を進め（done = この chunk より前に
+    /// 読み終えた件数・total = 適用の全件）、旗を立てていれば META_TICK ごとに meta の progress と heartbeat も書く（他のプロセスの
+    /// 「作り直し中（n%）」と旗の寿命 = 冷えたファイルの読みは 1 chunk で分の単位になりうる）
+    fn read_chunk(&self, chunk: &[&Entry], done: usize, total: usize, shown: bool) -> Result<Vec<PageData>> {
+        let mut last = Instant::now();
+        let mut meta_err = None;
+        let root = self.root.as_path();
+        #[cfg(test)]
+        let gate = self.read_gate.clone();
+        let read = |e: &Entry| {
+            #[cfg(test)]
+            if let Some(g) = &gate {
+                g.pass();
+            }
+            read_page(root, e)
+        };
+        let parsed = read_pages(chunk, self.readers, read, |k| {
+            if !shown {
+                return;
+            }
+            let pct = progress_pct(done + k, total);
+            PROGRESS.store(pct as i32, Ordering::Relaxed);
+            if let Some(start) = self.flag_start.filter(|_| meta_err.is_none() && last.elapsed() >= META_TICK) {
+                last = Instant::now();
+                let w = (|| -> Result<()> {
+                    let tx = wtx(&self.conn)?;
+                    set_meta(&tx, "progress", &pct.to_string())?;
+                    set_meta(&tx, "rebuilding", &flag_value(start))?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                meta_err = w.err();
+            }
+        });
+        match meta_err {
+            Some(e) => Err(e),
+            None => Ok(parsed),
+        }
     }
 
     /// 指定のパスだけ取り込み直す（GUI のファイル監視・書込の後）。絶対パス（vault の中）か vault 相対。
@@ -1114,6 +1235,10 @@ pub struct PageData {
     pub sha256: Option<String>,
     /// 本文を読めなかった（権限・File Provider の一時的な失敗等）。mtime を READ_ERROR_MTIME で書いて次の走査で再試行する
     pub read_error: bool,
+    /// 題名（frontmatter / 見出しが無ければ `default_title`）
+    pub title: String,
+    /// 全文検索に入れる (題名, 本文) の `model::cjk_spaced`（本文のある md / html だけ）
+    pub fts: Option<(String, String)>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1132,13 +1257,65 @@ pub fn parse_bytes(kind: Kind, bytes: &[u8]) -> Parsed {
 
 fn read_page(root: &Path, e: &Entry) -> PageData {
     let kind = Kind::of(&e.rel);
-    if !kind.has_body() || e.size > BODY_MAX {
-        return PageData { kind, parsed: Parsed::default(), sha256: None, read_error: false };
+    let (parsed, sha256, read_error) = if !kind.has_body() || e.size > BODY_MAX {
+        (Parsed::default(), None, false)
+    } else {
+        match std::fs::read(root.join(&e.rel)) {
+            Ok(bytes) => (parse_bytes(kind, &bytes), Some(sha256_hex(&bytes)), false),
+            Err(_) => (Parsed::default(), None, true),
+        }
+    };
+    let title = parsed.title.clone().unwrap_or_else(|| default_title(&e.rel, kind));
+    let fts = kind.has_body().then(|| (crate::model::cjk_spaced(&title), crate::model::cjk_spaced(&parsed.text)));
+    PageData { kind, parsed, sha256, read_error, title, fts }
+}
+
+/// 進み具合の % （書き終えるまでは 99 で止める）
+fn progress_pct(done: usize, total: usize) -> u32 {
+    ((done * 100) / total.max(1)).min(99) as u32
+}
+
+/// entries を readers 本の thread で read に通す（戻りは entries と同じ順 = 並べても書く順と中身は変わらない）。
+/// tick(読み終えた件数) は呼び手の thread で 1 件ごとに呼ぶ。readers が 1 以下か 1 件だけなら呼び手の thread で順に読む
+fn read_pages<T: Send>(
+    entries: &[&Entry],
+    readers: usize,
+    read: impl Fn(&Entry) -> T + Sync,
+    mut tick: impl FnMut(usize),
+) -> Vec<T> {
+    let n = entries.len();
+    let readers = readers.min(n);
+    if readers <= 1 {
+        return entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let d = read(e);
+                tick(i + 1);
+                d
+            })
+            .collect();
     }
-    match std::fs::read(root.join(&e.rel)) {
-        Ok(bytes) => PageData { kind, sha256: Some(sha256_hex(&bytes)), parsed: parse_bytes(kind, &bytes), read_error: false },
-        Err(_) => PageData { kind, parsed: Parsed::default(), sha256: None, read_error: true },
-    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<T>> = std::iter::repeat_with(|| None).take(n).collect();
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..readers {
+            let (tx, next, read) = (tx.clone(), &next, &read);
+            s.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n || tx.send((i, read(entries[i]))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        for (k, (i, d)) in rx.iter().enumerate() {
+            out[i] = Some(d);
+            tick(k + 1);
+        }
+    });
+    out.into_iter().map(|d| d.expect("どの番号も 1 回ずつ読む")).collect()
 }
 
 /// 題名の既定: md / html は拡張子を除いたファイル名・それ以外はファイル名
@@ -1238,7 +1415,7 @@ fn resolve_delta(tx: &Connection, root: &Path, srcs: &[String], touched: &[Strin
 /// 戻り値 = 書く前に同じパスのページがあったか
 fn write_page(tx: &Connection, e: &Entry, d: &PageData) -> Result<bool> {
     let existed = delete_page(tx, &e.rel)?;
-    let title = d.parsed.title.clone().unwrap_or_else(|| default_title(&e.rel, d.kind));
+    let title = &d.title;
     let norm: String = title.nfc().collect::<String>().to_lowercase();
     let (has_fm, fm_raw) = match &d.parsed.frontmatter {
         Some(f) => (1, f.raw_count() as i64),
@@ -1263,13 +1440,9 @@ fn write_page(tx: &Connection, e: &Entry, d: &PageData) -> Result<bool> {
         fm_raw
     ])?;
     // 全文検索（本文のある md / html だけ。rowid = pages の rowid）
-    if d.kind.has_body() {
+    if let Some((t, b)) = &d.fts {
         let rowid = tx.last_insert_rowid();
-        tx.prepare_cached("INSERT INTO pages_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?.execute(params![
-            rowid,
-            crate::model::cjk_spaced(&title),
-            crate::model::cjk_spaced(&d.parsed.text)
-        ])?;
+        tx.prepare_cached("INSERT INTO pages_fts (rowid, title, body) VALUES (?1, ?2, ?3)")?.execute(params![rowid, t, b])?;
     }
     {
         let mut ins = tx.prepare_cached("INSERT INTO links (src_path, target_raw, kind) VALUES (?1, ?2, ?3)")?;
@@ -1871,6 +2044,238 @@ mod tests {
         assert_eq!(ix.refresh().unwrap(), Fresh::Ok);
         let p = ix.page("old.md").unwrap().unwrap();
         assert_eq!((p.mtime_ns, p.sha256.is_some(), p.tags.clone()), (0, true, vec!["epoch".to_string()]), "再試行で戻る");
+    }
+
+    /// 並べた読み: 戻りは入力と同じ順・tick は 1..=n を 1 回ずつ・読みが重なる（同時に 2 本以上・順に読む時間の 1/2 未満）。
+    /// readers 1 は呼び手の thread で順に読む
+    #[test]
+    fn read_pages_parallel_keeps_order_and_overlaps() {
+        let entries: Vec<Entry> = (0..40).map(|i| Entry { rel: format!("p{i}.md"), mtime_ns: i, size: 1 }).collect();
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let delay = Duration::from_millis(50);
+        let (inflight, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let slow = |e: &Entry| {
+            let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(delay);
+            inflight.fetch_sub(1, Ordering::SeqCst);
+            (e.rel.clone(), std::thread::current().id())
+        };
+        let mut ticks = Vec::new();
+        let t = Instant::now();
+        let par = read_pages(&refs, READERS, slow, |k| ticks.push(k));
+        let par_time = t.elapsed();
+        assert_eq!(par.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), entries.iter().map(|e| e.rel.clone()).collect::<Vec<_>>());
+        assert_eq!(ticks, (1..=40).collect::<Vec<_>>());
+        let threads: HashSet<_> = par.iter().map(|(_, t)| *t).collect();
+        assert!(threads.len() > 1 && !threads.contains(&std::thread::current().id()), "読みは別の thread: {}", threads.len());
+        // 並べた効き目は同時に読んでいた数で見る（時間に依らない）・時間は余裕を大きく（理論 = 順の 1/8・表明は 1/2）
+        assert!(peak.load(Ordering::SeqCst) > 1, "読みが重ならない（同時に 1 本）");
+        let seq_time = delay * 40;
+        assert!(par_time < seq_time / 2, "並べた読みが重ならない: {par_time:?}（順なら {seq_time:?}）");
+        let mut ticks = Vec::new();
+        let seq = read_pages(&refs[..3], 1, |e| (e.rel.clone(), std::thread::current().id()), |k| ticks.push(k));
+        assert!(seq.iter().all(|(_, t)| *t == std::thread::current().id()));
+        assert_eq!(ticks, vec![1, 2, 3]);
+        assert!(read_pages(&[], READERS, |e| e.rel.clone(), |_| unreachable!()).is_empty());
+    }
+
+    type PageDump = Vec<(String, String, String, String, String, String, i64, i64, Option<String>, i64, i64)>;
+    /// 全文検索の索引の中身（ページのパス, 列, 語, 位置）= contentless なので行の文字は読めない → fts5vocab の instance で全部の語を出す
+    type FtsDump = Vec<(String, String, String, i64)>;
+    #[allow(clippy::type_complexity)]
+    fn dump_index(
+        ix: &Index,
+    ) -> (PageDump, Vec<(String, String, String, Option<String>, i64)>, Vec<(String, String)>, Vec<(String, Vec<String>)>, FtsDump) {
+        let pages = {
+            let mut st = ix
+                .conn
+                .prepare(
+                    "SELECT path, kind, title, title_norm, tags_json, items_json, mtime, size, sha256, has_fm, fm_raw FROM pages ORDER BY path",
+                )
+                .unwrap();
+            let rows = st
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
+                })
+                .unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let links = {
+            let mut st = ix
+                .conn
+                .prepare("SELECT src_path, target_raw, kind, target_path, ambiguous FROM links ORDER BY src_path, target_raw, kind")
+                .unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let tags = {
+            let mut st = ix.conn.prepare("SELECT tag, path FROM tags ORDER BY tag, path").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let hits = ["胆道", "alpha", "beta", "page", "腫瘍 造影"]
+            .iter()
+            .map(|q| {
+                let (_, h) = ix.search(&SearchQuery { query: q.to_string(), tags: vec![], limit: 1000 }).unwrap();
+                let mut paths: Vec<String> = h.into_iter().map(|h| h.row.path).collect();
+                paths.sort();
+                (q.to_string(), paths)
+            })
+            .collect();
+        ix.conn.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_vocab USING fts5vocab('main', 'pages_fts', 'instance')").unwrap();
+        let fts = {
+            let mut st = ix
+                .conn
+                .prepare(
+                    "SELECT p.path, v.col, v.term, v.offset FROM temp.fts_vocab v JOIN pages p ON p.rowid = v.doc
+                     ORDER BY p.path, v.col, v.offset, v.term",
+                )
+                .unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        (pages, links, tags, hits, fts)
+    }
+
+    /// 全文検索の行があるページ（行の rowid → pages のパス・パス順）
+    fn fts_paths(ix: &Index) -> Vec<String> {
+        let mut st = ix.conn.prepare("SELECT p.path FROM pages_fts f JOIN pages p ON p.rowid = f.rowid ORDER BY p.path").unwrap();
+        let rows = st.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// 並べて読んだ索引と 1 本で順に読んだ索引が同じ（ページ・リンク・tags・全文検索）。初回（旗・2 chunk）・小さな適用・
+    /// 読めないページ・本文の無い種類・消えたページを通す
+    #[test]
+    fn parallel_index_matches_sequential() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, root, ip) = tmp("parity");
+        let n = BATCH + 20;
+        for i in 0..n {
+            let body = match i % 4 {
+                0 => format!("---\ntitle: 題 {i}\ntags: [alpha, t{}]\nitems: [K{i}]\n---\n胆道の page {i} [[p{}]] [[missing{i}]]\n", i % 7, (i + 1) % n),
+                1 => format!("# Page {i}\n\nbeta 腫瘍の造影 #tag{} [x](p{}.md)\n", i % 5, (i + 3) % n),
+                2 => format!("<html><head><title>H {i}</title></head><body><a href=\"p{}.md\">beta</a> 胆道</body></html>", i % 11),
+                _ => format!("plain alpha {i} [[P{}]]\n", (i * 7) % n),
+            };
+            let ext = if i % 4 == 2 { "html" } else { "md" };
+            put(&root, &format!("d{}/p{i}.{ext}", i % 9), &body);
+        }
+        put(&root, "x/fig.png", "png");
+        put(&root, "x/doc.pdf", "%PDF");
+        let locked = root.join("x/locked.md");
+        put(&root, "x/locked.md", "secret");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _unlock = Unlock(locked.clone());
+        let ip_seq = ip.with_file_name("seq.sqlite");
+        let mut par = Index::open(&Ready::new(&ip, &root, Rules::default())).unwrap();
+        let mut seq = Index::open(&Ready::new(&ip_seq, &root, Rules::default())).unwrap();
+        seq.readers = 1;
+        assert_eq!(par.readers, READERS);
+        assert_eq!(par.refresh().unwrap(), Fresh::Ok);
+        assert_eq!(seq.refresh().unwrap(), Fresh::Ok);
+        let a = dump_index(&par);
+        assert_eq!(a.0.len(), n + 3);
+        assert!(a.0.iter().any(|p| p.0 == "x/locked.md" && p.6 == READ_ERROR_MTIME), "読めないページは印で入る");
+        assert!(a.3.iter().all(|(_, h)| !h.is_empty()), "検索が当たる: {:?}", a.3);
+        // 全文検索の行は本文のある種類（md / html）の全ページに 1 行ずつ = 読めないページも題名だけで入る・png / pdf は入らない
+        let want: Vec<String> = a.0.iter().filter(|p| p.1 == "md" || p.1 == "html").map(|p| p.0.clone()).collect();
+        assert_eq!(fts_paths(&par), want, "全文検索の行");
+        assert!(a.4.iter().any(|f| f.0 == "x/locked.md" && f.1 == "title" && f.2 == "locked"), "読めないページの題名が全文検索に無い");
+        assert!(a.4.iter().any(|f| f.0 == "d0/p0.md" && f.1 == "body" && f.2 == "胆"), "本文の語が全文検索に無い");
+        assert_eq!(a, dump_index(&seq), "初回");
+        assert_eq!(par.meta("rebuilding").unwrap(), None);
+        assert_eq!(progress(), None, "進み具合は戻る");
+        // 小さな適用（旗なし・1 つの tx）: 書き換え・新規・削除
+        for i in (0..n).step_by(37) {
+            put(&root, &format!("d{}/p{i}.md", i % 9), &format!("# 新 {i}\n胆道 [[p{}]]\n", (i + 5) % n));
+        }
+        put(&root, "new/added.md", "alpha [[p1]]");
+        std::fs::remove_file(root.join("d1/p1.md")).unwrap();
+        for ix in [&mut par, &mut seq] {
+            assert_eq!(ix.refresh().unwrap(), Fresh::Ok);
+        }
+        let b = dump_index(&par);
+        assert_ne!(a, b);
+        assert_eq!(b, dump_index(&seq), "差分");
+        // 全部を捨てて作り直しても同じ
+        assert_eq!(par.rebuild().unwrap(), Fresh::Ok);
+        assert_eq!(dump_index(&par), b, "作り直し");
+    }
+
+    /// 冷えた初回（索引が空で PROGRESS_MIN 件以上）は旗を立て、読みの最中に進み具合（このプロセス・meta）を出す。
+    /// 索引があるときの多い適用は旗を立てずにこのプロセスの進み具合だけを出す。読み終えれば消える。
+    /// 読みは門（ReadGate）で止めておく = 「読みの最中」を時間に依らずに作る（負荷の高い CI でも揺れない）
+    #[test]
+    fn cold_first_build_shows_progress() {
+        let (_t, root, ip) = tmp("progress");
+        let n = PROGRESS_MIN + 14;
+        for i in 0..n {
+            put(&root, &format!("p{i}.md"), &format!("# {i}"));
+        }
+        let at = Ready::new(&ip, &root, Rules::default());
+        let peek = Ready::new(&ip, &root, Rules::default());
+        for (round, want_flag) in [(0, true), (1, false)] {
+            if round == 1 {
+                for i in 0..n {
+                    put(&root, &format!("p{i}.md"), &format!("# {i} 改"));
+                }
+                let later = SystemTime::now() + Duration::from_secs(2);
+                for i in 0..n {
+                    std::fs::File::options().write(true).open(root.join(format!("p{i}.md"))).unwrap().set_modified(later).unwrap();
+                }
+            }
+            let gate = ReadGate::closed();
+            let (go_tx, go_rx) = std::sync::mpsc::channel();
+            let (at2, g2) = (at.clone(), gate.clone());
+            let scan = std::thread::spawn(move || {
+                with_index(&at2, |ix| {
+                    ix.read_gate = Some(g2.clone());
+                    go_tx.send(()).unwrap();
+                    let r = ix.refresh();
+                    ix.read_gate = None;
+                    r
+                })
+                .unwrap()
+            });
+            go_rx.recv().unwrap();
+            // 門が閉じている = 走査は読みの途中で止まっている。その間に進み具合が出る（待ちの上限は門を開けない限り終わらない走査への保険）
+            let p = busy_progress(Duration::from_secs(30));
+            assert_eq!(p, Some(0), "round {round}: 読みの最中に進み具合が出る");
+            assert!(!scan.is_finished(), "round {round}: 門を開ける前に走査が終わった");
+            // 他の接続（他のプロセスの代わり）から旗が見える = 初回だけ
+            let flag: Option<String> = Connection::open(&ip)
+                .unwrap()
+                .query_row("SELECT value FROM meta WHERE key = 'rebuilding'", [], |r| r.get(0))
+                .optional()
+                .unwrap();
+            assert_eq!(flag.is_some(), want_flag, "round {round}: 旗 {flag:?}");
+            gate.open();
+            // 進み具合は増えていく（下がらない）
+            let mut last = p.unwrap();
+            while let Some(q) = busy_progress(Duration::ZERO) {
+                assert!(q >= last && q <= 99, "round {round}: {last} → {q}");
+                last = q;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(scan.join().unwrap(), Fresh::Ok);
+            assert_eq!(progress(), None, "round {round}: 終われば消える");
+            let ix_meta = with_index(&peek, |ix| Ok((ix.meta("rebuilding")?, ix.meta("progress")?))).unwrap();
+            assert_eq!(ix_meta, (None, None), "round {round}");
+            assert_eq!(all_paths_of(&peek).len(), n);
+        }
+        // 少ない件数の初回は旗を立てない（Index::open の直後 = 空の索引）
+        let ip2 = ip.with_file_name("small.sqlite");
+        let small = root.join("small");
+        std::fs::create_dir_all(&small).unwrap();
+        for i in 0..3 {
+            put(&small, &format!("s{i}.md"), "x");
+        }
+        let mut ix = Index::open(&Ready::new(&ip2, &small, Rules::default())).unwrap();
+        assert_eq!(ix.refresh().unwrap(), Fresh::Ok);
+        assert_eq!(ix.flag_start, None);
+        assert_eq!(progress(), None);
     }
 
     /// mtime = epoch 前（1969-12-31）の FileTimes

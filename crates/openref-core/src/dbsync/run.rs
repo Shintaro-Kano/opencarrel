@@ -59,9 +59,11 @@ pub struct RunReport {
     pub known_bad_skipped: usize,
     /// 読んで書いた束の数（1 台の未読を数本ずつ読んで書く）
     pub read_batches: usize,
+    /// 出したと記録している自分のファイルが置き場に無かった（新しい番号の pack で出し直した・`devices/` を書き直した）
+    pub republished: Option<String>,
 }
 
-fn random_hex() -> String {
+pub(super) fn random_hex() -> String {
     let mut b = [0u8; 16];
     let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
     if !ok {
@@ -70,20 +72,31 @@ fn random_hex() -> String {
     files::hex(&b)
 }
 
-struct State {
-    sync_id: Option<String>,
-    incarnation: Option<String>,
-    next_seq: i64,
-    published_seq: i64,
-    pack_seq: i64,
-    pending_pack: i64,
-    dev_written: Option<String>,
-    dev_written_at: Option<String>,
+pub(super) struct State {
+    pub sync_id: Option<String>,
+    pub incarnation: Option<String>,
+    pub next_seq: i64,
+    pub published_seq: i64,
+    pub pack_seq: i64,
+    pub pending_pack: i64,
+    pub dev_written: Option<String>,
+    pub dev_written_at: Option<String>,
+    /// 利用者が選んだ繋ぎ方（読むだけ）
+    pub readonly: bool,
+    /// 書き込みが拒まれて読むだけに落とした理由
+    pub readonly_why: Option<String>,
+    /// 繋いでいる置き場の世代・畳んでいる途中の新しい世代
+    pub epoch: Option<String>,
+    pub epoch_pending: Option<String>,
+    pub device_name: Option<String>,
+    /// 置き場の履歴が別の Mac で畳まれて止まっている（繋ぎ直すまで編集の口を閉じる）
+    pub epoch_moved: bool,
 }
 
-fn load_state(conn: &Connection) -> rusqlite::Result<State> {
+pub(super) fn load_state(conn: &Connection) -> rusqlite::Result<State> {
     conn.query_row(
-        "SELECT sync_id, incarnation, next_seq, published_seq, pack_seq, pending_pack, dev_written, dev_written_at FROM sync_state WHERE id = 1",
+        "SELECT sync_id, incarnation, next_seq, published_seq, pack_seq, pending_pack, dev_written, dev_written_at,
+                readonly, readonly_why, epoch, epoch_pending, device_name, epoch_moved FROM sync_state WHERE id = 1",
         [],
         |r| {
             Ok(State {
@@ -95,6 +108,12 @@ fn load_state(conn: &Connection) -> rusqlite::Result<State> {
                 pending_pack: r.get(5)?,
                 dev_written: r.get(6)?,
                 dev_written_at: r.get(7)?,
+                readonly: r.get::<_, i64>(8)? != 0,
+                readonly_why: r.get(9)?,
+                epoch: r.get(10)?,
+                epoch_pending: r.get(11)?,
+                device_name: r.get(12)?,
+                epoch_moved: r.get::<_, i64>(13)? != 0,
             })
         },
     )
@@ -117,6 +136,76 @@ fn halted() -> CoreError {
 
 fn is_halted(e: &CoreError) -> bool {
     matches!(e, CoreError::BadInput(m) if m == HALTED)
+}
+
+/// 置き場の世代が変わった（別の Mac が履歴を畳んだ）印の文。読みも書きもせずに止まり、利用者が繋ぎ直すまで待つ
+pub const EPOCH_MOVED: &str = "OpenCarrel フォルダの同期の履歴が別の Mac で畳まれました。この Mac を繋ぎ直すと続けられます（この Mac の蔵書はこのフォルダの蔵書に置き換わります）";
+
+pub(super) fn epoch_moved() -> CoreError {
+    CoreError::Conflict(EPOCH_MOVED.into())
+}
+
+pub(super) fn is_epoch_moved(e: &CoreError) -> bool {
+    matches!(e, CoreError::Conflict(m) if m == EPOCH_MOVED)
+}
+
+/// 置き場の履歴が別の Mac で畳まれた = 止まった理由を残し、繋ぎ直すまで蔵書の編集の口を閉じる
+/// （止まっている間の編集は繋ぎ直すと置き場の蔵書に入らない = 黙って溜めない）
+pub(super) fn mark_epoch_moved(db: &Db) -> Result<()> {
+    let tx = db.write_tx()?;
+    tx.execute("UPDATE sync_state SET stopped = ?1, epoch_moved = 1 WHERE id = 1 AND (stopped IS NOT ?1 OR epoch_moved = 0)", [EPOCH_MOVED])?;
+    tx.execute("UPDATE sync_gate SET readonly = 1 WHERE id = 1 AND readonly = 0", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 置き場の世代がこの Mac の物と分かった = 止まった印を消し、口を今の繋ぎ方（`gate_ro`）に戻す
+pub(super) fn clear_epoch_moved(db: &Db, gate_ro: bool) -> Result<()> {
+    let tx = db.write_tx()?;
+    tx.execute(
+        "UPDATE sync_state SET epoch_moved = 0, stopped = CASE WHEN stopped = ?1 THEN NULL ELSE stopped END WHERE id = 1",
+        [EPOCH_MOVED],
+    )?;
+    tx.execute("UPDATE sync_gate SET readonly = ?1 WHERE id = 1", [gate_ro as i64])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 置き場への書き込みを OS が拒んだ（権限・読むだけのファイルシステム）印の文の頭
+const REFUSED_HEAD: &str = "OpenCarrel フォルダの同期のフォルダへの書き込みを拒まれました: ";
+
+/// 書き込みの拒み（権限が無い・読むだけのファイルシステム）か
+pub(super) fn refused_kind(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+}
+
+/// 置き場への書き込みの失敗を包む（拒まれたなら印の文・ほかは I/O の失敗のまま）
+fn cloud_err(e: std::io::Error) -> CoreError {
+    if refused_kind(&e) {
+        CoreError::Conflict(format!("{REFUSED_HEAD}{e}"))
+    } else {
+        e.into()
+    }
+}
+
+/// 書き込みの拒みの印の文から OS の文だけを取り出す（印でなければ文の全体）
+pub(super) fn refused_detail(e: &CoreError) -> &str {
+    match e {
+        CoreError::Conflict(m) => m.strip_prefix(REFUSED_HEAD).unwrap_or(m),
+        _ => "",
+    }
+}
+
+pub(super) fn is_refused(e: &CoreError) -> bool {
+    matches!(e, CoreError::Conflict(m) if m.starts_with(REFUSED_HEAD))
+}
+
+/// 置き場の世代が自分の物のままか（読めない回は確かめない = 回の始めに読めている）
+fn same_epoch(sd: &Path, mine: &Option<String>) -> Result<()> {
+    match files::read_format_full(sd) {
+        Some(f) if f.epoch != *mine => Err(epoch_moved()),
+        _ => Ok(()),
+    }
 }
 
 /// 同期がまだ入か（切なら `halted`）。置き場へ出す前・書きのトランザクションの始めに読み直す
@@ -151,17 +240,17 @@ fn place_guard(db: &Db) -> Result<PlaceGuard> {
 }
 
 /// 手元の鍵の下で、同期がまだ入である事を確かめてから `f`（置き場への rename・消す）をする。切なら `f` をせずに `halted`
-fn gated<T>(db: &Db, f: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
+pub(super) fn gated<T>(db: &Db, f: impl FnOnce() -> std::io::Result<T>) -> Result<T> {
     let _g = place_guard(db)?;
     still_on(&db.conn)?;
-    Ok(f()?)
+    f().map_err(cloud_err)
 }
 
 /// `dest` に置く中身を tmp に書き切って fsync する（鍵の外）。書く直前と fsync の後にも切でない事を見て、切なら書きかけを消して
 /// `halted`（鍵を待たない）。切の COMMIT と書き始めが重なると書きかけは `disable` の後にもできうるが、置かずに消す
 fn staged(db: &Db, tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<PathBuf> {
     still_on(&db.conn)?;
-    let tmp = files::stage(tmp_dir, dest, bytes)?;
+    let tmp = files::stage(tmp_dir, dest, bytes).map_err(cloud_err)?;
     still_on(&db.conn).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -184,7 +273,7 @@ fn put_new(db: &Db, tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<Placed>
 }
 
 /// 置き場の自分だけが書くファイルを置き換える（形は `put_new` と同じ）
-fn put_over(db: &Db, tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn put_over(db: &Db, tmp_dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = staged(db, tmp_dir, dest, bytes)?;
     gated(db, || files::rename_over(&tmp, dest)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -196,7 +285,7 @@ pub(super) fn sync_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
     conn.query_row("SELECT sync_id FROM sync_state WHERE id = 1", [], |r| r.get(0))
 }
 
-fn set_stopped(db: &Db, why: Option<&str>) -> Result<()> {
+pub(super) fn set_stopped(db: &Db, why: Option<&str>) -> Result<()> {
     db.conn.execute("UPDATE sync_state SET stopped = ?1 WHERE id = 1 AND stopped IS NOT ?1", [why])?;
     Ok(())
 }
@@ -204,23 +293,23 @@ fn set_stopped(db: &Db, why: Option<&str>) -> Result<()> {
 /// 置き場の `Library/`（見えなければ理由）
 pub(super) fn library(db: &Db) -> Result<std::result::Result<PathBuf, (String, String)>> {
     let Some(root) = carrel_root::root(db)? else {
-        return Ok(Err(("unset".into(), "置き場が未設定です".into())));
+        return Ok(Err(("unset".into(), "OpenCarrel フォルダが未設定です".into())));
     };
     Ok(match carrel_root::target_for(&root) {
         carrel_root::Target::Library(lib) => Ok(lib),
         // 置き場の理由の文は PDF の保存先の言い方 = 同期の言い方に直す（見えない・Library が無い）。ほかは置き場の文のまま
         carrel_root::Target::Unreachable { root, reason } => {
-            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
+            let label = carrel_root::folder_label(&root);
             let why = if !root.is_dir() {
-                format!("置き場のフォルダ（{name}）が見えません")
+                format!("{label}が見えません")
             } else if !root.join("Library").is_dir() {
-                format!("置き場のフォルダ（{name}）の中に Library が見つかりません")
+                format!("{label}の中に Library が見つかりません")
             } else {
                 reason
             };
             Err(("unreachable".into(), why))
         }
-        carrel_root::Target::Unset => Err(("unset".into(), "置き場が未設定です".into())),
+        carrel_root::Target::Unset => Err(("unset".into(), "OpenCarrel フォルダが未設定です".into())),
     })
 }
 
@@ -270,7 +359,7 @@ fn lock_path(db: &Db) -> Option<PathBuf> {
 }
 
 /// 手元の排他（取れなければ None）
-fn try_lock(db: &Db) -> Result<Option<Option<std::fs::File>>> {
+pub(super) fn try_lock(db: &Db) -> Result<Option<Option<std::fs::File>>> {
     let Some(p) = lock_path(db) else { return Ok(Some(None)) };
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p)?;
     match f.try_lock() {
@@ -285,7 +374,7 @@ fn marker_path(db: &Db) -> Option<PathBuf> {
 }
 
 /// DB の外の印を書く（書けなければ何もしない = 次の回も書けないなら印の照合を飛ばす）
-fn write_marker(db: &Db, id: &str, inc: &str) {
+pub(super) fn write_marker(db: &Db, id: &str, inc: &str) {
     let Some(p) = marker_path(db) else { return };
     let tmp = p.with_extension(format!("{:016x}.tmp", fastrand::u64(..)));
     let ok = std::fs::write(&tmp, json!({ "sync_id": id, "incarnation": inc }).to_string()).and_then(|_| std::fs::rename(&tmp, &p));
@@ -345,7 +434,7 @@ thread_local! {
 
 /// 短い IMMEDIATE。何も変えなかった回（`applying` の上げ下げだけ）は COMMIT せずに戻す
 /// = 何も起きない周期が他の接続の `data_version` を進めない（画面が読み直さない）
-fn in_tx<T>(db: &Db, lock_ms: &mut u64, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+pub(super) fn in_tx<T>(db: &Db, lock_ms: &mut u64, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     if let Some((end, held)) = LAST_TX.with(|c| c.get()) {
         let want = held.min(TX_GAP);
         let since = end.elapsed();
@@ -397,8 +486,10 @@ struct Reader {
     new_bad: Vec<(String, i64, i64, String)>,
     known_bad_hits: usize,
     issues: Vec<(String, String, String)>,
-    /// Mac ごとに、末尾の検査の合わない状態で待っているファイル
+    /// Mac ごとに、末尾の検査の合わない状態・一時的に読めない状態で待っているファイル
     waits: BTreeMap<String, String>,
+    /// 置き場の世代（log と pack の頭の行の世代がこれと違えば読まない）
+    epoch: Option<String>,
 }
 
 fn sig(p: &Path) -> Option<(i64, i64)> {
@@ -413,7 +504,7 @@ fn odd_names(sd: &Path, lib: &Path) -> BTreeMap<String, String> {
     if let Some(names) = files::list(lib) {
         for n in names {
             if n.starts_with("_sync") && n != "_sync" {
-                out.insert("*".into(), format!("置き場に想定外の名前があります（{n}）"));
+                out.insert("*".into(), format!("OpenCarrel フォルダに想定外の名前があります（{n}）"));
             }
         }
     }
@@ -475,6 +566,7 @@ fn find_pack(sd: &Path, d: &str, after: i64, rd: &mut Reader) -> Option<Unit> {
             }
         }
         let why = match files::read_pack(&path) {
+            Got::Ok(h, _) if files::header_epoch(&h) != rd.epoch.as_deref() => "pack の世代が OpenCarrel フォルダの世代と違う".to_string(),
             Got::Ok(h, lines) => {
                 if h.get("device").and_then(|v| v.as_str()) == Some(d) && h.get("pack").and_then(|v| v.as_i64()) == Some(n) {
                     let covers: BTreeMap<String, i64> = h
@@ -488,9 +580,9 @@ fn find_pack(sd: &Path, d: &str, after: i64, rd: &mut Reader) -> Option<Unit> {
             }
             Got::Bad(r) => r,
             Got::Missing => continue,
-            Got::Unreadable(r) => {
-                // 一時的かもしれない = 覚えずに次の回にまた試す
-                rd.issues.push((d.into(), rel, r));
+            Got::Unreadable => {
+                // 一時的かもしれない = 飛ばした行にも残さず、待っているファイルとして次の回にまた試す
+                rd.waits.entry(d.into()).or_insert(rel);
                 continue;
             }
             Got::Incomplete => "pack の末尾の検査が合わない".to_string(),
@@ -533,6 +625,7 @@ fn pull(sd: &Path, d: &str, mut r: i64, hint: Option<i64>, rd: &mut Reader) -> (
         for (n, g) in seqs.iter().zip(got) {
             let rel = format!("log/{d}/{}.jsonl", files::seq_name(*n));
             let bad = match g {
+                Got::Ok(h, _) if files::header_epoch(&h) != rd.epoch.as_deref() => Some("log の世代が OpenCarrel フォルダの世代と違う".to_string()),
                 Got::Ok(h, lines) => {
                     if h.get("device").and_then(|v| v.as_str()) == Some(d) && h.get("seq").and_then(|v| v.as_i64()) == Some(*n) {
                         units.push(Unit { device: d.into(), file: rel, from: r, to: *n, lines, covers: BTreeMap::new() });
@@ -547,9 +640,8 @@ fn pull(sd: &Path, d: &str, mut r: i64, hint: Option<i64>, rd: &mut Reader) -> (
                     stop = true;
                     break;
                 }
-                Got::Unreadable(why) => {
-                    // 開けない・読めない = 次の回にまた試す（pack で越えない）
-                    rd.issues.push((d.into(), rel.clone(), why));
+                Got::Unreadable => {
+                    // 開けない・読めない = 飛ばした行に残さず、待っているファイルとして次の回にまた試す（pack で越えない）
                     rd.waits.insert(d.into(), rel);
                     stop = true;
                     break;
@@ -657,8 +749,18 @@ pub(crate) fn build_pack(conn: &Connection, me: &str, inc: &str, n: i64) -> Resu
     for b in st.query_map([], |r| r.get::<_, String>(0))? {
         lines.push(json!({ "raw": b? }).to_string());
     }
-    let header = json!({ "format": files::FORMAT, "device": me, "pack": n, "inc": inc, "covers": covers, "counts": counts });
+    let mut header = json!({ "format": files::FORMAT, "device": me, "pack": n, "inc": inc, "covers": covers, "counts": counts });
+    with_epoch(&mut header, conn)?;
     Ok(files::gzip(&files::encode(&header, &lines))?)
+}
+
+/// 頭の行に置き場の世代を書く（畳んだことの無い置き場 = 世代が無ければ書かない = 古い形のまま）
+fn with_epoch(header: &mut Value, conn: &Connection) -> rusqlite::Result<()> {
+    let e: Option<String> = conn.query_row("SELECT epoch FROM sync_state WHERE id = 1", [], |r| r.get(0))?;
+    if let (Some(e), Some(o)) = (e, header.as_object_mut()) {
+        o.insert("epoch".into(), Value::String(e));
+    }
+    Ok(())
 }
 
 /// 控えの一貫した姿から pack を作る（読むだけのトランザクション = 書きの鍵を取らない）
@@ -671,7 +773,7 @@ fn build_pack_snapshot(db: &Db, me: &str, inc: &str, n: i64) -> Result<Vec<u8>> 
 }
 
 /// 同じ ID を別の DB が使っていた・DB が巻き戻った → 新しい ID を採る（古い ID は退いた Mac として読むだけ・新しい ID で pack を出す）
-fn rekey(db: &Db, sd: &Path, why: &str, now: i64, lock_ms: &mut u64) -> Result<()> {
+fn rekey(db: &Db, sd: &Path, why: &str, now: i64, lock_ms: &mut u64, readonly: bool) -> Result<()> {
     let (id, inc) = (random_hex(), random_hex());
     let st = in_tx(db, lock_ms, |tx| {
         let st = load_state(tx)?;
@@ -691,15 +793,16 @@ fn rekey(db: &Db, sd: &Path, why: &str, now: i64, lock_ms: &mut u64) -> Result<(
         Ok(st)
     })?;
     write_marker(db, &id, &inc);
-    // 退いた ID の記録に代わりの ID を書く（他の Mac の片付けがこの ID を待たない）。書けなくても続ける・切になったらやめる
-    if let Some(old) = &st.sync_id {
+    // 退いた ID の記録に代わりの ID を書く（他の Mac の片付けがこの ID を待たない）。書けなくても続ける・切になったらやめる。
+    // 読むだけの間は書かない
+    if let (false, Some(old)) = (readonly, &st.sync_id) {
         if let DevRead::Ok(mut d) = files::read_device(sd, old) {
             if d.retired_by.is_none() {
                 d.retired_by = Some(id.clone());
                 d.updated_at = clock::iso(now);
                 if let Ok(body) = serde_json::to_string_pretty(&d) {
                     match put_over(db, &sd.join("tmp").join(&id), &files::device_path(sd, old), body.as_bytes()) {
-                        Err(e) if is_halted(&e) => return Err(e),
+                        Err(e) if is_halted(&e) || is_refused(&e) => return Err(e),
                         _ => {}
                     }
                 }
@@ -721,22 +824,22 @@ fn needs_rekey(db: &Db, sd: &Path, st: &State, odd: &BTreeMap<String, String>) -
     }
     if let DevRead::Ok(d) = files::read_device(sd, id) {
         if d.incarnation != inc {
-            return Some("置き場の記録と DB の世代が違う".into());
+            return Some("OpenCarrel フォルダの記録と DB の世代が違う".into());
         }
         if d.last_seq > st.published_seq {
-            return Some("置き場の記録より DB が古い".into());
+            return Some("OpenCarrel フォルダの記録より DB が古い".into());
         }
     }
     None
 }
 
-enum Pub {
+pub(super) enum Pub {
     Done,
     Collide,
 }
 
 /// 出し残しを出す（番号の順）
-fn publish(db: &Db, sd: &Path, rep: &mut RunReport, lock_ms: &mut u64) -> Result<Pub> {
+pub(super) fn publish(db: &Db, sd: &Path, rep: &mut RunReport, lock_ms: &mut u64) -> Result<Pub> {
     loop {
         let st = load_state(&db.conn)?;
         let (Some(me), Some(inc)) = (st.sync_id.clone(), st.incarnation.clone()) else { return Ok(Pub::Done) };
@@ -750,6 +853,7 @@ fn publish(db: &Db, sd: &Path, rep: &mut RunReport, lock_ms: &mut u64) -> Result
         };
         let tmp = sd.join("tmp").join(&me);
         still_on(&db.conn)?;
+        same_epoch(sd, &st.epoch)?;
         if pack == Some(target) {
             let bytes = build_pack_snapshot(db, &me, &inc, target)?;
             match put_new(db, &tmp, &files::pack_path(sd, &me, target), &bytes)? {
@@ -777,7 +881,8 @@ fn publish(db: &Db, sd: &Path, rep: &mut RunReport, lock_ms: &mut u64) -> Result
                 .prepare("SELECT body FROM sync_out WHERE seq = ?1 ORDER BY line")?
                 .query_map([target], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let header = json!({ "format": files::FORMAT, "device": me, "seq": target, "inc": inc });
+            let mut header = json!({ "format": files::FORMAT, "device": me, "seq": target, "inc": inc });
+            with_epoch(&mut header, &db.conn)?;
             let bytes = files::encode(&header, &lines);
             // 置くのは DB の書きの鍵の外（遅い置き場でも他の接続の書き込みを待たせない）。置いた後・片付ける前に落ちても、
             // 次の回が同じ番号・同じ中身で出し直し「既にあって中身が同じ」= 出し済みになる
@@ -815,13 +920,13 @@ fn seal(conn: &Connection) -> Result<()> {
 }
 
 /// `devices/<自分>.json` を（中身が変わった・1 日経ったときだけ）書く
-fn write_device(db: &Db, sd: &Path, now: i64, lock_ms: &mut u64) -> Result<bool> {
+pub(super) fn write_device(db: &Db, sd: &Path, now: i64, lock_ms: &mut u64) -> Result<bool> {
     let st = load_state(&db.conn)?;
     let (Some(me), Some(inc)) = (st.sync_id.clone(), st.incarnation.clone()) else { return Ok(false) };
     let mut d = Device {
         format: files::FORMAT,
         id: me.clone(),
-        name: format!("Mac {}", me.get(..4).unwrap_or(&me)),
+        name: st.device_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| default_device_name(&me)),
         incarnation: inc,
         last_seq: st.published_seq,
         read: read_map(&db.conn)?,
@@ -835,12 +940,18 @@ fn write_device(db: &Db, sd: &Path, now: i64, lock_ms: &mut u64) -> Result<bool>
         return Ok(false);
     }
     d.updated_at = clock::iso(now);
+    same_epoch(sd, &st.epoch)?;
     put_over(db, &sd.join("tmp").join(&me), &files::device_path(sd, &me), serde_json::to_string_pretty(&d)?.as_bytes())?;
     in_tx(db, lock_ms, |c| {
         c.execute("UPDATE sync_state SET dev_written = ?1, dev_written_at = ?2 WHERE id = 1", params![body, d.updated_at])?;
         Ok(())
     })?;
     Ok(true)
+}
+
+/// 表示名の既定 = `Mac <同期用の ID の頭 4 桁>`（ホスト名・ユーザー名を使わない）
+pub fn default_device_name(id: &str) -> String {
+    format!("Mac {}", id.get(..4).unwrap_or(id))
 }
 
 /// `YYYY-MM-DDTHH:MM:SS(.fff)Z` → ミリ秒（SQLite で読む）
@@ -857,9 +968,27 @@ pub fn run(db: &Db) -> Result<RunReport> {
 pub fn run_with(db: &Db, opts: &Options) -> Result<RunReport> {
     match run_inner(db, opts) {
         Err(e) if is_halted(&e) => Ok(RunReport { state: "off".into(), ..Default::default() }),
+        // 置き場が書き込みを拒んだ = 読むだけに落とす（理由を残す・出し残しは控えに残る = 読み書きに戻すと出す）
+        Err(e) if is_refused(&e) => {
+            let why = super::access::downgrade(db, &e.to_string())?;
+            Ok(RunReport { state: "readonly".into(), reason: Some(why), ..Default::default() })
+        }
+        Err(e) if is_epoch_moved(&e) => {
+            mark_epoch_moved(db)?;
+            Ok(RunReport { state: "stopped".into(), reason: Some(EPOCH_MOVED.into()), ..Default::default() })
+        }
+        // 畳み終える途中で置き場の世代を読めなかった = 届かない回と同じく次の回に任せる
+        Err(e) if super::compact::is_unreadable(&e) => {
+            let why = e.to_string();
+            set_stopped(db, Some(&why))?;
+            Ok(RunReport { state: "unreachable".into(), reason: Some(why), ..Default::default() })
+        }
         r => r,
     }
 }
+
+/// 置き場の形式が新しい版なので読むだけにしている理由の文
+const FORMAT_RO: &str = "OpenCarrel フォルダの同期の形式が新しい版のものなので、読むだけにしています";
 
 fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
     LAST_TX.with(|c| c.set(None));
@@ -879,28 +1008,52 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
         }
     };
     let sd = files::sync_dir(&lib);
-    let readonly = match files::read_format(&sd) {
+    let fmt = match files::read_format_full(&sd) {
         None => {
-            let why = "置き場の _sync/format.json が見えません".to_string();
+            let why = "OpenCarrel フォルダの _sync/format.json が見えません".to_string();
             set_stopped(db, Some(&why))?;
             rep.state = "unreachable".into();
             rep.reason = Some(why);
             return Ok(rep);
         }
-        Some((rmin, _)) if rmin > files::FORMAT => {
-            let why = "置き場の同期の形式が新しい版のものです（アプリを更新してください）".to_string();
+        Some(f) if f.read_min > files::FORMAT => {
+            let why = "OpenCarrel フォルダの同期の形式が新しい版のものです（アプリを更新してください）".to_string();
             set_stopped(db, Some(&why))?;
             rep.state = "stopped".into();
             rep.reason = Some(why);
             return Ok(rep);
         }
-        Some((_, wmin)) => wmin > files::FORMAT,
+        Some(f) => f,
     };
     let Some(_lock) = try_lock(db)? else {
         rep.state = "busy".into();
         rep.reason = Some("別のプロセスが同期しています".into());
         return Ok(rep);
     };
+    // 置き場の世代: 自分が畳んでいる途中の世代なら畳むのを終える。ほかの世代なら読みも書きもせずに止まる（繋ぎ直すまで）
+    {
+        let st = load_state(&db.conn)?;
+        if fmt.epoch != st.epoch {
+            if st.epoch_pending.is_some() && st.epoch_pending == fmt.epoch {
+                super::compact::finish(db, &sd, &lib, fmt.epoch.as_deref().unwrap_or_default(), now, None)?;
+            } else {
+                return Err(epoch_moved());
+            }
+        } else if st.epoch_pending.is_some() {
+            // 置き場の世代は控えのまま = 覚えていた畳む途中の世代は置けていなかった（忘れる）
+            let tx = db.write_tx()?;
+            tx.execute("UPDATE sync_state SET epoch_pending = NULL WHERE id = 1", [])?;
+            tx.commit()?;
+        }
+    }
+    let format_ro = fmt.write_min > files::FORMAT;
+    let chosen = load_state(&db.conn)?;
+    let readonly = format_ro || chosen.readonly;
+    if chosen.epoch_moved {
+        // 置き場の世代はこの Mac の物 = 止まった印は当たっていない（消す）
+        clear_epoch_moved(db, readonly)?;
+    }
+    super::access::sync_gate_readonly(db, readonly)?;
     let odd = odd_names(&sd, &lib);
     if let Some(why) = odd.get("*") {
         set_stopped(db, Some(why))?;
@@ -917,7 +1070,7 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
     // 1. ID の検査 → 2. 出し残し
     let mut lock_ms = 0u64;
     if let Some(why) = needs_rekey(db, &sd, &st, &odd) {
-        rekey(db, &sd, &why, now, &mut lock_ms)?;
+        rekey(db, &sd, &why, now, &mut lock_ms, readonly)?;
         rep.rekeyed = Some(why);
     }
     if !readonly {
@@ -977,7 +1130,7 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
     }
 
     // 3. 読みと書き: Mac ごとに読んで（IMMEDIATE の外）すぐ書く（全部の Mac の分を持たない）
-    let mut rd = Reader::default();
+    let mut rd = Reader { epoch: fmt.epoch.clone(), ..Default::default() };
     {
         let rows: Vec<(String, i64, i64, String)> = db
             .conn
@@ -999,14 +1152,18 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
     }
     known.remove(&me);
     let mut hints: BTreeMap<String, i64> = BTreeMap::new();
+    // 記録が読めないまま待っている Mac（飛ばした行には残さず、いつから読めないかを状態に出す）
+    let mut dev_unreadable: BTreeSet<String> = BTreeSet::new();
     for d in &known {
         match files::read_device(&sd, d) {
             DevRead::Ok(x) => {
                 hints.insert(d.clone(), x.last_seq.clamp(0, MAX_SEQ));
             }
             DevRead::Bad(why) => rd.issues.push((d.clone(), format!("devices/{d}.json"), why)),
-            // 一時的に読めないだけの記録は飛ばした行に残さない（次の回にまた読む）
-            DevRead::Unreadable | DevRead::Missing => {}
+            DevRead::Unreadable => {
+                dev_unreadable.insert(d.clone());
+            }
+            DevRead::Missing => {}
         }
     }
     for d in &known {
@@ -1087,6 +1244,19 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
                 params![d, format!("devices/{d}.json")],
             )?;
         }
+        // 一時的に読めなかった log・pack は飛ばした行に残さない（待っているファイルとして出す）
+        c.execute(
+            "DELETE FROM sync_skipped WHERE line IS NULL AND raw IS NULL AND reason LIKE '読めません: %' AND (file LIKE 'log/%' OR file LIKE 'pack/%')",
+            [],
+        )?;
+        // 記録が読めないまま待っている Mac（いつからを保つ）
+        for d in &known {
+            if dev_unreadable.contains(d) {
+                c.execute("INSERT OR IGNORE INTO sync_devwait (device, since) VALUES (?1, ?2)", params![d, clock::iso(now)])?;
+            } else {
+                c.execute("DELETE FROM sync_devwait WHERE device = ?1", [d])?;
+            }
+        }
         for (p, sz, mt, why) in &rd.new_bad {
             c.execute(
                 "INSERT INTO sync_badfile (path, size, mtime, why) VALUES (?1, ?2, ?3, ?4)
@@ -1116,8 +1286,10 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
         if !readonly {
             seal(c)?;
         }
-        let stopped: Option<String> = if readonly {
-            Some("置き場の同期の形式が新しい版のものなので、読むだけにしています".into())
+        let stopped: Option<String> = if format_ro {
+            Some(FORMAT_RO.into())
+        } else if let Some(w) = chosen.readonly_why.as_ref().filter(|_| chosen.readonly) {
+            Some(w.clone())
         } else if let Some(r) = &rep.rekeyed {
             Some(format!("同期用の ID を採り直しました（{r}）"))
         } else {
@@ -1140,6 +1312,7 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
 
     // 5. 出す・6. pack と片付け（置き場への書きは DB の書きの鍵の外）
     if !readonly {
+        rep.republished = ensure_own_files(db, &sd)?;
         publish_or_rekey(db, &sd, &mut rep, now, &mut lock_ms)?;
         let st = load_state(&db.conn)?;
         if st.published_seq - st.pack_seq >= PACK_EVERY {
@@ -1147,6 +1320,7 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
             rep.packs.push(st.published_seq);
         }
         if !rep.packs.is_empty() || !rep.published.is_empty() {
+            same_epoch(&sd, &st.epoch)?;
             rep.cleaned = cleanup(db, &sd, listed.is_some(), now)?;
         }
         write_device(db, &sd, now, &mut lock_ms)?;
@@ -1157,11 +1331,49 @@ fn run_inner(db: &Db, opts: &Options) -> Result<RunReport> {
     Ok(rep)
 }
 
+/// 出したと記録している自分の物が置き場に在るかを、番号で直に確かめる（readdir に頼らない）: 最新の pack（`pack_seq`）と、
+/// それより後に出した log（`pack_seq` の次から `published_seq` まで = 片付けが消さない範囲・多くて pack を出す間隔の数）と
+/// `devices/<自分>.json`。どれかが無ければ（別の Mac の消す・利用者の手）、pack は新しい番号を採って今の姿で出し直す
+/// （同じ番号は書き換えない = 消えた番号は空いたまま。読む側は次の番号の log が無ければ、そこを覆う pack を読む）。
+/// `devices/` は次の書きで書き直す。呼ぶのは、置き場の世代が自分の物と確かめた読み書きの回だけ
+/// （見えない・読めない回は呼ばない = 見えないことを消えたと見なさない）。無いと言うのは NotFound のときだけ
+fn ensure_own_files(db: &Db, sd: &Path) -> Result<Option<String>> {
+    let st = load_state(&db.conn)?;
+    let Some(me) = st.sync_id.clone() else { return Ok(None) };
+    let gone = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let mut missing: Vec<String> = Vec::new();
+    if st.pending_pack == 0 && st.published_seq > 0 {
+        let lost = if st.pack_seq > 0 && gone(&files::pack_path(sd, &me, st.pack_seq)) {
+            Some(format!("pack {}", st.pack_seq))
+        } else {
+            ((st.pack_seq + 1)..=st.published_seq).find(|n| gone(&files::log_path(sd, &me, *n))).map(|n| format!("log {n}"))
+        };
+        if let Some(l) = lost {
+            let tx = db.write_tx()?;
+            tx.execute("UPDATE sync_state SET pending_pack = next_seq, next_seq = next_seq + 1 WHERE id = 1 AND pending_pack = 0", [])?;
+            tx.commit()?;
+            missing.push(l);
+        }
+    }
+    if st.dev_written.is_some() && gone(&files::device_path(sd, &me)) {
+        let tx = db.write_tx()?;
+        tx.execute("UPDATE sync_state SET dev_written = NULL WHERE id = 1", [])?;
+        tx.commit()?;
+        missing.push("devices".into());
+    }
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let why = format!("出したはずの自分のファイルが OpenCarrel フォルダにありません（{}）。出し直します", missing.join("・"));
+    eprintln!("dbsync: {why}");
+    Ok(Some(why))
+}
+
 /// 出し残しを出す。同じ番号の log が別の中身で置かれていたら ID を採り直して出し直す
 fn publish_or_rekey(db: &Db, sd: &Path, rep: &mut RunReport, now: i64, lock_ms: &mut u64) -> Result<()> {
     if let Pub::Collide = publish(db, sd, rep, lock_ms)? {
         let why = "同じ番号の log が別の中身で置かれていた";
-        rekey(db, sd, why, now, lock_ms)?;
+        rekey(db, sd, why, now, lock_ms, false)?;
         rep.rekeyed = Some(why.into());
         publish(db, sd, rep, lock_ms)?;
     }
@@ -1251,6 +1463,7 @@ fn write_pack(db: &Db, sd: &Path, lock_ms: &mut u64) -> Result<Option<i64>> {
     }
     let dest = files::pack_path(sd, &me, n);
     if !dest.exists() {
+        same_epoch(sd, &st.epoch)?;
         let bytes = build_pack_snapshot(db, &me, &inc, n)?;
         put_new(db, &sd.join("tmp").join(&me), &dest, &bytes)?;
     }
@@ -1313,6 +1526,14 @@ fn cleanup(db: &Db, sd: &Path, listed: bool, now: i64) -> Result<usize> {
 pub fn pack(db: &Db) -> Result<RunReport> {
     match pack_inner(db) {
         Err(e) if is_halted(&e) => Ok(RunReport { state: "off".into(), ..Default::default() }),
+        Err(e) if is_refused(&e) => {
+            let why = super::access::downgrade(db, &e.to_string())?;
+            Ok(RunReport { state: "readonly".into(), reason: Some(why), ..Default::default() })
+        }
+        Err(e) if is_epoch_moved(&e) => {
+            mark_epoch_moved(db)?;
+            Ok(RunReport { state: "stopped".into(), reason: Some(EPOCH_MOVED.into()), ..Default::default() })
+        }
         r => r,
     }
 }
@@ -1332,10 +1553,23 @@ fn pack_inner(db: &Db) -> Result<RunReport> {
         }
     };
     let sd = files::sync_dir(&lib);
+    if super::access::readonly(db)? {
+        rep.state = "readonly".into();
+        rep.reason = Some("読むだけで繋いでいるため、OpenCarrel フォルダに書きません".into());
+        return Ok(rep);
+    }
     let Some(_lock) = try_lock(db)? else {
         rep.state = "busy".into();
         return Ok(rep);
     };
+    let st = load_state(&db.conn)?;
+    // 置き場の世代がこの Mac の覚えた畳む途中の世代 = 別の Mac に畳まれたのではない（畳み終えるのは run）
+    if st.epoch_pending.is_some() && files::read_format_full(&sd).is_some_and(|f| f.epoch == st.epoch_pending) {
+        rep.state = "stopped".into();
+        rep.reason = Some("履歴を畳む途中です（同期を 1 回回すと畳み終えます）".into());
+        return Ok(rep);
+    }
+    same_epoch(&sd, &st.epoch)?;
     let mut lock_ms = 0u64;
     if let Pub::Collide = publish(db, &sd, &mut rep, &mut lock_ms)? {
         rep.state = "stopped".into();
@@ -1484,6 +1718,10 @@ pub struct Preview {
     pub outside_library: Option<i64>,
     /// 置き換えて繋ぐ（この Mac の蔵書を外して置き場の蔵書だけにする）を選べない理由の符号。None = 選べる
     pub replace_block: Option<String>,
+    /// 置き場の世代が、この Mac の控えの世代と違う（別の Mac が履歴を畳んだ）= 合わせて繋ぐ・置き換えて繋ぐは選べず、繋ぎ直す
+    pub rejoin_needed: bool,
+    /// 置き場の同期の蔵書が読める（`_sync/format.json` がある = 読むだけで繋げる）
+    pub format_ok: bool,
 }
 
 /// 手元の添付のうち、実体が `Library/` の外にある物の数
@@ -1499,7 +1737,16 @@ pub fn preview(db: &Db) -> Result<Preview> {
     let mut dups = Vec::new();
     let me = load_state(&db.conn)?.sync_id.unwrap_or_default();
     let Ok(lib) = library(db)? else {
-        return Ok(Preview { local, remote, duplicates: dups, sync_exists: false, outside_library: None, replace_block: Some(super::replace::NO_LIBRARY.into()) });
+        return Ok(Preview {
+            local,
+            remote,
+            duplicates: dups,
+            sync_exists: false,
+            outside_library: None,
+            replace_block: Some(super::replace::NO_LIBRARY.into()),
+            rejoin_needed: false,
+            format_ok: false,
+        });
     };
     let sd = files::sync_dir(&lib);
     let sync_exists = sd.is_dir();
@@ -1561,7 +1808,10 @@ pub fn preview(db: &Db) -> Result<Preview> {
         remote.push(RemoteDevice { id: id.into(), name, pack: header.and(newest), counts, counted });
     }
     let replace_block = super::replace::block(db, &remote)?;
-    Ok(Preview { local, remote, duplicates: dups, sync_exists, outside_library, replace_block })
+    let fmt = files::read_format_full(&sd);
+    let synced: bool = db.conn.query_row("SELECT EXISTS (SELECT 1 FROM sync_obj)", [], |r| r.get(0))?;
+    let rejoin_needed = synced && fmt.as_ref().is_some_and(|f| f.epoch != load_state(&db.conn).map(|s| s.epoch).unwrap_or_default());
+    Ok(Preview { local, remote, duplicates: dups, sync_exists, outside_library, replace_block, rejoin_needed, format_ok: fmt.is_some() })
 }
 
 #[derive(Debug, Serialize)]
@@ -1574,43 +1824,100 @@ pub struct EnableReport {
 /// 同期の前に取る写しの名前の頭
 pub(super) const PRE_SYNC: &str = "pre-sync-";
 
-/// 同期を入にする（置き場が未設定・見えなければ断る・前に DB の写しを取る・今ある物と控えの key を全部 outbox に積む）
+/// 同期を入にする（読み書きで繋ぐ = [`enable_mode`] の `readonly = false`）
 pub fn enable(db: &Db) -> Result<EnableReport> {
+    enable_mode(db, false)
+}
+
+/// 同期を入にする（置き場が未設定・見えなければ断る・前に DB の写しを取る・今ある物と控えの key を全部 outbox に積む）。
+/// `readonly` = 読むだけで繋ぐ（置き場に 1 バイトも書かない・既にある同期の蔵書 = `_sync/format.json` が要る・蔵書の編集の口は閉じる）
+pub fn enable_mode(db: &Db, readonly: bool) -> Result<EnableReport> {
     let lib = match library(db)? {
         Ok(l) => l,
         Err((_, why)) => return Err(CoreError::BadInput(format!("同期を入にできません: {why}"))),
     };
+    check_enable(db, &lib, readonly)?;
     let backup = crate::backup::snapshot(db, PRE_SYNC, 3)?;
-    enable_after_backup(db, lib, backup)
+    enable_after_backup(db, lib, backup, readonly)
 }
 
-/// 写しを取った後の enable（置き換えて繋ぐは写しを先に取って確かめてから蔵書を外し、ここへ来る）
-pub(super) fn enable_after_backup(db: &Db, lib: PathBuf, backup: Option<PathBuf>) -> Result<EnableReport> {
+/// 読むだけで繋ぐには置き場に同期の蔵書が要る・置き場の世代が変わった後に、前の世代の控えを持ったまま繋がない
+/// （写しを取る前・蔵書を外す前に確かめる = 断るときは何も変えない）
+pub(super) fn check_enable(db: &Db, lib: &Path, readonly: bool) -> Result<()> {
+    let sd = files::sync_dir(lib);
+    let fmt = files::read_format_full(&sd);
+    if readonly {
+        match &fmt {
+            None => {
+                return Err(CoreError::BadInput(
+                    "読むだけで繋げません: OpenCarrel フォルダに同期している蔵書（Library/_sync/format.json）が見つかりません（共有したオーナーの Mac で同期を始めてから繋いでください）".into(),
+                ))
+            }
+            Some(f) if f.read_min > files::FORMAT => {
+                return Err(CoreError::BadInput("読むだけで繋げません: OpenCarrel フォルダの同期の形式が新しい版のものです（アプリを更新してください）".into()))
+            }
+            Some(_) => {}
+        }
+    }
+    let st = load_state(&db.conn)?;
+    let synced: bool = db.conn.query_row("SELECT EXISTS (SELECT 1 FROM sync_obj)", [], |r| r.get(0))?;
+    if let Some(f) = &fmt {
+        if synced && f.epoch != st.epoch {
+            return Err(CoreError::BadInput(format!("同期を入にできません: {EPOCH_MOVED}")));
+        }
+    }
+    Ok(())
+}
+
+/// 手元の全部の物（表の行と控えの物）を outbox に積む（enable の印つき = 次の差で、控えと違う値を全部出す）
+pub(super) const OUTBOX_ALL: &str = "INSERT INTO sync_outbox (kind, key, enable)
+   SELECT 'item', key, 1 FROM items
+   UNION ALL SELECT 'collection', key, 1 FROM collections
+   UNION ALL SELECT 'tag', name, 1 FROM tags
+   UNION ALL SELECT 'attachment', key, 1 FROM attachments
+   UNION ALL SELECT 'annotation', key, 1 FROM annotations
+   UNION ALL SELECT 'note', key, 1 FROM notes
+   UNION ALL SELECT 'search', name, 1 FROM saved_searches
+   UNION ALL SELECT kind, key, 1 FROM sync_obj;";
+
+/// 写しを取った後の enable（置き換えて繋ぐ・繋ぎ直すは写しを先に取って確かめてから蔵書を外し、ここへ来る）
+pub(super) fn enable_after_backup(db: &Db, lib: PathBuf, backup: Option<PathBuf>, readonly: bool) -> Result<EnableReport> {
     let sd = files::sync_dir(&lib);
-    for d in ["devices", "log", "pack", "tmp"] {
-        std::fs::create_dir_all(sd.join(d))?;
+    if !readonly {
+        let made = (|| -> std::io::Result<()> {
+            for d in ["devices", "log", "pack", "tmp"] {
+                std::fs::create_dir_all(sd.join(d))?;
+            }
+            if files::read_format(&sd).is_none() {
+                let body = json!({ "format": files::FORMAT, "read_min": files::BASE_FORMAT, "write_min": files::BASE_FORMAT }).to_string();
+                files::place_noreplace(&sd.join("tmp"), &sd.join("format.json"), body.as_bytes())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = made {
+            if refused_kind(&e) {
+                return Err(CoreError::BadInput(format!(
+                    "同期を入にできません: OpenCarrel フォルダの同期のフォルダに書けません（{e}）。共有されたフォルダなら「読むだけ」で繋いでください"
+                )));
+            }
+            return Err(e.into());
+        }
     }
-    if files::read_format(&sd).is_none() {
-        let body = json!({ "format": files::FORMAT, "read_min": files::FORMAT, "write_min": files::FORMAT }).to_string();
-        files::place_noreplace(&sd.join("tmp"), &sd.join("format.json"), body.as_bytes())?;
-    }
+    let fmt = files::read_format_full(&sd)
+        .ok_or_else(|| CoreError::BadInput("同期を入にできません: OpenCarrel フォルダの _sync/format.json が見えません".into()))?;
     let tx = db.write_tx()?;
     let st = load_state(&tx)?;
     let id = st.sync_id.unwrap_or_else(random_hex);
     let inc = st.incarnation.unwrap_or_else(random_hex);
-    tx.execute("UPDATE sync_state SET sync_id = ?1, incarnation = ?2 WHERE id = 1", [&id, &inc])?;
-    tx.execute("UPDATE sync_gate SET enabled = 1, applying = 0 WHERE id = 1", [])?;
-    tx.execute_batch(
-        "INSERT INTO sync_outbox (kind, key, enable)
-           SELECT 'item', key, 1 FROM items
-           UNION ALL SELECT 'collection', key, 1 FROM collections
-           UNION ALL SELECT 'tag', name, 1 FROM tags
-           UNION ALL SELECT 'attachment', key, 1 FROM attachments
-           UNION ALL SELECT 'annotation', key, 1 FROM annotations
-           UNION ALL SELECT 'note', key, 1 FROM notes
-           UNION ALL SELECT 'search', name, 1 FROM saved_searches
-           UNION ALL SELECT kind, key, 1 FROM sync_obj;",
+    tx.execute(
+        "UPDATE sync_state SET sync_id = ?1, incarnation = ?2, readonly = ?3, readonly_why = NULL, epoch = ?4, epoch_pending = NULL, epoch_moved = 0 WHERE id = 1",
+        params![id, inc, readonly as i64, fmt.epoch],
     )?;
+    tx.execute(
+        "UPDATE sync_gate SET enabled = 1, applying = 0, readonly = ?1 WHERE id = 1",
+        [(readonly || fmt.write_min > files::FORMAT) as i64],
+    )?;
+    tx.execute_batch(OUTBOX_ALL)?;
     tx.commit()?;
     write_marker(db, &id, &inc);
     // 下見の失敗で、入にした事を失敗にしない（下見は件数を見せるだけ）
@@ -1621,6 +1928,8 @@ pub(super) fn enable_after_backup(db: &Db, lib: PathBuf, backup: Option<PathBuf>
         sync_exists: true,
         outside_library: None,
         replace_block: Some(super::replace::ENABLED.into()),
+        rejoin_needed: false,
+        format_ok: true,
     });
     Ok(EnableReport { sync_id: id, backup, preview })
 }
@@ -1675,8 +1984,23 @@ pub struct Status {
     pub tag_duplicates: Vec<String>,
     /// 保留の行の出どころ = 時計がずれている Mac（ID → 行の数・いちばん先の時刻）
     pub held_by: BTreeMap<String, (i64, String)>,
-    /// 末尾の検査が合わないまま待っているファイル（Mac・ファイル・いつから）
+    /// 末尾の検査が合わない・一時的に読めないまま待っているファイル（Mac・ファイル・いつから）。読めないままの `devices/<ID>.json` も含む
     pub waiting: Vec<(String, String, String)>,
+    /// 今この蔵書が読むだけか（選んだ・書き込みが拒まれて落とした・置き場の形式が新しい）= 蔵書の編集の口が閉じている
+    pub readonly: bool,
+    /// 利用者が読むだけを選んでいる（書き込みが拒まれて落とした場合も入る）
+    pub readonly_chosen: bool,
+    /// 書き込みが置き場に拒まれて読むだけに落とした理由
+    pub readonly_why: Option<String>,
+    /// 置き場の形式が新しい版なので読むだけ
+    pub readonly_format: bool,
+    /// 置き場の世代が変わった（別の Mac が履歴を畳んだ）= 繋ぎ直すまで止まっている
+    pub epoch_moved: bool,
+    /// この Mac の表示名（置き場の `devices/` に書く名前）と、利用者が付けた名前か
+    pub device_name: String,
+    pub device_name_custom: bool,
+    /// ゴミ箱の文献とフォルダの数（履歴を畳む前に完全に削除する物）
+    pub trash: i64,
 }
 
 /// 状態（置き場に書かない・DB にも書かない）
@@ -1751,11 +2075,31 @@ pub fn status(db: &Db) -> Result<Status> {
         .prepare("SELECT device, file, since FROM sync_wait ORDER BY since")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut waiting = waiting;
+    let devwait: Vec<(String, String)> =
+        conn.prepare("SELECT device, since FROM sync_devwait ORDER BY since")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (d, since) in devwait {
+        waiting.push((d.clone(), format!("devices/{d}.json"), since));
+    }
     let mut groups: BTreeMap<String, usize> = BTreeMap::new();
     for n in conn.prepare("SELECT name FROM tags")?.query_map([], |r| r.get::<_, String>(0))? {
         *groups.entry(wire::tag_key(&n?)).or_default() += 1;
     }
+    let fmt = lib.as_ref().ok().and_then(|l| files::read_format_full(&files::sync_dir(l)));
+    let readonly_format = fmt.as_ref().is_some_and(|f| f.write_min > files::FORMAT);
+    let epoch_moved = en
+        && (st.epoch_moved || fmt.as_ref().is_some_and(|f| f.epoch != st.epoch && !(st.epoch_pending.is_some() && st.epoch_pending == f.epoch)));
+    let gate_ro: bool = conn.query_row("SELECT readonly FROM sync_gate WHERE id = 1", [], |r| r.get::<_, i64>(0))? != 0;
+    let device_name = st.device_name.clone().filter(|n| !n.trim().is_empty());
     Ok(Status {
+        readonly: en && (gate_ro || st.readonly || readonly_format),
+        readonly_chosen: st.readonly,
+        readonly_why: st.readonly_why.clone().filter(|_| st.readonly),
+        readonly_format,
+        epoch_moved,
+        device_name_custom: device_name.is_some(),
+        device_name: device_name.unwrap_or_else(|| st.sync_id.as_deref().map(default_device_name).unwrap_or_default()),
+        trash: cnt("SELECT (SELECT COUNT(*) FROM items WHERE deleted_at IS NOT NULL) + (SELECT COUNT(*) FROM collections WHERE deleted_at IS NOT NULL)")?,
         enabled: en,
         sync_id: st.sync_id,
         library: library_path,

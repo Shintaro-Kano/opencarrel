@@ -709,7 +709,7 @@ mod tests {
         for (p, want) in [
             (dot.as_path(), "隠しフォルダ"),
             (f.home.as_path(), "ホーム"),
-            (f.home.join("app").as_path(), "データの置き場"),
+            (f.home.join("app").as_path(), "OpenCarrel のデータのフォルダと重なります"),
             (f.home.join("nope").as_path(), "見つかりません"),
         ] {
             let e = shelf_open_steps(&f.db, &f.cache, &ctx, p, 1, &allow).unwrap_err();

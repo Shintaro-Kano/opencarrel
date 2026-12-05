@@ -91,6 +91,21 @@ pub fn strip_root(root: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(r)?.strip_prefix('/').map(|s| s.trim_end_matches('/').to_string())
 }
 
+/// `canon` が `<home>/Library/CloudStorage/<会社>/.shortcut-targets-by-id/<項目 ID>/<フォルダ>…`（項目 ID の中の 1 段以上下）なら、
+/// `.shortcut-targets-by-id` の区画の位置（`canon` の Normal の区画の並びでの番号）
+fn shortcut_slot(canon: &Path, home: &Path) -> Option<usize> {
+    let rel = canon.strip_prefix(home).ok()?;
+    let r: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().nfc().collect()).collect();
+    let ok = r.len() >= 6
+        && r[0] == "Library"
+        && r[1] == "CloudStorage"
+        && !r[2].starts_with('.')
+        && r[3] == crate::carrel_root::SHORTCUT_TARGETS
+        && !r[4].starts_with('.');
+    let home_n = home.components().filter(|c| matches!(c, Component::Normal(_))).count();
+    ok.then_some(home_n + 3)
+}
+
 /// check_root の場所の規則（ファイルシステムに触らない・canonical なパスを受ける）。Err = 理由
 fn allowed(canon: &Path, home: &Path, app: Option<&Path>) -> std::result::Result<(), &'static str> {
     let names: Vec<String> = canon
@@ -103,7 +118,10 @@ fn allowed(canon: &Path, home: &Path, app: Option<&Path>) -> std::result::Result
     if names.is_empty() {
         return Err("ディスクの最上位です");
     }
-    if names.iter().any(|n| n.starts_with('.')) {
+    // 隠しフォルダは不可。ただし Google Drive の共有されたフォルダのショートカットの実体
+    // （`~/Library/CloudStorage/<会社>/.shortcut-targets-by-id/<項目 ID>/<フォルダ>…`）の 1 区画だけは通す
+    let shortcut = shortcut_slot(canon, home);
+    if names.iter().enumerate().any(|(i, n)| n.starts_with('.') && Some(i) != shortcut) {
         return Err("`.` で始まるフォルダ（隠しフォルダ）の中です");
     }
     if home.starts_with(canon) {
@@ -111,7 +129,7 @@ fn allowed(canon: &Path, home: &Path, app: Option<&Path>) -> std::result::Result
     }
     if let Some(app) = app {
         if canon.starts_with(app) || app.starts_with(canon) {
-            return Err("OpenCarrel のデータの置き場と重なります");
+            return Err("OpenCarrel のデータのフォルダと重なります");
         }
     }
     if let Ok(rel) = canon.strip_prefix(home) {
@@ -134,7 +152,7 @@ fn allowed(canon: &Path, home: &Path, app: Option<&Path>) -> std::result::Result
                     Err(cloud)
                 }
             }
-            _ => Err("~/Library（アプリの設定・データの置き場）の中です"),
+            _ => Err("~/Library（アプリの設定・データのフォルダ）の中です"),
         };
     }
     // ホームの外: /Volumes/<vol>/<sub…> だけ
@@ -269,7 +287,7 @@ mod tests {
         let app = mk(&h.join("Library/Application Support/OpenRef")).to_path_buf();
         let storage = mk(&app.join("storage")).to_path_buf();
         for r in [&app, &storage, &app.parent().unwrap().to_path_buf(), &h.join("Library")] {
-            assert!(rejected(r, &h, Some(&app)).contains("データの置き場"), "{}", r.display());
+            assert!(rejected(r, &h, Some(&app)).contains("データのフォルダ"), "{}", r.display());
         }
         // ~/Library の中は app_dir の兄弟でも拒否（app_dir が None = in-memory でも既定の置き場を守る）
         let sib = mk(&app.parent().unwrap().join("Other")).to_path_buf();

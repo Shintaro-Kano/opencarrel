@@ -13,8 +13,7 @@
   import FolderModals from "./lib/FolderModals.svelte";
   import ImportModal from "./lib/ImportModal.svelte";
   import MigrationModal from "./lib/MigrationModal.svelte";
-  import CarrelModal from "./lib/CarrelModal.svelte";
-  import SyncModal from "./lib/SyncModal.svelte";
+  import StorageModal from "./lib/StorageModal.svelte";
   import PurgeModal from "./lib/PurgeModal.svelte";
   import StyleModal from "./lib/StyleModal.svelte";
   import LabelBadge from "./lib/LabelBadge.svelte";
@@ -75,6 +74,9 @@
     maybeOpenCarrelFirstRun,
     openTabInMode,
     pollDataVersion,
+    refreshReadonly,
+    refuseReadonly,
+    editBlockText,
     refreshList,
     refreshSidebar,
     reloadDetail,
@@ -209,7 +211,7 @@
       // ⌘N = 「＋ 追加 ▾」を開いて識別子の欄へ焦点（開いた枠が焦点を入れる = AddMenu。開いていれば欄へ焦点を戻すだけ）。
       // PDF ビューアの下（見えない一覧のヘッダー）・Wiki / 本棚（ヘッダーに「＋ 追加」が無い）では開かない。覆い（窓・参照エディタ・
       // 取込 = covered()）の下でも開かない（裏の登録欄へ focus が移り、打った字が裏に入っていた）。キーは常に奪う（メニュー / 既定へ流さない）
-      if (kind === "list" && !covered()) {
+      if (kind === "list" && !covered() && !refuseReadonly()) {
         if (app.newMenu) document.getElementById("quickadd")?.focus();
         else app.newMenu = true;
       }
@@ -325,7 +327,7 @@
         sh.menu = null;
       }
     }).then((fn) => (unlistenMigration = fn));
-    // Settings › Library › 置き場（OpenCarrel フォルダ）…・PDF の保存先 › Google Drive（Rust の "carrel-open"）。起動時は新しい利用者だけ最初の 1 回
+    // Settings › Library › 保存先と同期…（Rust の "carrel-open"）= 保存先と同期の窓を保存先タブで。起動時は新しい利用者だけ最初の 1 回
     let unlistenCarrel: (() => void) | undefined;
     listen("carrel-open", () => {
       if (openCarrel()) {
@@ -333,15 +335,8 @@
         sh.menu = null;
       }
     }).then((fn) => (unlistenCarrel = fn));
-    // Settings › Library › 同期…（Rust の "dbsync-open"）
-    let unlistenSync: (() => void) | undefined;
-    listen("dbsync-open", () => {
-      if (openSync()) {
-        wk.menu = null;
-        sh.menu = null;
-      }
-    }).then((fn) => (unlistenSync = fn));
     void maybeOpenCarrelFirstRun();
+    void refreshReadonly();
     let unlisten: (() => void) | undefined;
     const stopWiki = initWiki();
     const stopRecent = initRecent(); // Note の最近開いたページの記録
@@ -398,7 +393,6 @@
       unlistenMenuToast?.();
       unlistenMigration?.();
       unlistenCarrel?.();
-      unlistenSync?.();
     };
   });
 </script>
@@ -456,7 +450,13 @@
           oninput={onSearchInput}
         />
       </div>
-      <!-- ＋ 追加 ▾（識別子の欄・PDF を取り込む…・手動で作成… を 1 つに。⌘N はここを開いて識別子の欄へ） -->
+      <!-- ＋ 追加 ▾（識別子の欄・PDF を取り込む…・手動で作成… を 1 つに。⌘N はここを開いて識別子の欄へ）。
+           読むだけで繋いでいる間は印（押すと同期の窓）を出し、追加は閉じる（AddMenu が無効になる） -->
+      {#if app.readonly === "epoch"}
+        <button class="ro-badge" onclick={() => openSync()} title={editBlockText("epoch")}>{t("繋ぎ直しが必要")}</button>
+      {:else if app.readonly}
+        <button class="ro-badge" onclick={() => openSync()} title={t("この蔵書は読むだけで繋いでいます。文献の追加・編集・削除はできません（同期・共有タブで読み書きに変えられます）")}>{t("読むだけ")}</button>
+      {/if}
       <AddMenu />
       {/if}
       {#if app.busy}<div class="spinner" title={t("処理中")}></div>{/if}
@@ -537,8 +537,7 @@
   <FolderModals />
   <ImportModal />
   <MigrationModal />
-  <CarrelModal />
-  <SyncModal />
+  <StorageModal />
   <PurgeModal />
   <StyleModal />
   {#if app.editorOpen}<ReferenceEditor />{/if}

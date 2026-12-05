@@ -259,9 +259,12 @@ struct St {
     /// その本を閉じた・その本が手元に揃ったら外す
     held: Option<(String, String)>,
     /// 本（root, id）ごとに、最後に効かせた頼み（開いた・閉じた）の通し番号（画面が付ける）。これ以下の同じ本の頼みは後から届いた古い頼み
-    /// = 状態を変えない。比べるのは同じ本の頼みだけ（別の本の新しい頼みは捨てない）。閉じても消さない（閉じた後に届いた古い open を捨てる）
+    /// = 状態を変えない。ここで比べるのは同じ本の頼みだけ（本をまたぐのは前面の頼みの front_seq）。閉じても消さない（閉じた後に届いた古い open を捨てる）
     /// = 画面のプロセスの間に触れた本の数だけ残る
     seqs: HashMap<(String, String), u64>,
+    /// 最後に効かせた前面の頼み（front: true）の通し番号（本をまたぐ）。前面は 1 つ = これより古い前面の頼みは、別の本の物でも
+    /// 後から届いた古い頼み（素早い切替で stat が遅れた）= 新しい前面の本を押しのけない
+    front_seq: u64,
 }
 
 impl St {
@@ -341,13 +344,19 @@ impl Hydrator {
 
     /// `open_book` に画面の付けた通し番号を添えた版（GUI の shelf_pull_book）。画面は頼みを待たずに続けて送り、各々は別のスレッドで
     /// stat してからロックを取る = 後の頼みが先に効きうる。同じ本に最後に効かせた番号（開いた・閉じた）以下の頼みは状態（棚を待たせる印・
-    /// 取り寄せる本）を変えず、本の今の状態だけ返す。None = 番号なし（いつも効かせる）
+    /// 取り寄せる本）を変えず、本の今の状態だけ返す。前面の頼みは本をまたいでも比べる（前面の本は 1 冊 = 後に前面になった本の頼みより
+    /// 古い前面の頼みは、別の本の物でも状態を変えない）。None = 番号なし（いつも効かせる）
     pub fn open_book_seq(&self, root: &str, id: &str, path: &Path, start: bool, front: bool, seq: Option<u64>) -> io::Result<Probe> {
         let p = self.0.fs.probe(path)?;
         let mut st = self.st();
         if let Some(n) = seq {
-            if st.stale(root, id, n) {
+            // 同じ本の番号は古くても記録する（stale の中）= 本ごとの順と前面の順の両方で古ければ捨てる
+            let stale = st.stale(root, id, n);
+            if stale || (front && n < st.front_seq) {
                 return Ok(p);
+            }
+            if front {
+                st.front_seq = n;
             }
         }
         // 棚の取り寄せを待たせる印（held）は「前面で開いている未ダウンロードの本」1 冊だけ: 最初のページの区間を棚の順読みの後ろに並べない。
@@ -1304,6 +1313,57 @@ mod tests {
             (Some(ShelfState::Waiting), Some("b"), Some("b")),
             "前面になった別の本 B の頼みが、A の新しい番号で古いとして捨てられた"
         );
+    }
+
+    /// 前面の頼みは本をまたいで順に効かせる: 本 A を取り寄せ中に B へ切り替え（B の前面の頼み = 番号 3 の stat が遅れる）、すぐ A へ戻した
+    /// （A の前面の頼み = 番号 4 が先に効く）後に B の古い頼みが届いても、後ろへ回った B を取り寄せない（A を取り寄せ続ける）。
+    /// 手元にある本 D へ戻した場合も同じ = D の頼み（取り寄せを止める）の後に届いた B の古い頼みで B を取り寄せ始めない
+    #[test]
+    fn stale_front_request_of_another_book_does_not_take_over() {
+        for back_to_local in [false, true] {
+            let fs = FakeFs::new();
+            let (h, ev) = hyd(&fs);
+            let h = Arc::new(h);
+            let a = fs.add("/c/a.pdf", 2 * CHUNK as u64, true);
+            let b = fs.add("/c/b.pdf", 2 * CHUNK as u64, true);
+            let d = fs.add("/c/d.pdf", 2 * CHUNK as u64, false);
+            fs.set_gate(false); // 読みは進ませない（どの本を取り寄せているかだけを見る）
+            h.open_book_seq("/c", "a", &a, true, true, Some(1)).unwrap();
+            assert_eq!(h.current_book(), Some(("/c".into(), "a".into())));
+            // A → B: A は後ろへ（番号 2）・B は前面（番号 3 = stat が遅れる）
+            h.open_book_seq("/c", "a", &a, false, false, Some(2)).unwrap();
+            fs.probe_waiting.store(false, Ordering::SeqCst);
+            *fs.probe_hold.lock().unwrap() = Some((b.clone(), false));
+            let (h2, b2) = (h.clone(), b.clone());
+            let t = std::thread::spawn(move || {
+                h2.open_book_seq("/c", "b", &b2, true, true, Some(3)).unwrap();
+            });
+            until("B の頼みが stat で待つ", || fs.probe_waiting.load(Ordering::SeqCst));
+            // B → A（または手元の本 D）: 前面の頼み（番号 4）が先に効く
+            if back_to_local {
+                h.open_book_seq("/c", "d", &d, true, true, Some(4)).unwrap();
+                assert_eq!(h.current_book(), None, "手元の本を開いたら前の本の取り寄せを止める");
+            } else {
+                h.open_book_seq("/c", "a", &a, true, true, Some(4)).unwrap();
+            }
+            *fs.probe_hold.lock().unwrap() = Some((b.clone(), true));
+            fs.probe_cv.notify_all();
+            t.join().unwrap();
+            // B が後ろへ回った頼み（番号 5）
+            h.open_book_seq("/c", "b", &b, false, false, Some(5)).unwrap();
+            let (book, held) = (h.current_book(), h.st().held.clone());
+            let pulled_b = ev.lock().unwrap().iter().any(|e| matches!(e, Event::Book { id, state: BookState::Pulling, .. } if id == "b"));
+            fs.set_gate(true);
+            for id in ["a", "b", "d"] {
+                h.close_book("/c", id);
+            }
+            until("スレッドが抜ける", || h.threads() == 0);
+            let want = if back_to_local { None } else { Some(("/c".to_string(), "a".to_string())) };
+            assert_eq!(book, want, "local={back_to_local}: 後から届いた B の古い前面の頼みで、後ろの B を取り寄せた");
+            assert_eq!(held, want, "local={back_to_local}: 棚を待たせる印");
+            assert!(!pulled_b, "local={back_to_local}: B の取り寄せを始めた");
+            assert!(!fs.log.lock().unwrap().contains(&b), "local={back_to_local}: B を読んだ");
+        }
     }
 
     /// 閉じた後に届いた古い open（stat で止まっていた）で、閉じた本が棚を待たせる印を立てない: close は stat しない = 先にロックを取りうる
