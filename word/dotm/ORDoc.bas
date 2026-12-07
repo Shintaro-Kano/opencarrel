@@ -9,15 +9,15 @@ Option Explicit
 
 Public Const OR_PREFIX As String = "refract-"
 Public Const OR_CITE As String = "refract-cite-"
-Public Const OR_PENDING As String = "refract-pending-"
-Public Const OR_BIB As String = "refract-bib"
-Public Const OR_HEAD As String = "refract-bib-heading"
+Private Const OR_PENDING As String = "refract-pending-"
+Private Const OR_BIB As String = "refract-bib"
+Private Const OR_HEAD As String = "refract-bib-heading"
 Public Const OR_S_STYLE As String = "refract-style"
 Public Const OR_S_DOI As String = "refract-doi-always"
-Public Const OR_S_FONT_NAME As String = "refract-font-name"
-Public Const OR_S_FONT_SIZE As String = "refract-font-size"
-Public Const OR_DEFAULT_FONT As String = "Century"
-Public Const OR_DEFAULT_SIZE As Double = 10.5
+Private Const OR_S_FONT_NAME As String = "refract-font-name"
+Private Const OR_S_FONT_SIZE As String = "refract-font-size"
+Private Const OR_DEFAULT_FONT As String = "Century"
+Private Const OR_DEFAULT_SIZE As Double = 10.5
 ' Document Variable は 1 個 65,000 文字まで（66,000 で 5854）→ 超える payload は <tag>#2, #3 … に続ける
 Private Const CHUNK As Long = 60000
 
@@ -32,7 +32,7 @@ Public Function Placeholder() As String
     Placeholder = "[…]"
 End Function
 
-Public Function NestedMsg() As String
+Private Function NestedMsg() As String
     NestedMsg = "引用の中に別の引用が入っています（入れ子）。中の引用を削除し、Add/Edit で付け直してから Update してください。"
 End Function
 
@@ -73,7 +73,7 @@ Public Function VarGet(ByVal doc As Document, ByVal name As String) As String
     VarGet = v
 End Function
 
-Public Function VarExists(ByVal doc As Document, ByVal name As String) As Boolean
+Private Function VarExists(ByVal doc As Document, ByVal name As String) As Boolean
     Dim v As String
     On Error Resume Next
     v = doc.Variables(name).Value
@@ -81,7 +81,7 @@ Public Function VarExists(ByVal doc As Document, ByVal name As String) As Boolea
     Err.Clear
 End Function
 
-Public Sub VarDel(ByVal doc As Document, ByVal name As String)
+Private Sub VarDel(ByVal doc As Document, ByVal name As String)
     On Error Resume Next
     doc.Variables(name).Delete
     Err.Clear
@@ -96,6 +96,11 @@ Public Function PayloadGet(ByVal doc As Document, ByVal tag As String) As String
     Dim s As String, part As String, i As Long
     s = VarGet(doc, tag)
     If Len(s) = 0 Then Exit Function
+    ' PayloadSet は CHUNK 字ずつに分ける = 1 個目が CHUNK 字より短ければ続きは無い（ちょうど CHUNK 字なら続きを探す）
+    If Len(s) < CHUNK Then
+        PayloadGet = s
+        Exit Function
+    End If
     i = 2
     Do
         part = VarGet(doc, tag & "#" & i)
@@ -135,12 +140,6 @@ End Function
 
 Public Function CurrentDoi(ByVal doc As Document) As Boolean
     CurrentDoi = (VarGet(doc, OR_S_DOI) = "true")
-End Function
-
-Public Function IsPinned(ByVal doc As Document) As Boolean
-    Dim d As String
-    d = VarGet(doc, OR_S_DOI)
-    IsPinned = Len(VarGet(doc, OR_S_STYLE)) > 0 And (d = "true" Or d = "false")
 End Function
 
 Public Sub FontConf(ByVal doc As Document, ByRef fname As String, ByRef fsize As Double)
@@ -196,7 +195,7 @@ Public Sub EffectivePrefs(ByVal doc As Document, ByRef style As String, ByRef do
 End Sub
 
 ' ---------- 走査 ----------
-Public Sub Scan(ByVal doc As Document, ByRef cites As Collection, ByRef pending As Collection, ByRef bibs As Collection, ByRef heads As Collection)
+Private Sub Scan(ByVal doc As Document, ByRef cites As Collection, ByRef pending As Collection, ByRef bibs As Collection, ByRef heads As Collection)
     Dim cc As ContentControl, t As String
     Set cites = New Collection
     Set pending = New Collection
@@ -216,7 +215,7 @@ Public Sub Scan(ByVal doc As Document, ByRef cites As Collection, ByRef pending 
     Next
 End Sub
 
-Public Function IsOpenRefCC(ByVal cc As ContentControl) As Boolean
+Private Function IsOpenRefCC(ByVal cc As ContentControl) As Boolean
     If cc Is Nothing Then Exit Function
     IsOpenRefCC = (Left$(cc.Tag, Len(OR_PREFIX)) = OR_PREFIX)
 End Function
@@ -257,7 +256,7 @@ Public Function SkippedNote() As String
 End Function
 
 ' 引用 CC（と extra）のうち OpenRef の CC の中にあるものがあれば、選択してエラー（外側を書き換えると中の引用が消えるので文書に触れる前に止める）
-Public Sub CheckNested(ByVal cites As Collection, Optional ByVal extra As ContentControl = Nothing)
+Private Sub CheckNested(ByVal cites As Collection, Optional ByVal extra As ContentControl = Nothing)
     Dim cc As ContentControl
     For Each cc In cites
         If IsOpenRefCC(cc.ParentContentControl) Then NestedFail cc
@@ -316,7 +315,7 @@ End Sub
 ' connectd に refract-* を取り出してもらい、無い変数だけ書く。同じ文書はこのセッション中 1 回
 Public Sub ImportLegacy(ByVal doc As Document)
     Dim cites As Collection, pending As Collection, bibs As Collection, heads As Collection, cc As ContentControl
-    Dim missing As Boolean, x As String, blocks As String, a As Long, b As Long, blk As String, r() As String, i As Long
+    Dim missing As Boolean, x As String, r() As String, i As Long
     Dim nm As String, v As String, key As String
     key = "|" & doc.FullName & "|"
     If InStr(gLegacyDone, key) > 0 Then Exit Sub
@@ -414,7 +413,7 @@ Public Function RenderAll(ByVal doc As Document) As Long
         If HasRevisions(ccs(i).Range) Then
             gSkipCites = gSkipCites + 1
         Else
-            ApplyRich doc, ccs(i), texts(i), runs(i), fname, fsize, False
+            ApplyRich doc, ccs(i), texts(i), runs(i), fname, fsize
         End If
     Next
     ' 2 つ以上あるときは最後のもの
@@ -440,7 +439,7 @@ Public Function RenderAll(ByVal doc As Document) As Long
     If HasRevisions(bib.Range) Then
         gSkipBib = True
     Else
-        ApplyRich doc, bib, Replace(bibText, vbLf, vbCr), bibRuns, fname, fsize, False
+        ApplyRich doc, bib, Replace(bibText, vbLf, vbCr), bibRuns, fname, fsize
     End If
     ApplyFont head.Range, fname, fsize, True
     Application.ScreenUpdating = True
@@ -448,11 +447,11 @@ Public Function RenderAll(ByVal doc As Document) As Long
 End Function
 
 ' CC の中身を text に置き換え、書式を既定（fname / fsize・黒）にしてから run の書式（i b u s d c）を当てる
-Private Sub ApplyRich(ByVal doc As Document, ByVal cc As ContentControl, ByVal text As String, ByVal runs As String, ByVal fname As String, ByVal fsize As Double, ByVal bold As Boolean)
+Private Sub ApplyRich(ByVal doc As Document, ByVal cc As ContentControl, ByVal text As String, ByVal runs As String, ByVal fname As String, ByVal fsize As Double)
     Dim r As Range, parts() As String, f() As String, i As Long, s As Long, l As Long, rr As Range, startPos As Long
     cc.Range.Text = text
     Set r = cc.Range
-    ApplyFont r, fname, fsize, bold
+    ApplyFont r, fname, fsize, False
     If Len(runs) = 0 Then Exit Sub
     startPos = r.Start
     parts = Split(runs, ",")
@@ -542,7 +541,7 @@ End Function
 
 ' ---------- Add/Edit ----------
 ' カーソル位置の文脈: cite（引用の中）/ bib（文献リスト・見出し）/ pending-reusable（中身が […] だけの仮置き）/ pending（文字の打たれた仮置き）/ body
-Public Sub Context(ByVal doc As Document, ByRef kind As String, ByRef cc As ContentControl)
+Public Sub Context(ByRef kind As String, ByRef cc As ContentControl)
     Dim t As String
     If Selection.StoryType <> wdMainTextStory Then ORIpc.Fail "本文にカーソルを置いてください。", "脚注・ヘッダー・テキストボックスの中には未対応です。"
     Set cc = Selection.Range.ParentContentControl
@@ -559,13 +558,6 @@ Public Sub Context(ByVal doc As Document, ByRef kind As String, ByRef cc As Cont
         Set cc = Nothing
     End If
 End Sub
-
-' Context の kind だけ（Application.Run は ByRef を返さないので E2E はこちらを使う）
-Public Function ContextKind(ByVal doc As Document) As String
-    Dim kind As String, cc As ContentControl
-    Context doc, kind, cc
-    ContextKind = kind
-End Function
 
 Private Function PlaceholderAt(ByVal doc As Document, ByVal r As Range, ByVal tag As String) As ContentControl
     Dim cc As ContentControl
@@ -601,13 +593,13 @@ Public Function InsertPlaceholder(ByVal doc As Document, ByVal replaceCC As Cont
             ORIpc.Fail "直前の引用の境界には挿入できません。引用の後ろに空白などを 1 文字入れてから Add/Edit を押してください。"
         End If
     End If
-    If Not replaceCC Is Nothing Then UnwrapKeepingText doc, replaceCC
+    If Not replaceCC Is Nothing Then UnwrapKeepingText replaceCC
     SelectAfter doc, cc
     Set InsertPlaceholder = cc
 End Function
 
 ' 仮置きに利用者が打った文字があるとき: 中の最初の […] を消してから CC だけ外す（文字は残す）
-Private Sub UnwrapKeepingText(ByVal doc As Document, ByVal cc As ContentControl)
+Private Sub UnwrapKeepingText(ByVal cc As ContentControl)
     Dim r As Range
     Set r = cc.Range
     With r.Find
@@ -632,7 +624,7 @@ Public Sub RemovePlaceholder(ByVal doc As Document, ByVal tag As String)
         If cc.Range.Text = Placeholder() Then
             cc.Delete True
         Else
-            UnwrapKeepingText doc, cc
+            UnwrapKeepingText cc
         End If
     Next
 End Sub
@@ -673,11 +665,8 @@ Public Sub CommitCitation(ByVal doc As Document, ByVal cc As ContentControl, ByV
         If c.Tag = tag And c.ID <> myId Then dupes = dupes + 1
     Next
     Scan doc, cites, pending, bibs, heads
-    If isNew Then
-        CheckNested cites, cc
-    Else
-        CheckNested cites
-    End If
+    ' 編集の cc は引用の tag を持つので cites に入っている = extra に渡しても同じ検査（追加の仮置きは cites に無いので extra で検査する）
+    CheckNested cites, cc
     If isNew Then
         citeTag = OR_CITE & Mid$(tag, Len(OR_PENDING) + 1)
     ElseIf dupes > 0 Then
@@ -733,7 +722,7 @@ Public Sub DeleteCitation(ByVal doc As Document, ByVal cc As ContentControl, ByV
 End Sub
 
 ' ---------- Settings and Tools ----------
-Public Function ValidStyleId(ByVal id As String) As Boolean
+Private Function ValidStyleId(ByVal id As String) As Boolean
     Dim i As Long, ch As String
     If Len(id) = 0 Or Len(id) > 200 Then Exit Function
     For i = 1 To Len(id)
@@ -824,25 +813,20 @@ End Sub
 
 ' 引用と文献リストを通常のテキストに変換し（CC だけ外す）、引用データ（refract- の変数）を文書から消す（旧 removeCodes）。
 ' 仮置きは […] だけなら CC ごと消し、文字が入っていれば […] だけ消して CC を外す
-Public Sub RemoveCodes(ByVal doc As Document, ByRef nCites As Long, ByRef nBib As Long, ByRef nPending As Long, ByRef nVars As Long)
+Public Sub RemoveCodes(ByVal doc As Document)
     Dim c As ContentControl, all As New Collection, t As String, v As Variable, names As New Collection, nm As Variant
     For Each c In doc.ContentControls
         If IsOpenRefCC(c) Then all.Add c
     Next
     For Each c In all
         t = c.Tag
-        If Left$(t, Len(OR_CITE)) = OR_CITE Then
+        If Left$(t, Len(OR_CITE)) = OR_CITE Or t = OR_BIB Or t = OR_HEAD Then
             c.Delete False
-            nCites = nCites + 1
-        ElseIf t = OR_BIB Or t = OR_HEAD Then
-            c.Delete False
-            nBib = nBib + 1
         ElseIf Left$(t, Len(OR_PENDING)) = OR_PENDING Then
-            nPending = nPending + 1
             If c.Range.Text = Placeholder() Then
                 c.Delete True
             Else
-                UnwrapKeepingText doc, c
+                UnwrapKeepingText c
             End If
         End If
     Next
@@ -851,6 +835,5 @@ Public Sub RemoveCodes(ByVal doc As Document, ByRef nCites As Long, ByRef nBib A
     Next
     For Each nm In names
         VarDel doc, CStr(nm)
-        If InStr(CStr(nm), "#") = 0 Then nVars = nVars + 1
     Next
 End Sub

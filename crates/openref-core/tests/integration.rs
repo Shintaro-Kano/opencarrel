@@ -205,6 +205,40 @@ fn managed_attach_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// managed の添付は、渡された名前に区切りが入っていても storage/<添付 key>/ の 1 ファイルにだけ書く
+#[test]
+fn managed_attach_name_stays_inside_its_folder() {
+    use openref_core::edit;
+    let tmp = std::env::temp_dir().join(format!("openref-attach-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut db = Db::open(&tmp.join("t.sqlite")).unwrap();
+    let added = ingest::add_item(&mut db, &fake_resolved()).unwrap();
+    let before: std::collections::BTreeSet<_> = walk_files(&tmp).into_iter().collect();
+
+    let attached = edit::attach_auto_bytes(&db, &added.key, "../../evil.pdf", b"%PDF-1.4 fake").unwrap();
+    let path = match attached.placement {
+        edit::Placement::Managed(p) => p,
+        other => panic!("managed のはず: {other:?}"),
+    };
+    let att_key: String = db
+        .conn
+        .query_row("SELECT key FROM attachments WHERE id = ?1", [attached.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(path, tmp.join("storage").join(&att_key).join("evil.pdf"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.4 fake");
+
+    let storage = tmp.join("storage");
+    let added_files: Vec<_> = walk_files(&tmp).into_iter().filter(|p| !before.contains(p)).collect();
+    for f in &added_files {
+        let is_db_side = f.parent() == Some(tmp.as_path())
+            && f.file_name().is_some_and(|n| n.to_string_lossy().starts_with("t.sqlite"));
+        assert!(f.starts_with(&storage) || is_db_side, "storage の外に増えた: {}", f.display());
+    }
+    assert!(!storage.parent().unwrap().join("evil.pdf").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn drive_mode_attach_writes_compat_layout() {
     use openref_core::edit;

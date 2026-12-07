@@ -8,7 +8,7 @@
   import { tick, untrack } from "svelte";
   import { t } from "../i18n.svelte";
   import { composing } from "../input";
-  import { app, covered, reveal } from "../state.svelte";
+  import { app, covered, frontKind, reveal } from "../state.svelte";
   import ChatMd from "./ChatMd.svelte";
   import { changeView, clipSelection, codePoints, groupByTurn, toolName, type ChatEntry } from "./chat";
   import { authAction, busy, chat, chatHidden, claimFocus, interrupt, loadChatStatus, newConversation, send, setDockOpen, setModel, undoChange, usable } from "./chat.svelte";
@@ -91,15 +91,13 @@
   $effect(() => {
     if (st?.logged_in !== true) moreOpen = false; // 未ログインになった = 行が今の形に戻る（⋯ は無い）
   });
-  // 前面の画面の種類（同じタブの中のモードの切替 = セグメントをキーで押した・PDF / 本の読み手）。mode.svelte.ts の modeOf と同じ見方を読むだけ
-  const frontKind = $derived.by(() => {
-    const tb = app.tabs.find((x) => x.id === app.tab);
-    return !tb ? "" : tb.viewer ? "pdf" : tb.shelfBook ? "book" : tb.wiki ? "wiki" : tb.shelf ? "shelf" : "list";
-  });
+  // 前面の画面の種類（同じタブの中のモードの切替 = セグメントをキーで押した・PDF / 本の読み手）。値は変化の合図にだけ使う。
+  // derived を挟む = effect は種類が替わった時だけ走る（frontKind() を effect で直に呼ぶと app.tabs の長さに依り、タブを足しただけで ⋯ が閉じる）
+  const kind = $derived(frontKind());
   // 前面のタブ・前面の画面の種類が替わった（キー・メニュー・クリックのどれでも）・覆い（モーダル・エディタ・取込）が出た = ⋯ を閉じる
   $effect(() => {
     void app.tab;
-    void frontKind;
+    void kind;
     if (covered()) moreOpen = false;
     untrack(() => (moreOpen = false));
   });

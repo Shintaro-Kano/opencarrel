@@ -152,9 +152,9 @@ main.sbw { position: relative; --sb-col: max(180px, min(var(--sb-w, 230px), 100%
 main.sbw.wk-main-noinfo, main.sbw.lib-nodetail { --sb-col: max(180px, min(var(--sb-w, 230px), 100% - 360px)); grid-template-columns: var(--sb-col) minmax(360px, 1fr); }
 
 /* ---------- sidebar ---------- */
-/* LIBRARY と本棚の左バー（Sidebar / ShelfSidebar の <nav class="ls-nav sidepane">）。以前の素の class 名 .sidebar は、pdf.js の
-   pdfjs-dist/web/pdf_viewer.css（PdfViewer が読む = 画面の全体に効く）の素の .sidebar（width 239px・min / max・position・角丸・影・枠 ほか）に
-   掴まれていた → 接頭辞つきに改めて pdf.js から切り離した。外形（角丸・枠・影・背景）は 3 つの左バーで共通の .sidepane */
+/* LIBRARY と本棚の左バー（Sidebar / ShelfSidebar の <nav class="ls-nav sidepane">）。素の class 名 .sidebar は使わない = pdf.js の
+   pdfjs-dist/web/pdf_viewer.css（アプリは読まず、使う規則だけ viewer/pdf-layers.css に写す）の素の .sidebar（width 239px・min / max・position・角丸・影・枠 ほか）と
+   名前が重なる → 接頭辞つきで pdf.js から切り離す。外形（角丸・枠・影・背景）は 3 つの左バーで共通の .sidepane */
 .ls-nav {
   overflow-y: auto; padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; min-width: 0;
 }
@@ -946,7 +946,7 @@ main.sbw.wk-main-noinfo, main.sbw.lib-nodetail { --sb-col: max(180px, min(var(--
 .search-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
 .search-layer .hit { position: absolute; background: rgba(255, 213, 79, 0.42); border-radius: 1px; }
 .search-layer .hit.current { background: rgba(255, 138, 0, 0.55); outline: 1px solid #ff8a00; }
-/* textLayer 本体の配置ルールは pdfjs-dist/web/pdf_viewer.css（公式）が担う。
+/* textLayer 本体の配置ルールは viewer/pdf-layers.css（公式 CSS の抜粋）が担う。
    選択可否は WKWebView で揺れやすいので、明示的に再宣言しておく */
 .pdfpage .textLayer,
 .pdfpage .textLayer span,
@@ -978,7 +978,7 @@ main.sbw.wk-main-noinfo, main.sbw.lib-nodetail { --sb-col: max(180px, min(var(--
   border-radius: 1px;
 }
 /* 選択ガード（pdf.js endOfContent 相当・PdfViewer.attachSelectionGuard）。配置・z-index(0 = span の 1 より下)
-   は pdf_viewer.css の .textLayer .endOfContent が担う。本家と違い **常時ページ全面**（top:0）かつ
+   は viewer/pdf-layers.css の .textLayer .endOfContent が担う。本家と違い **常時ページ全面**（top:0）かつ
    user-select:text にする: 隙間での mousedown のヒット先をこの div にして anchor を candidate 位置に置く
    （PdfViewer.placeGuardNearest が直前に最寄り span の隣へ動かす）。隙間の上でも I ビームのまま */
 .pdfpage .textLayer .endOfContent {

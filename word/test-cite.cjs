@@ -155,6 +155,29 @@ for (const [xml, want] of [
   }
 }
 
+// citeproc に要求された言語の記録（requested = 要求順・重複なし。足りない言語を呼び手が後から取り揃えるため）
+for (const [name, styleXml, locales, want] of [
+  ["en-US だけ", style("vancouver"), locale, ["en-US"]],
+  ["default-locale=de-DE（en-US は要求されない）", style("vancouver").replace("<style ", '<style default-locale="de-DE" '), locale, ["de-DE"]],
+  ["default-locale=de-AT（基の de-DE → de-AT の順）", style("vancouver").replace("<style ", '<style default-locale="de-AT" '), { "en-US": locale }, ["de-DE", "de-AT"]],
+]) {
+  try {
+    const core = new OpenRefCite.CiteCore(CSL, styleXml, locales);
+    assert.deepStrictEqual(core.requested, [], "作っただけでは空");
+    core.setItems(items);
+    core.register(["K1", "K2"]);
+    assert.deepStrictEqual(core.requested, want);
+    // 項目を入れ直すとエンジンを作り直す = 同じ言語がもう一度要求されるが、記録は重複しない
+    core.setItems(items);
+    core.register(["K1"]);
+    assert.deepStrictEqual(core.requested, want, "重複しない");
+    console.log(`OK  requested ${name.padEnd(44)} ${JSON.stringify(core.requested)}`);
+  } catch (e) {
+    failures++;
+    console.log(`FAIL requested ${name}: ${e.message}`);
+  }
+}
+
 // 型ごとの文献リスト（Vancouver）: 論文以外の 8 型が空でない 1 件の文献になる（和文の著者・団体名の literal を含む）
 let typeFailures = 0;
 {

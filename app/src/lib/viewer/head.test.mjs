@@ -20,7 +20,6 @@ const { handlers, sleep, waitFor } = setupHarness({
     "pdfjs-dist": "export const GlobalWorkerOptions = {}; export const getDocument = (o) => globalThis.__pdf(o); export class TextLayer {} export class AnnotationLayer {}",
     "pdfjs-dist/build/pdf.worker.mjs?url": "export default 'worker.js';",
     "pdfjs-dist/web/images/annotation-note.svg?url": "export default 'note.svg';",
-    "pdfjs-dist/web/pdf_viewer.css": "export default '';",
   },
 });
 globalThis.__BUILD_ID__ = "test0·1234"; // vite の define

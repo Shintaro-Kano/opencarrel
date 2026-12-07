@@ -488,16 +488,80 @@ def lint(modules, customui):
     return macros
 
 
-def load_modules(src_dir=SRC, extra_dir=None):
+E2E_IF = re.compile(r"^\s*#If\s+OPENREF_E2E\s+Then\s*$", re.I)
+CC_IF = re.compile(r"^\s*#(If|ElseIf|Else)\b", re.I)
+CC_END = re.compile(r"^\s*#End\s+If\b", re.I)
+# 閉じに近い形（#EndIf・#End だけ など）。塊の中で見たら止める（閉じと読まずに進むと、外側の #End If まで製品のコードを落とす）
+CC_END_LIKE = re.compile(r"^\s*#\s*End", re.I)
+
+
+def strip_e2e(name, text, e2e):
+    """試験用の口の塊（#If OPENREF_E2E Then 〜 #End If）を確かめ、製品のビルド（e2e = False）では塊ごと落とす
+    （VBA の #If に任せるだけだとソースに残る = Word 無しで確かめられない）。E2E のビルドでは残す（定数 OPENREF_E2E = 1 で有効）。
+    塊の中の #If / #ElseIf / #Else・閉じない塊・別の形で OPENREF_E2E を書いた行は ValueError"""
+    out, start = [], None
+    for ln, line in enumerate(text.splitlines(), 1):
+        if start is None:
+            if E2E_IF.match(line):
+                start = ln
+            elif "OPENREF_E2E" in line.upper() and not line.lstrip().startswith("'"):
+                raise ValueError("%s:%d OPENREF_E2E は「#If OPENREF_E2E Then」の行だけに書く: %s" % (name, ln, line.strip()))
+            out.append(line)
+            continue
+        if CC_END.match(line):
+            start = None
+            out.append(line)
+            if not e2e:
+                # 塊（#If の行から #End If まで）を落とす
+                while not E2E_IF.match(out[-1]):
+                    out.pop()
+                out.pop()
+            continue
+        if CC_IF.match(line):
+            raise ValueError("%s:%d 試験用の口の塊の中に #If / #ElseIf / #Else は書けない: %s" % (name, ln, line.strip()))
+        if CC_END_LIKE.match(line):
+            raise ValueError("%s:%d 試験用の口の塊の閉じは「#End If」と書く: %s" % (name, ln, line.strip()))
+        out.append(line)
+    if start is not None:
+        raise ValueError("%s:%d #If OPENREF_E2E Then が #End If で閉じていない" % (name, start))
+    return "\n".join(out) + "\n"
+
+
+OR_VERSION_LINE = re.compile(r'^(\s*Public Const OR_VERSION As String = )"[^"]*"(\s*)$', re.M)
+
+
+def cargo_version():
+    """版の出どころ = Cargo.toml の [workspace.package] version（scripts/bundle-dist.sh と同じ読み方）。読めなければ ValueError"""
+    import tomllib
+    try:
+        with open(os.path.join(ROOT, "Cargo.toml"), "rb") as f:
+            v = tomllib.load(f)["workspace"]["package"]["version"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as e:
+        raise ValueError("Cargo.toml の [workspace.package] version を読めない: %s" % e)
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9A-Za-z.+-]+", v):
+        raise ValueError("Cargo.toml の版が版の形ではない: %r" % (v,))
+    return v
+
+
+def set_version(texts, version):
+    """[(ファイル名, ソース)] の OR_VERSION の行（全体でちょうど 1 つ）の文字列を version に差し替える。1 つでなければ ValueError"""
+    hits = [(fn, len(OR_VERSION_LINE.findall(t))) for fn, t in texts]
+    total = sum(n for _, n in hits)
+    if total != 1:
+        raise ValueError("OR_VERSION の行が %d 個ある（1 つだけ置く）: %s" % (total, [h for h in hits if h[1]]))
+    return [(fn, OR_VERSION_LINE.sub(lambda m: '%s"%s"%s' % (m.group(1), version, m.group(2)), t)) for fn, t in texts]
+
+
+def load_modules(src_dir=SRC, extra_dir=None, e2e=False, version=None):
     mods, strings = [], Strings()
     files = [os.path.join(src_dir, f) for f in sorted(os.listdir(src_dir)) if f.endswith(".bas")]
     if extra_dir:
         files += [os.path.join(extra_dir, f) for f in sorted(os.listdir(extra_dir)) if f.endswith(".bas")]
-    for path in files:
-        fn = os.path.basename(path)
-        name = fn[:-4]
-        text = open(path, encoding="utf-8").read()
-        mods.append((name, preprocess(fn, text, strings)))
+    # 試験用の口の塊と版は、文字列の抜き出し・lint より前に（落とした塊の文字列は ORStr にしない）
+    texts = [(os.path.basename(p), strip_e2e(os.path.basename(p), open(p, encoding="utf-8").read(), e2e)) for p in files]
+    texts = set_version(texts, cargo_version() if version is None else version)
+    for fn, text in texts:
+        mods.append((fn[:-4], preprocess(fn, text, strings)))
     if strings.items:
         mods.append(("ORStrings", strings.module()))
     return mods
@@ -563,10 +627,11 @@ def rels(items):
         '<Relationship Id="%s" Type="%s" Target="%s"/>' % it for it in items) + "</Relationships>"
 
 
-def build(out_path, src_dir=SRC, e2e=False):
-    # src_dir は既定 = word/dotm。.bas と customUI14.xml の写しから試しにビルドするときに差し替える（アイコンは常に word/assets）
+def build(out_path, src_dir=SRC, e2e=False, version=None):
+    # src_dir は既定 = word/dotm。.bas と customUI14.xml の写しから試しにビルドするときに差し替える（アイコンは常に word/assets）。
+    # version は既定 = Cargo.toml の版（試験で差し替える）
     customui = open(os.path.join(src_dir, "customUI14.xml"), encoding="utf-8").read()
-    modules = load_modules(src_dir, os.path.join(src_dir, "e2e") if e2e else None)
+    modules = load_modules(src_dir, os.path.join(src_dir, "e2e") if e2e else None, e2e, version)
     macros = lint(modules, customui)
     used = set(re.findall(r'\bimage="([^"]+)"', customui))
     if used - set(IMAGES):

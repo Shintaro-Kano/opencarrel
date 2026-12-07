@@ -73,18 +73,20 @@ fn db_error(what: &str, e: impl std::fmt::Display) -> Response {
 }
 
 /// 診断（VBA の ORCmd の Show Diagnostics）: デーモンの版・蔵書件数（ゴミ箱外）・DB の migration 版。
-/// DB ロックは件数と user_version を読む間だけ。
+/// DB ロックは件数と user_version を読む間だけ（ロックはどの口も spawn_blocking の中で取る = 待つ要求が tokio の worker を塞がない）。
 /// VBA の GetRaw は curl -f で、500 だと本文（原因）が捨てられて「接続できません」と誤診される → ここだけは DB が
 /// 読めなくても 200 を返し、読めなかった値を null・`"ok": false`・`"error"` で示す（診断はこの JSON をそのまま表示する）。
 /// 健全時の応答は従来とバイト一致
 async fn api_status(State(st): State<Arc<St>>) -> Response {
-    let (items, db_version) = {
+    let (items, db_version) = tokio::task::spawn_blocking(move || {
         let db = st.db();
         (
             crate::live_item_count(&db).map_err(|e| e.to_string()),
             db.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string()),
         )
-    };
+    })
+    .await
+    .unwrap_or_else(|e| (Err(e.to_string()), Err(e.to_string())));
     let mut body = json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -112,18 +114,25 @@ async fn api_status(State(st): State<Arc<St>>) -> Response {
 
 /// Word のスタイル一覧 = 同梱 4 種 + app で導入したもの。current / doi_always = app の既定（新規文書の初期値）
 async fn api_styles(State(st): State<Arc<St>>) -> impl IntoResponse {
-    let db = st.db();
-    let dir = citestyle::styles_dir(&db);
-    let p = match citestyle::prefs(&db) {
-        Ok(p) => p,
-        // 既定スタイルに畳まない（ダイアログが app の既定と違うものを「既定」と表示する）
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
-    };
-    (StatusCode::OK, Json(json!({
-        "styles": citestyle::installed(&dir),
-        "current": p["style"],
-        "doi_always": p["doi_always"],
-    })))
+    let res = tokio::task::spawn_blocking(move || {
+        // DB を読み終えたらロックを離してから、スタイルのファイルを読む
+        let (dir, p) = {
+            let db = st.db();
+            (citestyle::styles_dir(&db), citestyle::prefs(&db))
+        };
+        let p = match p {
+            Ok(p) => p,
+            // 既定スタイルに畳まない（ダイアログが app の既定と違うものを「既定」と表示する）
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        };
+        (StatusCode::OK, Json(json!({
+            "styles": citestyle::installed(&dir),
+            "current": p["style"],
+            "doi_always": p["doi_always"],
+        })))
+    })
+    .await;
+    res.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))))
 }
 
 async fn api_search(
@@ -131,28 +140,20 @@ async fn api_search(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let query = q.get("q").cloned().unwrap_or_default();
-    let db = st.db();
-    let listed = search::list_items(
-        &db,
-        &search::ListFilter {
-            search: if query.trim().is_empty() { None } else { Some(query) },
-            limit: 20,
-            // 引用候補は書誌（title / 著者 / 誌名 / abstract）だけで引く。本文 hit（その著者を引用しているだけの論文）は
-            // 抜粋を出せない Word 側では誤引用のもとになるので外す
-            metadata_only: true,
-            ..Default::default()
-        },
-    );
+    // 引用候補は書誌（title / 著者 / 誌名 / abstract）だけで引く（本文 hit = その著者を引用しているだけの論文は、抜粋を出せない
+    // Word 側では誤引用のもとになる）。年・DOI・PMID の仕分けは Note の文献の引用と同じ（search::cite_search）
+    let listed = tokio::task::spawn_blocking(move || search::cite_search(&st.db(), &query, 20)).await;
     let rows = match listed {
-        Ok(r) => r,
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return db_error("検索できません", e),
         Err(e) => return db_error("検索できません", e),
     };
     let items: Vec<Value> = rows
         .iter()
-        .map(|li| {
-            let c = &li.item.csl;
+        .map(|it| {
+            let c = &it.csl;
             json!({
-                "key": li.item.key,
+                "key": it.key,
                 "title": model::s(c, "title"),
                 "first_author": model::first_author_family(c),
                 "year": model::year(c),
@@ -171,19 +172,25 @@ async fn api_items(State(st): State<Arc<St>>, body: axum::body::Bytes) -> Respon
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let db = st.db();
-    let mut out = serde_json::Map::new();
-    for k in keys.iter().take(500) {
-        // 蔵書に無い key（Ok(None)）は応答に載せない = ダイアログが「蔵書に見つかりません」と出す。DB のエラーは 500
-        match search::get_by_key(&db, k) {
-            Ok(Some(item)) => {
+    let res = tokio::task::spawn_blocking(move || -> openref_core::Result<serde_json::Map<String, Value>> {
+        let keys = &keys[..keys.len().min(500)];
+        let db = st.db();
+        // 蔵書に無い key は応答に載せない = ダイアログが「蔵書に見つかりません」と出す。DB のエラーは 500
+        let mut found = search::get_by_keys(&db, keys)?;
+        let mut out = serde_json::Map::new();
+        for k in keys {
+            if let Some(item) = found.remove(k) {
                 out.insert(k.clone(), item.csl);
             }
-            Ok(None) => {}
-            Err(e) => return db_error("蔵書を読めません", e),
         }
+        Ok(out)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => Json(Value::Object(out)).into_response(),
+        Ok(Err(e)) => db_error("蔵書を読めません", e),
+        Err(e) => db_error("蔵書を読めません", e),
     }
-    Json(Value::Object(out)).into_response()
 }
 
 // ---------- TLS（自己署名 localhost cert） ----------
@@ -346,6 +353,55 @@ mod tests {
         assert_eq!(c, 200, "{b}");
     }
 
+    /// /api/search の応答の形（items の各行の鍵）は変えない。年・DOI・PMID でも引ける・ゴミ箱は出ない
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_search_shape_and_year_doi_pmid() {
+        let st = test_st();
+        let key = add_one(&st);
+        let csl = json!({
+            "type": "article-journal",
+            "title": "Pancreatic cancer genetics",
+            "author": [{"family": "Stoffel", "given": "B"}],
+            "container-title": "Gut",
+            "container-title-short": "Gut",
+            "issued": {"date-parts": [[2018]]},
+            "DOI": "10.1000/word.test",
+            "PMID": "12345678",
+        });
+        let key2 = {
+            let mut db = st.db();
+            ingest::add_item(&mut db, &resolver::Resolved { csl, retracted: None, source: "test", warnings: vec![] }).unwrap().key
+        };
+        let port = serve(st.clone()).await;
+        let get = |q: &str| {
+            let path = format!("/api/search?q={q}");
+            async move {
+                let (c, b) = call(port, "GET", path, String::new()).await;
+                assert_eq!(c, 200, "{b}");
+                let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+                v["items"].as_array().unwrap().to_vec()
+            }
+        };
+        let items = get("Stoffel%202018").await;
+        assert_eq!(items.len(), 1);
+        let mut ks: Vec<&str> = items[0].as_object().unwrap().keys().map(String::as_str).collect();
+        ks.sort();
+        assert_eq!(ks, ["csl", "first_author", "journal", "key", "title", "year"]);
+        assert_eq!(
+            (items[0]["key"].as_str(), items[0]["title"].as_str(), items[0]["first_author"].as_str(), items[0]["year"].as_i64(), items[0]["journal"].as_str()),
+            (Some(key2.as_str()), Some("Pancreatic cancer genetics"), Some("Stoffel"), Some(2018), Some("Gut"))
+        );
+        assert_eq!(items[0]["csl"]["DOI"], "10.1000/word.test");
+        let only = |v: Vec<serde_json::Value>| v.iter().map(|it| it["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(only(get("Stoffel%202023").await), [key.as_str()]);
+        assert_eq!(only(get("doi:%2010.1000/word.test").await), [key2.as_str()]);
+        assert_eq!(only(get("12345678").await), [key2.as_str()]);
+        assert!(get("10.9999/none").await.is_empty());
+        assert_eq!(get("").await.len(), 2, "空 = 新しい順");
+        openref_core::edit::trash(&st.db(), &key2).unwrap();
+        assert!(get("12345678").await.is_empty(), "ゴミ箱は出ない");
+    }
+
     /// DB が読めないとき（テーブルが無い）は 200 の「該当なし」「0 件」でなく 500 + {error}
     #[tokio::test(flavor = "multi_thread")]
     async fn api_returns_500_when_db_is_broken() {
@@ -369,6 +425,26 @@ mod tests {
         assert!(b.contains("\"ok\":false") && b.contains("\"error\":\"cannot read item count: ") && b.contains("\"items\":null"), "{b}");
         assert!(b.contains("\"version\"") && b.contains("\"db_version\":"), "{b}");
         assert_eq!(status_keys(&b), ["db_version", "error", "items", "ok", "version"], "{b}");
+    }
+
+    /// /api/items は先頭の 500 件だけを返す（501 件目は蔵書にあっても載らない）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_items_returns_first_500_keys() {
+        let st = test_st();
+        let keys: Vec<String> = (0..501).map(|i| format!("K{i:07}")).collect();
+        {
+            let db = st.db();
+            for k in &keys {
+                db.conn.execute("INSERT INTO items (key, csl) VALUES (?1, '{\"title\":\"t\"}')", [k]).unwrap();
+            }
+        }
+        let port = serve(st).await;
+        let (c, b) = call(port, "POST", "/api/items".into(), json!({"keys": keys}).to_string()).await;
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let m = v.as_object().unwrap();
+        assert_eq!(m.len(), 500);
+        assert!(m.contains_key(&keys[499]) && !m.contains_key(&keys[500]), "501 件目は載らない");
     }
 
     /// 生の要求を 1 往復（Host を含むヘッダ行を自分で書く）。403 は本文を読まずに閉じうる = RST は読めた分で解釈
@@ -501,6 +577,38 @@ mod tests {
         std::fs::set_permissions(&t.key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         assert!(ensure_cert_with(&dir, deny).unwrap().1.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Word の口のうち DB を読む 6 つ: ロックを待つ要求が worker を全部塞いでも、DB を使わない /word/dialog.css は 2 秒以内に 200。
+    /// /word/v2/dialog は器の無い場所（/nonexistent）を指す = 離した後は起動せずに 200 + ERR。
+    /// `OPENREF_DIALOG_APP` で器を差し替えている環境では本物を起動しうるので、その口だけ回さない
+    #[test]
+    fn word_endpoints_waiting_for_db_do_not_block_workers() {
+        use crate::capture_contract::{assert_no_worker_blocked, probe_while_db_locked, Ask};
+        let st = test_st();
+        let vba = "X-OpenRef: word\r\nContent-Type: application/x-www-form-urlencoded\r\n";
+        let mut slow = vec![
+            Ask { method: "GET", path: "/api/status", headers: "", body: b"", code: 200 },
+            Ask { method: "GET", path: "/api/styles", headers: "", body: b"", code: 200 },
+            Ask { method: "GET", path: "/api/search?q=pancreatic", headers: "", body: b"", code: 200 },
+            Ask { method: "POST", path: "/api/items", headers: "Content-Type: application/json\r\n", body: b"{\"keys\":[]}", code: 200 },
+            Ask { method: "POST", path: "/word/v2/prefs", headers: vba, body: b"", code: 200 },
+        ];
+        if openref_core::env_os("DIALOG_APP").is_none() {
+            slow.push(Ask { method: "POST", path: "/word/v2/dialog", headers: vba, body: b"{\"kind\":\"cite\"}", code: 200 });
+        } else {
+            eprintln!("OPENREF_DIALOG_APP が設定されている = /word/v2/dialog は回さない（本物の器を起動しうる）");
+        }
+        let expect: Vec<(&str, u16)> = slow.iter().map(|a| (a.path, a.code)).collect();
+        let fast = Ask { method: "GET", path: "/word/dialog.css", headers: "", body: b"", code: 200 };
+        let got = probe_while_db_locked(
+            st.clone(),
+            |port| router(st.clone(), port, std::path::Path::new("/nonexistent")),
+            "localhost",
+            fast,
+            slow,
+        );
+        assert_no_worker_blocked("/word/dialog.css", 200, &expect, &got);
     }
 
     /// settings が読めない DB では /api/styles は既定に畳まず 500（prefs の Err）

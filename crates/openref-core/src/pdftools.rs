@@ -201,7 +201,7 @@ fn pdftotext_pages(bin: &Path, bytes: &[u8], file: Option<&Path>, range: Option<
         .arg(pdf)
         .arg("-")
         .output()
-        .map_err(|e| CoreError::Http(format!("pdftotext 実行失敗: {e}")))?;
+        .map_err(|e| CoreError::Io(std::io::Error::new(e.kind(), format!("pdftotext 実行失敗: {e}"))))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let hint = if stderr.trim().is_empty() {
@@ -358,6 +358,19 @@ pub fn minimal_pdf(text: &str, title: Option<&str>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pdftotext を起動できない（実行ファイルが無い等）は入出力の失敗として返す（HTTP の失敗と取り違えない）
+    #[test]
+    fn pdftotext_spawn_failure_is_io_error() {
+        let missing = std::env::temp_dir().join(format!("openref-no-such-pdftotext-{}", std::process::id()));
+        match pdftotext_pages(&missing, b"%PDF-1.4", None, None) {
+            Err(CoreError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                assert!(e.to_string().contains("pdftotext 実行失敗"), "{e}");
+            }
+            other => panic!("Io(NotFound) のはず: {other:?}"),
+        }
+    }
 
     fn touch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("openref-pdftools-{}", std::process::id()));

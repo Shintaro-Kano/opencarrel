@@ -1,6 +1,6 @@
 // 本棚の読み手の文字選択の守り = pdf.js 本家 web/text_layer_builder.js の #bindMouse と selectionchange の移植（非 Firefox の分岐）。
 // span は絶対配置で隙間だらけ。隙間（行間・語間・余白）でのヒットは文字の層のインライン内容（<br> の行箱）へ落ち、選択の端が
-// ポインタと無関係な場所へ跳ぶ。.endOfContent（pdf_viewer.css: span の下・選択中はページ全面）を「動いている側の端 span の隣」へ
+// ポインタと無関係な場所へ跳ぶ。.endOfContent（viewer/pdf-layers.css: span の下・選択中はページ全面）を「動いている側の端 span の隣」へ
 // 動かし、隙間でのヒットを端に吸着させる。加えて PdfViewer と同じく、始点も守る: .endOfContent を常にページ全面に敷き
 // （ShelfViewer の CSS）、隙間で押したら最寄りの span の手前 / 直後へ先に動かす（本家のままだと、隙間で押した始点が <br> の DOM 位置 =
 // 何行も離れた所に置かれる。WKWebView で確かめた）。PdfViewer の版の残り（自前の選択帯・本文だけのコピー）は注釈と柱の表に

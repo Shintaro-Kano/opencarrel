@@ -1,7 +1,6 @@
 //! 置き場の `_sync/` のファイル: 名前・書き切ってから置く・末尾の検査・上限つきの読み
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -54,14 +53,10 @@ pub fn encode(header: &Value, lines: &[String]) -> Vec<u8> {
         buf.extend_from_slice(l.as_bytes());
         buf.push(b'\n');
     }
-    let sha = hex(&Sha256::digest(&buf));
+    let sha = crate::util::sha256_hex(&buf);
     buf.extend_from_slice(json!({ "end": { "lines": lines.len(), "sha256": sha } }).to_string().as_bytes());
     buf.push(b'\n');
     buf
-}
-
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// 検査の通ったファイルの変更の行（字を 1 つだけ持ち、行は範囲で指す）
@@ -105,7 +100,7 @@ pub fn decode(mut bytes: Vec<u8>) -> Got {
     let Some(split) = bytes[..body_end].iter().rposition(|&b| b == b'\n') else { return Got::Incomplete };
     let Ok(end) = serde_json::from_slice::<Value>(&bytes[split + 1..body_end]) else { return Got::Incomplete };
     let Some(e) = end.get("end") else { return Got::Incomplete };
-    let sha = hex(&Sha256::digest(&bytes[..=split]));
+    let sha = crate::util::sha256_hex(&bytes[..=split]);
     if e.get("sha256").and_then(|v| v.as_str()) != Some(sha.as_str()) {
         return Got::Incomplete;
     }

@@ -48,6 +48,20 @@
 
   var samePage = OpenRefShared.samePage; // 2 つの URL が同じページか（popup・保存の工程と同じ規則）
 
+  /* u が http で、このページが https・ホスト名が同じ・どちらも既定のポートなら https にした URL。ほかはそのまま（null も）。
+     ポートを書いた http の URL は、https にすると別のサービスを指しうる = 直さない */
+  function sameHostHttps(u) {
+    if (!u || location.protocol !== "https:") return u;
+    try {
+      var x = new URL(u);
+      if (x.protocol !== "http:" || x.hostname !== location.hostname || x.port || location.port) return u;
+      x.protocol = "https:";
+      return x.href;
+    } catch (e) {
+      return u;
+    }
+  }
+
   /* 候補（未整形の DOI の列）の中に異なる DOI がちょうど 1 つならそれ（最初に出た表記）、0 か 2 つ以上なら null */
   function onlyDoi(list) {
     var seen = {};
@@ -132,7 +146,7 @@
   }
 
   /* proxy = 大学プロキシの前置き（popup が openref-analyze に添える。無ければ今までどおり）。
-     ホスト名で分岐するサイト規則（PubMed / PMC・医書.jp・ScienceDirect・J-STAGE）は、EZproxy のホスト名方式を戻した
+     ホスト名で分岐するサイト規則（PubMed / PMC・医書.jp・ScienceDirect・J-STAGE・Wiley・Thieme）は、EZproxy のホスト名方式を戻した
      出版社のホスト名で見る。取得する URL（pdfUrl・pmcUrl・landingUrl）と url はプロキシのまま（user の session はそこにある） */
   function analyze(proxy) {
     var host = OpenRefShared.deproxifyHost(location.hostname, proxy);
@@ -171,6 +185,9 @@
     // 識別子の無いページでは meta / self 由来だけを論文本体とみなし、ページ上のリンク拾いは信用しない）
     // 相対 URL はページを基準に解決する。http(s) にならない値は宣言として採らず、後段（タブ自体・Atypon・リンク）へ落とす
     var pdfUrl = httpUrl(meta("citation_pdf_url"));
+    // https のページが同じホスト名の http の URL を宣言していたら https に上げる（https のページからの http の fetch は mixed content で
+    // 必ず落ちる。出版社名では分けない）。別のホスト・http のページの宣言はそのまま
+    pdfUrl = sameHostHttps(pdfUrl);
     // HTML のページの宣言が自分自身を指す値（"#x"・"?"・自分のパス等）は採らない（pdfbytes.js の isPdfTab = pdfUrl === url が
     // HTML を PDF タブと見誤り、背景タブで同じ記事ページを開き直す）。タブ自体が PDF なら自分を指すのは正しいので、今までどおり meta
     if (pdfUrl && !isPdf && samePage(pdfUrl, location.href)) pdfUrl = null;
@@ -187,6 +204,21 @@
         pdfSource = "atypon";
       }
     }
+    // Thieme: 論文ページの URL の DOI → ページ上のこの論文の PDF のリンク（言語の指定も含めてそのまま）、無ければ /products/ejournals/pdf/<DOI>.pdf
+    // （pdfbytes.js の thiemePdfUrl。DOI の入口 /DOI/DOI?… は転送の途中なので組まない）
+    if (!pdfUrl) {
+      var thieme = OpenRefShared.thiemePdfUrl(location.href, proxy, function () {
+        return Array.prototype.map.call(document.querySelectorAll("a[href]"), function (a) {
+          return a.href;
+        });
+      });
+      if (thieme) {
+        pdfUrl = thieme;
+        pdfSource = "thieme";
+      }
+    }
+    // Wiley: 宣言された所在（meta・atypon）が閲覧用のページ /doi/pdf/・/doi/epdf/ なら PDF そのもの /doi/pdfdirect/ に替える（pdfbytes.js の wileyPdfUrl）
+    if (pdfSource === "meta" || pdfSource === "atypon") pdfUrl = OpenRefShared.wileyPdfUrl(pdfUrl, proxy) || pdfUrl;
     // ScienceDirect: この論文の pdfft だけを採用（参考文献・合本・補遺を除外）。
     if (!pdfUrl && host === "www.sciencedirect.com") {
       var article = location.pathname.match(/^\/science\/article\/pii\/([A-Za-z0-9]+)\/?$/);
@@ -294,39 +326,86 @@
      `follow` が真のとき（保存の工程 job.js の fetchPdfViaTabThenBg = 背景タブ経路と PDF タブ経由の取り直し）だけ、HTML が返ったら
      nextPdfUrlFromHtml の先へ **1 回だけ** 追従する（論文ページでの最初の取得 = fetchPdfBytes は追従しない）。
      PDF でない応答の Error には `html = true` を付ける（保存の工程が「PDF タブで開いて取り直す」経路に回す目印）。
-     失敗の Error には HTTP の状態（`httpStatus`）と転送の着き先（`url`）も付ける（保存の工程の失敗の分類が使う。401・ログイン画面の URL）。 */
-  async function fetchPdfBase64(url, follow, hopped) {
+     失敗の Error には HTTP の状態（`httpStatus`）と転送の着き先（`url`）も付ける（保存の工程の失敗の分類が使う。401・ログイン画面の URL）。
+     応答ヘッダに確認ページ（bot 対策）の印があれば `challenge = true` も付ける（pdfbytes.js の challengeHeaders・分類だけに使う）。
+     本体は stream で読み、届くたびに onBytes(届いた量, 全体の量) を呼ぶ（pdfbytes.js の readBody）。上限（MAX_PDF_BYTES）を超える PDF は
+     印 tooLarge の Error。戻り値 = PDF のバイト列（Uint8Array）。signal = 保存の工程が Port を切ったら
+     止める（進まない時間・全体の上限・中断を決めるのは service worker の側 = job.js の portFetch。止めた後に答えは返さない）。
+     fetch() 自体が reject した（ネットワーク・CORS の拒否 = 応答を 1 つも見ていない）ときは `noResponse = true` を付ける
+     （保存の工程が「宣言 URL を読込として開き直す」経路に回す目印 = job.js の navRetryable。宣言 URL が CORS ヘッダの無い別オリジンの
+     署名付き URL へ転送する型は、同一オリジンの URL でも転送先で拒否される）。止めた取得（abort）と、HTML を受けた後の 1 回の追従
+     （hopped）の reject には付けない（応答を見た後 = 今までどおり） */
+  function noResponse(e, hopped) {
+    if (!hopped && e && typeof e === "object") e.noResponse = true;
+    return e;
+  }
+  async function fetchPdfInPage(url, follow, hopped, signal, onBytes) {
     var r;
     try {
-      r = await fetch(url, { credentials: "include" });
+      r = await fetch(url, { credentials: "include", signal: signal });
     } catch (e) {
       // 別オリジンの配信先が `Access-Control-Allow-Origin: *`（署名付き URL 等・Cookie 不要）だと
-      // include は CORS で拒否される（TypeError）→ Cookie なしで取り直す
-      if (new URL(url, location.href).origin === location.origin) throw e;
-      r = await fetch(url, { credentials: "omit" });
+      // include は CORS で拒否される（TypeError）→ Cookie なしで取り直す（止められた取得はやり直さない）
+      if (signal && signal.aborted) throw e;
+      if (new URL(url, location.href).origin === location.origin) throw noResponse(e, hopped);
+      try {
+        r = await fetch(url, { credentials: "omit", signal: signal });
+      } catch (e2) {
+        if (signal && signal.aborted) throw e2;
+        throw noResponse(e2, hopped);
+      }
     }
     if (!r.ok) {
       var he = new Error("HTTP " + r.status);
       he.httpStatus = r.status;
       he.url = r.url || url;
+      he.challenge = OpenRefShared.challengeHeaders(r.headers);
       throw he;
     }
-    var buf = await r.arrayBuffer();
-    var b = new Uint8Array(buf);
+    var b = await OpenRefShared.readBody(r, onBytes, OpenRefShared.MAX_PDF_BYTES);
     if (!OpenRefShared.isPdfBytes(b)) { // %PDF の判定は拡張 fetch（background.js）と同じ 1 つ（pdfbytes.js）
       if (follow && !hopped) {
-        var html = new TextDecoder().decode(buf.slice(0, 2 * 1024 * 1024));
+        var html = new TextDecoder().decode(b.subarray(0, OpenRefShared.HTML_PEEK_BYTES));
         var next = nextPdfUrlFromHtml(html, r.url || url);
-        if (next && next !== url) return fetchPdfBase64(next, true, true);
+        if (next && next !== url) return fetchPdfInPage(next, true, true, signal, onBytes);
       }
       var err = new Error(
-        "PDF ではない応答（" + buf.byteLength + " bytes・HTML の可能性" + (hopped ? "・中継先も HTML" : "") + "）"
+        "PDF ではない応答（" + b.length + " bytes・HTML の可能性" + (hopped ? "・中継先も HTML" : "") + "）"
       );
       err.html = true;
       err.url = r.url || url;
+      err.challenge = OpenRefShared.challengeHeaders(r.headers); // AWS WAF の確認ページは 202 + HTML で返る
       throw err;
     }
-    return OpenRefShared.bytesToB64(b);
+    return b;
+  }
+
+  /* このタブ自体が PDF で、取る URL がこのタブのページなら、まずブラウザの HTTP キャッシュから読む（ネットへ出ない）。
+     いま画面に出ている PDF のバイト列をそのまま使える = 一度きり・期限つきの署名 URL（取り直すと切れている）や、
+     確認ページ・proof-of-work をもう一度踏む取り直しを避ける。
+     `only-if-cached` は `mode: "same-origin"` のときだけ使える。採るのは 200 で、先頭が %PDF・末尾 1 KB に %%EOF がある物だけ
+     （範囲要求の 206 や、途中で切れた控えは採らない）。キャッシュに無い（TypeError）・ほかの応答は null = 今までどおりネットから取る
+     （ここで失敗にはしない）。控えが上限（MAX_PDF_BYTES）を超えたら、ネットへ取り直さず tooLarge の Error を投げ直す（同じ大きさの物を
+     もう一度取らない）。HTML のページ・別のページの URL では試さない。戻り値 = バイト列（Uint8Array）か null */
+  var EOF_MARK = [0x25, 0x25, 0x45, 0x4f, 0x46]; // "%%EOF"
+  function endsLikePdf(b) {
+    for (var i = b.length - EOF_MARK.length; i >= Math.max(0, b.length - 1024); i--) {
+      if (EOF_MARK.every(function (c, k) { return b[i + k] === c; })) return true;
+    }
+    return false;
+  }
+  async function cachedTabPdf(url) {
+    if (!samePage(url, location.href) || document.contentType !== "application/pdf") return null;
+    var b;
+    try {
+      var r = await fetch(url, { credentials: "include", cache: "only-if-cached", mode: "same-origin" });
+      if (r.status !== 200) return null;
+      b = await OpenRefShared.readBody(r, null, OpenRefShared.MAX_PDF_BYTES);
+    } catch (e) {
+      if (e && e.tooLarge) throw e;
+      return null;
+    }
+    return OpenRefShared.isPdfBytes(b) && endsLikePdf(b) ? b : null;
   }
 
   chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
@@ -348,16 +427,122 @@
       }
       return false;
     }
-    if (msg && msg.type === "openref-fetch-pdf") {
-      fetchPdfBase64(msg.url, !!msg.follow, false)
-        .then(function (b64) {
-          sendResponse({ ok: true, b64: b64 });
-        })
-        .catch(function (e) {
-          sendResponse({ ok: false, error: String(e), html: !!e.html, httpStatus: e.httpStatus || 0, url: e.url || null });
-        });
-      return true; // async
-    }
     return false;
+  });
+
+  /* PDF の取得（openref-fetch-pdf）は、保存の工程（service worker）が chrome.tabs.connect で開いた Port で受ける（content script から
+     始める経路は無い）。応答ヘッダが届いた時と本体が届くたびに {type: "progress", received, total} を返す（PROGRESS_EVERY_MS に 1 回まで・
+     応答ヘッダの到着は必ず）。取れたら PDF を分けて渡す（1 通に入れると Chrome の 1 通の上限を超える大きさがある）:
+     {type: "begin", size} → 工程の {type: "next"} → {type: "chunk", data}（base64・PORT_CHUNK_BYTES ずつ）→ next → … → 送り終えたら
+     {type: "result", ok: true, cached?}。次の chunk は工程の next を受けてから送る（timer で間を空けない = 背景タブの timer は間引かれる）。
+     失敗は 1 通の {type: "result", ok: false, error, html, httpStatus, url, challenge, noResponse, tooLarge}。
+     受け渡しの送信が投げたら、失敗の result を 1 回だけ試してから Port を切って取得を止める（工程を進まない時間まで待たせない）。
+     工程が Port を切ったら（進まない・上限・中断）取得を止め、next の待ちも解く（本体を抱えたまま残らない）。1 つの Port で取るのは 1 回だけ */
+  var PROGRESS_EVERY_MS = 500;
+  function fetchAnswer(url, follow, signal, onBytes) {
+    // cached = ブラウザの HTTP キャッシュから読んだ（cachedTabPdf）。保存の工程が経路の文に出す
+    return cachedTabPdf(url)
+      .then(function (c) {
+        return c ? { ok: true, bytes: c, cached: true } : fetchPdfInPage(url, follow, false, signal, onBytes).then(function (b) { return { ok: true, bytes: b }; });
+      })
+      .catch(function (e) {
+        return { ok: false, error: String(e), html: !!e.html, httpStatus: e.httpStatus || 0, url: e.url || null, challenge: !!e.challenge, noResponse: !!e.noResponse,
+          tooLarge: !!e.tooLarge };
+      });
+  }
+  chrome.runtime.onConnect.addListener(function (port) {
+    if (!port || port.name !== OpenRefShared.FETCH_PORT) return;
+    var ctl = new AbortController();
+    var closed = false;
+    var started = false;
+    var waiting = null; // next を待つ間の解決関数（true = next が来た・false = 切れた）
+    var asked = false; // 待つ前に届いた next
+    var begun = false; // begin を送った（これより前の next は数えない）
+    var post = function (m) {
+      if (closed) return;
+      try {
+        port.postMessage(m);
+      } catch (e) {
+        closed = true; // 工程の側が先に切った
+      }
+    };
+    var release = function (ok) {
+      var w = waiting;
+      waiting = null;
+      if (w) w(ok);
+    };
+    // 受け渡しの失敗: 失敗の result を 1 回だけじかに試し（post を通さない = 先に閉じていても試す）、Port を切って取得を止める
+    var fail = function (e) {
+      closed = true;
+      try {
+        port.postMessage({ type: "result", ok: false, error: "PDF をタブから渡せませんでした（" + String((e && e.message) || e) + "）" });
+      } catch (e2) { /* 送れない = 切るだけ */ }
+      try {
+        port.disconnect();
+      } catch (e3) { /* 既に切れている */ }
+      ctl.abort();
+      release(false);
+    };
+    // 受け渡しの送信（begin・chunk・送り終えた result）。投げたら fail
+    var send = function (m) {
+      if (closed) return false;
+      try {
+        port.postMessage(m);
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      }
+    };
+    var nextAsked = function () {
+      if (closed) return Promise.resolve(false);
+      if (asked) {
+        asked = false;
+        return Promise.resolve(true);
+      }
+      return new Promise(function (resolve) { waiting = resolve; });
+    };
+    var handOver = async function (res) {
+      try {
+        var b = res.bytes;
+        var size = OpenRefShared.PORT_CHUNK_BYTES;
+        begun = true;
+        if (!send({ type: "begin", size: b.length })) return;
+        for (var at = 0; at < b.length; at += size) {
+          if (!(await nextAsked())) return;
+          if (!send({ type: "chunk", data: OpenRefShared.bytesToB64(b.subarray(at, at + size)) })) return;
+        }
+        if (!(await nextAsked())) return;
+        send(res.cached ? { type: "result", ok: true, cached: true } : { type: "result", ok: true });
+      } catch (e) {
+        if (!closed) fail(e);
+      }
+    };
+    port.onDisconnect.addListener(function () {
+      closed = true;
+      ctl.abort();
+      release(false);
+    });
+    port.onMessage.addListener(function (msg) {
+      if (!msg) return;
+      if (msg.type === "next") {
+        if (waiting) release(true);
+        else if (begun) asked = true;
+        return;
+      }
+      if (started || msg.type !== "openref-fetch-pdf") return;
+      started = true;
+      var last = -Infinity;
+      var onBytes = function (received, total) {
+        var now = Date.now();
+        if (received > 0 && now - last < PROGRESS_EVERY_MS) return;
+        last = now;
+        post({ type: "progress", received: received, total: total });
+      };
+      fetchAnswer(msg.url, !!msg.follow, ctl.signal, onBytes).then(function (res) {
+        if (res.ok) return handOver(res);
+        post(Object.assign({ type: "result" }, res));
+      });
+    });
   });
 })();

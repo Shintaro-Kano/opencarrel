@@ -12,7 +12,7 @@
    ⑧ 集中モード（NOTE）ではつまみを出さず（ドラッグの途中で消えたら確定しない）、格子は集中モードの 1 列のまま（main に sbw を付けない）・
       本棚にもつまみ（幅は shelf の鍵）
    ⑨ 3 つの左バー（LIBRARY・本棚 = nav.ls-nav・NOTE = nav.wk-sidebar）は同じ外形（.sidepane = 角丸・枠・影・面）で、右隣の列は影を覆わない（static）。pdf.js の .sidebar
-      （pdfjs-dist/web/pdf_viewer.css = PdfViewer が読み、画面の全体に効く・width 239px ほか）はどれにも効かない:
+      （pdfjs-dist/web/pdf_viewer.css・width 239px ほか = アプリは読まない。読み込みが戻った時の備え）はどれにも効かない:
       画面の部品と app.css に素の class「sidebar」が残っていない・3 つの部品が sidepane を持つ・pdf.js の素の .sidebar の規則を抜き出して
       app.css と一緒に jsdom の cascade に掛けると、3 つとも同じ角丸・影・枠・位置で、幅は pdf.js の値にならない
    ⑪ 本棚のつまみ: ドラッグ・← → ・Home・ダブルクリック・下限 180 = shelf の鍵だけを書く（lib / wiki は残す）/

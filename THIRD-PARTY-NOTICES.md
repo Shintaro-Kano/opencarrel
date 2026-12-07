@@ -1,6 +1,7 @@
 # Third-Party Notices (`THIRD-PARTY-NOTICES.md`)
 
 OpenCarrel 本体のソースコード（`crates/*`, `app/src/*`, `app/src-tauri/*`, `extension/*`, `word/*.{js,html,css}`, `site/*`, `scripts/*`）は **MIT License**（[LICENSE](LICENSE)）の下で提供されます。
+ただし `app/src/lib/viewer/pdf-layers.css` は PDF.js の `web/pdf_viewer.css` の抜粋で、**Apache-2.0**（Copyright Mozilla Foundation・1.3 参照）です。
 
 本プロジェクトが同梱またはビルド時にリンクする第三者ソフトウェア・アセットのライセンスおよび著作権表示は以下の通りです。
 
@@ -18,6 +19,7 @@ OpenCarrel 本体のソースコード（`crates/*`, `app/src/*`, `app/src-tauri
 - **所在**: `word/styles/*.csl`, `word/vendor/locales-en-US.xml`（および `app/public/cite/` からの参照）
 - **著作権**: Citation Style Language Contributors (Michael Berkowitz, Andrew Dunning, Julian Onions, Adam Tunis, Francis Deng, Sebastian Karcher, Rintze M. Zelle, et al.)
 - **ライセンス**: Creative Commons Attribution-ShareAlike 3.0 Unported (**CC BY-SA 3.0**, <https://creativecommons.org/licenses/by-sa/3.0/>)
+- **試験用のファイル**: `app/harness/cite/*.csl`（5 本）と `app/harness/cite/locales-de-DE.xml`・`locales-ja-JP.xml` は試験（`word/test-styles.cjs` ほか）が読む fixture で、製品には入りません（ライセンスは上と同じ CC BY-SA 3.0）。
 
 ### 1.3 PDF.js (`pdfjs-dist`)
 - **所在**: `app/` フロントエンドバンドル（`pdfjs-dist` v6.1.200）
@@ -79,7 +81,6 @@ OpenCarrel の各バイナリ（`OpenCarrel.app`, `openref`, `openref-mcp`, `ope
 | `pdf-extract`, `lopdf`, `adobe-cmap-parser` | MIT | 各クレート著作者 |
 | `objc2`, `objc2-*`, `block2`, `dispatch2` | MIT / Zlib OR Apache-2.0 OR MIT | Copyright (c) Mads Marquart and contributors |
 | `ring` | Apache-2.0 AND ISC | Copyright 2015-2024 Brian Smith / Google LLC / OpenSSL Project (BoringSSL 由来コードの ISC ライセンス表示を含む) |
-| `aws-lc-rs`, `aws-lc-sys` | ISC AND Apache-2.0 AND MIT AND BSD-3-Clause | Copyright Amazon.com, Inc. or its affiliates / Google Inc. / OpenSSL Project |
 | `rustls`, `rustls-webpki`, `webpki-roots` | Apache-2.0 OR ISC OR MIT / CDLA-Permissive-2.0 | Copyright (c) Joseph Birr-Pixton and contributors / Mozilla CA Root Program (CDLA-Permissive-2.0) |
 | `icu_*`, `zerovec`, `tinystr`, `litemap`, `yoke` | Unicode-3.0 | Copyright (c) 2020-2026 Unicode, Inc. (Unicode License v3) |
 | `cssparser`, `selectors`, `dtoa-short`, `option-ext` | MPL-2.0 | Mozilla Public License 2.0（無改変クレートとしてリンク） |

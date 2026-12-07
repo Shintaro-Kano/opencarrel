@@ -282,47 +282,6 @@ async fn lookup(input: String) -> Result<serde_json::Value, String> {
 // （DOI しか持たない蔵書の論文に、同じ論文の PubMed の URL を貼った = resolver の書誌の DOI が既存と一致 = 増やさずその key へ）。
 // 画面の側（一覧のタブを開く・検索を消す = state.quickAdd の reveal）は通さない = 呼ぶのは編集中のエディタだけ
 
-/// 打った語・貼った URL を parse_input に渡せる形へ（parse_input は前置きと host の大小・末尾の句読点を区別するので、ここで揃える）:
-/// - 前後の空白と `<>`・文の終わりの句読点（`.` `,` `;` `。` `、`・釣り合わない `)`）を外す
-/// - `doi:` / `pmid:` の前置きは大小を問わず解く（`Pmid: 1` → `1` = PMID）
-/// - URL は scheme と host を小文字に。doi.org の URL は `?` `#` から後ろを落として `%xx` を戻す
-///   （`HTTPS://DOI.ORG/10.1000%2Fabc?x=1#y` → `https://doi.org/10.1000/abc`）。PubMed の URL は parse_input が頭の数字だけを取る
-/// 先頭が非 ASCII でも panic しない（byte の位置で切らない = `str::get`）
-fn cite_id_input(raw: &str) -> String {
-    let mut t = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
-    loop {
-        let before = t;
-        t = t.trim_end_matches(['.', ',', ';', '。', '、']).trim_end();
-        if t.ends_with(')') && t.matches('(').count() < t.matches(')').count() {
-            t = &t[..t.len() - 1];
-        }
-        if t == before {
-            break;
-        }
-    }
-    let prefix = |p: &str| t.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    if prefix("doi:") {
-        return t["doi:".len()..].trim().to_string();
-    }
-    if prefix("pmid:") {
-        return t["pmid:".len()..].trim().to_string();
-    }
-    if let Some((scheme, rest)) = t.split_once("://") {
-        let scheme = scheme.to_ascii_lowercase();
-        if scheme == "http" || scheme == "https" {
-            let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let host = host.to_ascii_lowercase();
-            if host == "doi.org" || host.ends_with(".doi.org") {
-                let doi = path.trim_start_matches('/').split(['?', '#']).next().unwrap_or("");
-                let doi = percent_encoding::percent_decode_str(doi).decode_utf8_lossy();
-                return format!("{scheme}://{host}/{doi}");
-            }
-            return format!("{scheme}://{host}{path}");
-        }
-    }
-    t.to_string()
-}
-
 /// parse_input の結果 → find_by_ids の (pmid, doi)
 fn cite_ids(p: &resolver::AddInput) -> (Option<&str>, Option<&str>) {
     match p {
@@ -346,7 +305,7 @@ struct CiteLookup {
 }
 
 fn cite_lookup_in(db: &Db, input: &str) -> Result<Option<CiteLookup>, String> {
-    let Ok(parsed) = resolver::parse_input(&cite_id_input(input)) else {
+    let Ok(parsed) = resolver::parse_input(input) else {
         return Ok(None);
     };
     let (pmid, doi) = cite_ids(&parsed);
@@ -385,7 +344,7 @@ fn cite_register_with(
     input: &str,
     resolve: impl Fn(&resolver::AddInput) -> openref_core::Result<resolver::Resolved>,
 ) -> Result<CiteAdded, String> {
-    let parsed = resolver::parse_input(&cite_id_input(input)).map_err(err)?;
+    let parsed = resolver::parse_input(input).map_err(err)?;
     let (pmid, doi) = cite_ids(&parsed);
     let found = search::find_by_ids(&*lock(db)?, pmid, doi).map_err(err)?;
     if let Some((_, key)) = found {
@@ -3944,9 +3903,10 @@ mod chat_auth {
         let cmd = squash(&fn_body(include_str!("main.rs"), "async fn wiki_chat_auth("));
         assert!(cmd.starts_with(&squash("async fn wiki_chat_auth(")) && cmd.contains("wiki_chat_auth_action(&obj_args(args),ui_en(&app))?;"), "{cmd}");
         assert!(cmd.contains("wiki_chat::open_login_terminal(&cli,&app_dir)?;") && !cmd.contains("logout"), "{cmd}");
-        for src in [include_str!("main.rs"), include_str!("wiki_chat.rs"), include_str!("wiki_chat_gui.rs"), include_str!("wiki_gui.rs")] {
-            let code = src.split("#[cfg(test)]").next().unwrap();
-            let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        // main.rs はこの試験の行を除くため最初の #[cfg(test)] で切る。ほかは全文（試験の節の後ろの本番の関数も見る）
+        let main = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
+        for src in [main, include_str!("wiki_chat.rs"), include_str!("wiki_chat_gui.rs"), include_str!("wiki_gui.rs")] {
+            let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
             assert!(!code.contains("cli_logout") && !code.contains("\"logout\""), "ログアウトの道が残っている");
         }
     }
@@ -4305,27 +4265,38 @@ mod open_default_app {
     #[test]
     fn open_runs_in_one_place() {
         use super::parity::{fn_body, squash};
+        // 数えるのは src/ の下の全 .rs の全文（実行時に読む = 一覧を持たない・試験の節の後ろの本番の関数も入る）。
+        // 試験のコードも数える = 試験でこの字面が要るときは、この試験と同じくエスケープして書く（生で書くと 2 か所で落ちる）
+        fn rs_files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap_or_else(|e| panic!("{}: {e}", d.display())) {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rs_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rs_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.iter().any(|p| p.ends_with("src/main.rs")), "歩いた一覧に src/main.rs が無い = src/ を読めていない: {files:?}");
+        let hits: Vec<(String, usize)> = files
+            .iter()
+            .map(|p| (p.display().to_string(), std::fs::read_to_string(p).unwrap().matches("\"/usr/bin/open\"").count()))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        let n: usize = hits.iter().map(|(_, c)| c).sum();
+        assert_eq!(n, 1, "/usr/bin/open が {n} か所: {hits:?}");
+        // 関数の本体は、最初の #[cfg(test)] で切った本番の部分から引く（全文だと、本番の関数が消えてもこの試験の行に当たる）
         let body = |s: &'static str| s.split("#[cfg(test)]").next().unwrap();
-        let srcs = [
-            body(include_str!("main.rs")),
-            body(include_str!("migration.rs")),
-            body(include_str!("shelf_gui.rs")),
-            body(include_str!("wiki_asset.rs")),
-            body(include_str!("wiki_chat.rs")),
-            body(include_str!("wiki_chat_gui.rs")),
-            body(include_str!("wiki_chat_live.rs")),
-            body(include_str!("wiki_chat_log.rs")),
-            body(include_str!("wiki_gui.rs")),
-        ];
-        let n: usize = srcs.iter().map(|s| s.matches("\"/usr/bin/open\"").count()).sum();
-        assert_eq!(n, 1, "/usr/bin/open が {n} か所");
-        assert!(squash(&fn_body(srcs[0], "pub(crate) fn open_cmd")).contains("Command::new(\"/usr/bin/open\")"));
-        assert!(squash(&fn_body(srcs[0], "pub(crate) fn reveal_in_finder(")).contains("open_cmd(&reveal_args(path))"));
-        assert!(squash(&fn_body(srcs[4], "pub fn open_login_terminal(")).contains("crate::open_cmd(&login_open_args(&p))"));
+        let (main, shelf, chat) = (body(include_str!("main.rs")), body(include_str!("shelf_gui.rs")), body(include_str!("wiki_chat.rs")));
+        assert!(squash(&fn_body(main, "pub(crate) fn open_cmd")).contains("Command::new(\"/usr/bin/open\")"));
+        assert!(squash(&fn_body(main, "pub(crate) fn reveal_in_finder(")).contains("open_cmd(&reveal_args(path))"));
+        assert!(squash(&fn_body(chat, "pub fn open_login_terminal(")).contains("crate::open_cmd(&login_open_args(&p))"));
         for (src, head, want) in [
-            (srcs[0], "async fn wiki_open_path(", "if reveal { return reveal_in_finder(&abs).map(|()| true); }"),
-            (srcs[2], "pub(crate) fn shelf_reveal_book(", "reveal_in_finder(&p)"),
-            (srcs[4], "pub fn open_login_terminal(", ".map_err(|e| format!(\"open -a Terminal: {}\", crate::drop_dir_part(e)))"),
+            (main, "async fn wiki_open_path(", "if reveal { return reveal_in_finder(&abs).map(|()| true); }"),
+            (shelf, "pub(crate) fn shelf_reveal_book(", "reveal_in_finder(&p)"),
+            (chat, "pub fn open_login_terminal(", ".map_err(|e| format!(\"open -a Terminal: {}\", crate::drop_dir_part(e)))"),
         ] {
             assert!(squash(&fn_body(src, head)).contains(&squash(want)), "{head}: {want}");
         }
@@ -4407,29 +4378,6 @@ mod cite {
         .unwrap()
         .key;
         (Mutex::new(db), a, b)
-    }
-
-    #[test]
-    fn normalizes_doi_urls() {
-        let n = super::cite_id_input;
-        assert_eq!(n("  https://doi.org/10.1000%2FABC-1?utm=x#top "), "https://doi.org/10.1000/ABC-1");
-        assert_eq!(n("https://dx.doi.org/10.1000/abc-1#frag"), "https://dx.doi.org/10.1000/abc-1");
-        assert_eq!(n("<https://doi.org/10.1000/abc-1>"), "https://doi.org/10.1000/abc-1");
-        assert_eq!(n("doi: 10.1000/abc-1"), "10.1000/abc-1");
-        assert_eq!(n("DOI:10.1000/abc-1"), "10.1000/abc-1");
-        assert_eq!(n("https://pubmed.ncbi.nlm.nih.gov/123456/?from=x"), "https://pubmed.ncbi.nlm.nih.gov/123456/?from=x");
-        assert_eq!(n("liver"), "liver");
-        // 大小・前置き・末尾の句読点（parse_input は区別する = ここで揃える）
-        assert_eq!(n("HTTPS://DOI.ORG/10.1000/ABC-1"), "https://doi.org/10.1000/ABC-1");
-        assert_eq!(n("https://Pubmed.NCBI.nlm.nih.gov/123456/"), "https://pubmed.ncbi.nlm.nih.gov/123456/");
-        assert_eq!(n("Pmid: 123456"), "123456");
-        assert_eq!(n("10.1000/abc-1."), "10.1000/abc-1");
-        assert_eq!(n("（https://doi.org/10.1000/abc-1）。"), "（https://doi.org/10.1000/abc-1）", "全角の括弧は外さない（URL ではない = 照合しない）");
-        assert_eq!(n("https://doi.org/10.1016/S0140-6736(20)30183-5)."), "https://doi.org/10.1016/S0140-6736(20)30183-5", "DOI の中の括弧は残す");
-        // 先頭が非 ASCII でも panic しない（byte 4 が字の境目でない）
-        assert_eq!(n("日本語の題名"), "日本語の題名");
-        assert_eq!(n("é: x"), "é: x");
-        assert_eq!(n("ドイ:"), "ドイ:");
     }
 
     /// 照合: DOI・doi.org の URL（%xx・?・#・大小）・PubMed の URL・PMID は 1 件に・蔵書に無い識別子は item なし・語は None

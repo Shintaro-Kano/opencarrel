@@ -1,6 +1,8 @@
 /* 読み手の描き方の試験（node app/src/lib/shelf/viewer.test.mjs・実部品 ShelfViewer.svelte + jsdom）。pdf.js と IntersectionObserver は偽物 = 頼まれた render と打ち切りを数える。
    見るのは帯の出入りと後始末: 帯を出たページの描画は打ち切る（worker は頼まれた順に処理する = 打ち切らないと止まったページが通り過ぎた全部の後に回る・実機で測った）・
-   bitmap を返す・page.cleanup・倍率の変更・閉じる。字や画像が出るかは実機で見る */
+   bitmap を返す・page.cleanup・倍率の変更・閉じる。字や画像が出るかは実機で見る。
+   帯は 2 つ（描画帯 120% = 入ったら待ちへ・保持帯 220% = 出たら打ち切って捨てる）。band() は作った IO の全部に配る（= 両方の帯を一緒に出入りする）・
+   drawBand / keepBand は片方だけ。描くのは待ちから見えている所に近い順に同時 2 枚まで・隠れて 30 秒で描いたページを全部捨てる・大判の canvas の上限 */
 import assert from "node:assert/strict";
 import { setupHarness } from "../wiki/test-harness.mjs";
 
@@ -11,7 +13,6 @@ const { dom, handlers, sleep, waitFor } = setupHarness({
       // 文字の層の偽物: item ごとに span を 1 つ（本物の TextLayer と同じ数え方）
       " export class TextLayer { constructor(o) { this.o = o; } async render() { for (const it of this.o.textContentSource.items) { if (!it.str) continue; const s = document.createElement('span'); s.textContent = it.str; this.o.container.append(s); } } }",
     "pdfjs-dist/build/pdf.worker.mjs?url": "export default 'worker.js';",
-    "pdfjs-dist/web/pdf_viewer.css": "",
   },
 });
 handlers.set_ui_pref = () => null;
@@ -59,14 +60,26 @@ const resize = (w) => {
   clientW = w;
   for (const r of ros) if (!r.off) r.f([]);
 };
+/** 張られた IntersectionObserver（開くたびに空にする）。rootMargin で 描画帯（120%）/ 保持帯（220%）を見分ける */
+let ios = [];
 globalThis.IntersectionObserver = class {
-  constructor(f) {
-    globalThis.__io = f;
+  constructor(f, o) {
+    this.f = f;
+    this.margin = o?.rootMargin ?? "";
+    ios.push(this);
   }
   observe() {}
   unobserve() {}
-  disconnect() {}
+  disconnect() {
+    this.off = true;
+  }
 };
+/** 作った IO の全部に配る（外した物にも = 閉じた後・張り直した後に遅れて来る知らせ） */
+globalThis.__io = (entries) => {
+  for (const o of [...ios]) o.f(entries);
+};
+/** 今の描画帯 / 保持帯の IO（外していない最後の物） */
+const ioOf = (prefix) => ios.filter((o) => !o.off && o.margin.startsWith(prefix)).at(-1);
 globalThis.fetch = async () => new Response(new Uint8Array(1), { status: 206, headers: { "content-range": "bytes 0-0/1000" } });
 
 /** 頼まれた render の記録（来た順）。finish で描き終わる・cancel で打ち切られる */
@@ -79,6 +92,9 @@ let pageText = () => [];
 /** ページごとの文字の読みの待ち（Promise を返すとその間 read が返らない）。既定 = 待たない */
 let textGate = () => null;
 let textReads = [];
+/** ページの寸法（pt・既定 600 × 800）・本のページ数（既定 20） */
+let pageSize = () => [600, 800];
+let bookPages = 20;
 const item = (str, y = 700) => ({ str, transform: [10, 0, 0, 10, 50, y], width: str.length * 6, height: 10, fontName: "f1", hasEOL: true });
 const page = (n) => {
   if (!pages.has(n))
@@ -89,15 +105,18 @@ const page = (n) => {
         let sent = false;
         return { getReader: () => ({ read: async () => (await textGate(n), sent ? { done: true } : ((sent = true), { done: false, value: { items: pageText(n), styles: { f1: { fontFamily: "serif", ascent: 0.8, descent: -0.2 } }, lang: null } })) }) };
       },
-      getViewport: ({ scale }) => ({ width: 600 * scale, height: 800 * scale, scale, transform: [scale, 0, 0, -scale, 0, 800 * scale] }),
+      getViewport: ({ scale }) => {
+        const [w, h] = pageSize(n);
+        return { width: w * scale, height: h * scale, scale, transform: [scale, 0, 0, -scale, 0, h * scale] };
+      },
       cleanup() {
         this.cleaned++;
       },
       render({ viewport }) {
         const task = { n, viewport, cancelled: 0 };
         task.promise = new Promise((ok, no) => {
-          task.finish = ok;
-          task.fail = no;
+          task.finish = (x) => ((task.done = true), ok(x));
+          task.fail = (e) => ((task.done = true), no(e));
           task.cancel = () => {
             task.cancelled++;
             no(Object.assign(new Error("cancelled"), { name: "RenderingCancelledException" }));
@@ -119,7 +138,7 @@ let outlineCalls = 0;
 const pdfOpts = []; // getDocument に渡った引数（viewer/pdfdoc.ts を通る）
 globalThis.__pdf = (o) => (pdfOpts.push(o), {
   promise: Promise.resolve({
-    numPages: 20,
+    numPages: bookPages,
     getOutline: async () => (outlineCalls++, outline),
     getPage: async (n) => {
       await gate;
@@ -139,6 +158,16 @@ app.detailOpen = false;
 
 const el = (n) => document.querySelector(`.sh-v-page[data-page="${n}"]`);
 const band = (n, on) => globalThis.__io([{ target: el(n), isIntersecting: on }]);
+/** 片方の帯だけの知らせ（同じ callback に複数のページ = [n, on] の列） */
+const say = (prefix, list) => {
+  const o = ioOf(prefix);
+  assert.ok(o, `${prefix} の IntersectionObserver が無い`);
+  o.f(list.map(([n, on]) => ({ target: el(n), isIntersecting: on })));
+};
+const drawBand = (n, on) => say("120%", [[n, on]]);
+const keepBand = (n, on) => say("220%", [[n, on]]);
+/** 描いている途中の render（終わっていない・打ち切られていない） */
+const inflight = () => renders.filter((t) => !t.done && !t.cancelled);
 const tickle = () => sleep(1);
 const zoomIn = () => window.dispatchEvent(new KeyboardEvent("keydown", { metaKey: true, key: "=", bubbles: true, cancelable: true }));
 const book = { root: "/r", id: "b1", path: "/r/本.pdf", title: "本", size: 1000, mtime: 1 };
@@ -148,10 +177,11 @@ async function open(props = { front: true }) {
   textReads = [];
   gate = null;
   pages.clear();
+  ios = [];
   document.body.replaceChildren();
   const v = mount(ShelfViewer, { target: document.body, props: Object.defineProperties({ book, onClose() {} }, Object.getOwnPropertyDescriptors(props)) });
-  await waitFor(() => el(20));
-  assert.ok(el(20), "枠が出ない");
+  await waitFor(() => el(bookPages));
+  assert.ok(el(bookPages), "枠が出ない");
   return v;
 }
 /** この間に作られた canvas を集める */
@@ -228,15 +258,18 @@ let tests = 0;
   tests++;
 }
 
-// 飛ぶ: 通り過ぎたページは全部打ち切られ、止まったページだけが生きている
+// 飛ぶ: 通り過ぎたページは全部打ち切られ（待ちのページは描かない）、止まったページだけが生きている（同時に描くのは 2 枚まで）
 {
   const v = await open();
   for (const n of [2, 3, 4]) band(n, true);
-  await waitFor(() => renders.length === 3);
+  await waitFor(() => renders.length === 2);
+  await sleep(5);
+  assert.equal(renders.length, 2, "同時に 3 枚以上描いた");
   for (const n of [2, 3, 4]) band(n, false);
   band(9, true);
-  await waitFor(() => renders.length === 4);
-  assert.deepEqual(renders.map((t) => [t.n, t.cancelled]), [[2, 1], [3, 1], [4, 1], [9, 0]]);
+  await waitFor(() => renders.length === 3);
+  await sleep(5);
+  assert.deepEqual(renders.map((t) => [t.n, t.cancelled]), [[2, 1], [3, 1], [9, 0]]);
   unmount(v);
   tests++;
 }
@@ -603,6 +636,302 @@ let tests = 0;
   tests++;
 }
 
+
+// ---- 2 つの帯・待ち・隠れて 30 秒・canvas の上限 ----
+/** 描いている途中の render を 1 つ（来た順の最初）描き終える。返り値 = ページ */
+async function finishOne() {
+  assert.ok(await waitFor(() => inflight().length), "描いている途中の render が無い");
+  const t = inflight()[0];
+  t.finish();
+  await tickle();
+  return t.n;
+}
+
+// 描画帯を出ても保持帯の中なら捨てない・保持帯を出ると捨てて page.cleanup 1 回（2 つの IO のどちらが先に知らせても同じ）・
+// 保持帯の IO が知らせる前のページは外と見なさない・描いている途中で描画帯だけを出たら打ち切らない / 保持帯を出たら打ち切る
+{
+  const v = await open();
+  assert.ok(ioOf("120%") && ioOf("220%"), "描画帯（120%）と保持帯（220%）の IntersectionObserver が無い");
+  for (const [n, order] of [[1, ["120%", "220%"]], [2, ["220%", "120%"]]]) {
+    for (const p of order) say(p, [[n, true]]);
+    assert.ok(await waitFor(() => inflight().some((t) => t.n === n)), `ページ ${n} を描かない（${order}）`);
+    inflight().find((t) => t.n === n).finish();
+    assert.ok(await waitFor(() => el(n).querySelector("canvas")), `ページ ${n} が枠に入らない（${order}）`);
+    const c = el(n).querySelector("canvas");
+    drawBand(n, false);
+    await tickle();
+    assert.deepEqual([el(n).querySelector("canvas") === c, c.width > 0, page(n).cleaned], [true, true, 0], `描画帯を出ただけ（保持帯の中）で捨てた（${order}）`);
+    drawBand(n, true);
+    await tickle();
+    assert.equal(renders.filter((t) => t.n === n).length, 1, `保持帯の中で描画帯に戻ったページを描き直した（${order}）`);
+    for (const p of order) say(p, [[n, false]]);
+    await waitFor(() => page(n).cleaned);
+    assert.deepEqual([el(n).children.length, c.width, page(n).cleaned], [0, 0, 1], `保持帯を出たページを捨てない / cleanup が 1 回でない（${order}）`);
+  }
+  // 保持帯の IO がまだ知らせていない = 描画帯を出ても外と見なさない（描き終えたら置く）
+  drawBand(3, true);
+  assert.ok(await waitFor(() => inflight().some((t) => t.n === 3)));
+  drawBand(3, false);
+  inflight().find((t) => t.n === 3).finish();
+  assert.ok(await waitFor(() => el(3).querySelector("canvas")), "保持帯の IO が知らせる前に描き終えたページを置かない");
+  assert.equal(renders.find((t) => t.n === 3).cancelled, 0, "保持帯の IO が知らせる前のページの描画を打ち切った");
+  // 描いている途中で描画帯だけを出た = 打ち切らない・描き終えたら置く
+  keepBand(4, true);
+  drawBand(4, true);
+  assert.ok(await waitFor(() => inflight().some((t) => t.n === 4)));
+  drawBand(4, false);
+  await tickle();
+  assert.equal(renders.find((t) => t.n === 4).cancelled, 0, "描画帯だけを出た描きかけを打ち切った");
+  inflight().find((t) => t.n === 4).finish();
+  assert.ok(await waitFor(() => el(4).querySelector("canvas")), "描画帯だけを出た描きかけのページを置かない");
+  // 描いている途中で保持帯を出た = 打ち切る
+  keepBand(5, true);
+  drawBand(5, true);
+  assert.ok(await waitFor(() => inflight().some((t) => t.n === 5)));
+  drawBand(5, false);
+  keepBand(5, false);
+  await tickle();
+  assert.equal(renders.find((t) => t.n === 5).cancelled, 1, "保持帯を出た描きかけを打ち切らない");
+  unmount(v);
+  tests++;
+}
+
+// 見えている所に近い順に同時 2 枚まで（同じ距離は先に入った方）・ズームの描き直しも同時 2 枚まで
+{
+  const desc = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetTop");
+  const descH = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetHeight");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", { configurable: true, get() { const p = Number(this.dataset?.page); return p ? (p - 1) * 812 : 0; } });
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", { configurable: true, get() { return this.dataset?.page ? 800 : 0; } });
+  try {
+    const v = await open();
+    const sc = document.querySelector(".sh-v-body");
+    Object.defineProperty(sc, "clientHeight", { value: 800, configurable: true });
+    sc.scrollTop = 4 * 812; // 見えている所の真ん中 = 5 ページ目の真ん中
+    // 開いた直後と同じ = 1 つの callback に何枚も。真ん中からの距離 = 9: 3248・7: 1624・3: 1624・6: 812・5: 0・4: 812
+    const list = [9, 7, 3, 6, 5, 4];
+    say("220%", list.map((n) => [n, true]));
+    say("120%", list.map((n) => [n, true]));
+    let maxIn = 0;
+    const order = [];
+    for (let i = 0; i < list.length; i++) {
+      assert.ok(await waitFor(() => inflight().length), "描いている途中の render が無い");
+      await tickle();
+      maxIn = Math.max(maxIn, inflight().length);
+      order.push(await finishOne());
+    }
+    assert.ok(maxIn <= 2, `同時に 3 枚以上描いた: ${maxIn}`);
+    assert.deepEqual(renders.map((t) => t.n), [5, 6, 4, 7, 3, 9], "見えている所に近い順に描かない（同じ距離は先に入った方）");
+    // ズーム = 帯の 6 枚を描き直す: 同時 2 枚まで・近い順
+    const before = renders.length;
+    zoomIn();
+    maxIn = 0;
+    for (let i = 0; i < list.length; i++) {
+      assert.ok(await waitFor(() => inflight().length), "ズームの後に描き直さない");
+      await tickle();
+      maxIn = Math.max(maxIn, inflight().length);
+      await finishOne();
+    }
+    assert.ok(maxIn <= 2, `ズームの描き直しで同時に 3 枚以上描いた: ${maxIn}`);
+    assert.deepEqual(renders.slice(before).map((t) => t.n), [5, 6, 4, 7, 3, 9], "ズームの描き直しが近い順でない");
+    unmount(v);
+  } finally {
+    Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", desc);
+    Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", descH);
+  }
+  tests++;
+}
+
+// 待ちのまま描画帯を出たページは描かない（保持帯の中でも）
+{
+  const v = await open();
+  say("220%", [1, 2, 3, 4].map((n) => [n, true]));
+  say("120%", [1, 2, 3, 4].map((n) => [n, true]));
+  assert.ok(await waitFor(() => renders.length === 2));
+  say("120%", [[3, false], [4, false]]);
+  await finishOne();
+  await finishOne();
+  await sleep(10);
+  assert.deepEqual(renders.map((t) => t.n), [1, 2], "待ちのまま描画帯を出たページを描いた");
+  unmount(v);
+  tests++;
+}
+
+// 隠れて 30 秒 = 描いたページを全部捨てる・描きかけを止める・待ちを空に（その前に戻れば捨てない）・戻ると帯を描き直す（同時 2 枚まで）・
+// 枠の寸法とスクロール位置は同じ・閉じたらタイマーと 2 つの IO を外す
+{
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const hidden = [];
+  globalThis.setTimeout = (f, ms, ...a) => {
+    if (ms !== 30000) return realSet(f, ms, ...a);
+    const h = { f, cleared: false };
+    hidden.push(h);
+    return h;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (hidden.includes(id)) id.cleared = true;
+    else realClear(id);
+  };
+  try {
+    app.dropActive = false;
+    const v = await open({
+      get front() {
+        return !app.dropActive;
+      },
+    });
+    const sc = document.querySelector(".sh-v-body");
+    sc.scrollTop = 1234;
+    const five = [1, 2, 3, 4, 5];
+    say("220%", five.map((n) => [n, true]));
+    say("120%", five.map((n) => [n, true]));
+    await finishOne();
+    await finishOne();
+    assert.ok(await waitFor(() => el(1).querySelector("canvas") && el(2).querySelector("canvas") && inflight().length === 2), "前提: 1・2 を描いて 3・4 を描いている途中にならない");
+    const [c1, c2] = [el(1).querySelector("canvas"), el(2).querySelector("canvas")];
+    const size = [el(1).style.width, el(1).style.height];
+    // 30 秒より前に戻る = 捨てない
+    app.dropActive = true;
+    await sleep(5);
+    assert.equal(hidden.length, 1, "隠れても 30 秒のタイマーを掛けない");
+    app.dropActive = false;
+    await sleep(5);
+    assert.ok(hidden[0].cleared, "前面に戻っても 30 秒のタイマーを外さない");
+    assert.ok(el(1).querySelector("canvas") === c1 && c1.width > 0, "30 秒より前に戻ったのに捨てた");
+    // 隠れて 30 秒
+    app.dropActive = true;
+    await sleep(5);
+    const busy = inflight();
+    assert.deepEqual(busy.map((t) => t.n), [3, 4], "前提: 3・4 を描いている途中でない");
+    hidden.at(-1).f();
+    await tickle();
+    assert.deepEqual([c1.width, c2.width, el(1).children.length, el(2).children.length], [0, 0, 0, 0], "隠れて 30 秒で描いたページを捨てない");
+    assert.deepEqual(busy.map((t) => t.cancelled), [1, 1], "隠れて 30 秒で描きかけを止めない");
+    await waitFor(() => page(1).cleaned && page(2).cleaned);
+    assert.deepEqual([page(1).cleaned, page(2).cleaned], [1, 1], "隠れて 30 秒で捨てたページの cleanup が 1 回でない");
+    assert.deepEqual([el(1).style.width, el(1).style.height, sc.scrollTop], [...size, 1234], "隠れて 30 秒で枠の寸法かスクロール位置が変わった");
+    const n0 = renders.length;
+    await sleep(10);
+    assert.equal(renders.length, n0, "隠れている間に描いた");
+    // 戻る = 帯を近い順（jsdom = 同じ距離 = 入った順）に描き直す。待ちが空でないと、待っていた 5 が先に出る
+    app.dropActive = false;
+    assert.ok(await waitFor(() => renders.length === n0 + 2), "前面に戻っても帯を描き直さない");
+    await sleep(5);
+    assert.deepEqual(renders.slice(n0).map((t) => t.n), [1, 2], "隠れて 30 秒の後に待ちが残った（戻ったら前の待ちから描いた）/ 同時に 3 枚以上");
+    for (let i = 0; i < 5; i++) await finishOne();
+    assert.ok(await waitFor(() => five.every((n) => el(n).querySelector("canvas"))), "戻った後に帯の全部を描き直さない");
+    assert.equal(sc.scrollTop, 1234, "戻った後にスクロール位置が変わった");
+    // 閉じたらタイマーを外す
+    app.dropActive = true;
+    await sleep(5);
+    const h = hidden.at(-1);
+    unmount(v);
+    assert.ok(h.cleared, "閉じても 30 秒のタイマーが残った");
+    assert.ok(ios.length >= 2 && ios.every((o) => o.off), "閉じても IntersectionObserver を 2 つとも外さない");
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+    app.dropActive = false;
+  }
+  tests++;
+}
+
+// 400% の大判 = canvas の総ピクセルが 2^25 以下・CSS の寸法（canvas と枠）は今と同じ式の値・A4 は 400%・dpr 2 で今と同じ実寸・
+// ctx に変換を掛けない（pdf.js の白い下塗りは ctx の変換のまま canvas の全面を塗る = 恒等なら全面）
+{
+  const realDpr = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+  Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true, writable: true });
+  // A4 / A3 / A0 / 縦長の大判（4 = 「描く viewport ÷ 下げた倍率」で CSS を出すと浮動小数で 1 px ずれる寸法 = 今の式のままか見る）
+  const sizes = { 1: [595.276, 841.89], 2: [841.89, 1190.551], 3: [2383.937, 3370.394], 4: [913.5, 3401.326] };
+  pageSize = (n) => sizes[n] ?? [600, 800];
+  try {
+    const v = await open();
+    for (let i = 0; i < 12; i++) {
+      zoomIn(); // 1.15 倍ずつ・上限 400%
+      await tickle();
+    }
+    await sleep(5);
+    for (const n of [1, 2, 3, 4]) {
+      band(n, true);
+      assert.ok(await waitFor(() => inflight().some((t) => t.n === n)), `ページ ${n} を描かない`);
+      const t = inflight().find((t) => t.n === n);
+      t.finish();
+      assert.ok(await waitFor(() => el(n).querySelector("canvas")), `ページ ${n} が枠に入らない`);
+      assert.equal(el(n).classList.contains("sh-v-failed"), false, `ページ ${n} の描画が失敗した`);
+      const c = el(n).querySelector("canvas");
+      const [w, h] = sizes[n];
+      const css = [`${Math.floor((w * 8) / 2)}px`, `${Math.floor((h * 8) / 2)}px`]; // 今の式 = floor(寸法 × 400% × dpr 2 ÷ dpr 2)
+      assert.deepEqual([c.style.width, c.style.height], css, `ページ ${n} の canvas の CSS の寸法が変わった`);
+      assert.deepEqual([el(n).style.width, el(n).style.height], css, `ページ ${n} の枠の CSS の寸法が変わった`);
+      assert.ok(c.width * c.height <= 2 ** 25, `ページ ${n} の canvas が 2^25 を超えた: ${c.width}×${c.height}`);
+      assert.deepEqual([c.width, c.height], [Math.floor(t.viewport.width), Math.floor(t.viewport.height)], `ページ ${n} の canvas の実寸と描く viewport が合わない`);
+      if (n === 1) assert.deepEqual([c.width, c.height, t.viewport.scale], [Math.floor(w * 8), Math.floor(h * 8), 8], "A4 の 400%・dpr 2 の canvas が今と同じ実寸でない");
+      else assert.ok(t.viewport.scale < 8, `大判のページ ${n} の倍率が下がらない`);
+      band(n, false);
+    }
+    unmount(v);
+  } finally {
+    if (realDpr) Object.defineProperty(window, "devicePixelRatio", realDpr);
+    else delete window.devicePixelRatio;
+    pageSize = () => [600, 800];
+  }
+  tests++;
+}
+
+// 300 ページの本を端まで速く送る（1 段ごとに描画帯 4 枚・保持帯 8 枚が 3 ページずつ下へ・描きかけは 1 段に 1 枚だけ描き終わる）:
+// 同時の描画は 2 枚まで・生きている canvas は保持帯の枚数 + 2 まで
+{
+  bookPages = 300;
+  try {
+    const v = await open();
+    const { made, stop } = trackCanvas();
+    const N = bookPages;
+    const win = (a, len) => new Set(Array.from({ length: len }, (_, i) => a + i).filter((n) => n >= 1 && n <= N));
+    let d0 = new Set();
+    let k0 = new Set();
+    const stats = { started: 0, cancelled: 0, maxInflight: 0, maxLive: 0, outsideSlotTicks: 0 };
+    const live = () => made.filter((c) => c.width > 0 && c.style.width).length;
+    const sample = (d) => {
+      const f = inflight();
+      stats.maxInflight = Math.max(stats.maxInflight, f.length);
+      stats.maxLive = Math.max(stats.maxLive, live());
+      stats.outsideSlotTicks += f.filter((t) => !d.has(t.n)).length; // 描画帯の外のページで埋まっている描画の枠
+    };
+    for (let k = 1; k <= N - 3; k += 3) {
+      const d1 = win(k, 4);
+      const k1 = win(k - 2, 8);
+      const kin = [...k1].filter((n) => !k0.has(n)).map((n) => [n, true]);
+      const kout = [...k0].filter((n) => !k1.has(n)).map((n) => [n, false]);
+      const din = [...d1].filter((n) => !d0.has(n)).map((n) => [n, true]);
+      const dout = [...d0].filter((n) => !d1.has(n)).map((n) => [n, false]);
+      if (ioOf("220%") && kin.length) say("220%", kin);
+      if (din.length || dout.length) say("120%", [...dout, ...din]);
+      if (ioOf("220%") && kout.length) say("220%", kout);
+      d0 = d1;
+      k0 = k1;
+      await sleep(0);
+      sample(d1);
+      const t = inflight()[0];
+      if (t) t.finish();
+      await sleep(0);
+      sample(d1);
+    }
+    for (let i = 0; i < 20 && inflight().length; i++) {
+      inflight()[0].finish();
+      await sleep(1);
+      sample(d0);
+    }
+    stats.started = renders.length;
+    stats.cancelled = renders.filter((t) => t.cancelled).length;
+    stop();
+    globalThis.__shelfStats = stats;
+    assert.ok(stats.maxInflight <= 2, `端まで速く送ったら同時に 3 枚以上描いた: ${stats.maxInflight}`);
+    assert.ok(stats.maxLive <= 10, `端まで速く送ったら生きている canvas が保持帯の枚数 + 2 を超えた: ${stats.maxLive}`);
+    unmount(v);
+  } finally {
+    bookPages = 20;
+  }
+  tests++;
+}
 
 // ---- 文字・目次・検索 ----
 const btn = (label) => [...document.querySelectorAll(".sh-v-bar button")].find((b) => b.textContent.trim() === label);
@@ -1351,6 +1680,187 @@ const enter = (input) => input.dispatchEvent(new KeyboardEvent("keydown", { key:
   tests++;
 }
 
+// 描きかけ 2 枚が getPage で待ったまま（畳んだ文書の getPage は返らないことがある）失敗 → 再試行: 前の 2 つの IO を外す・新しい文書で同時 2 枚を描く・
+// 前の文書の IO の知らせ（外していなければ届く）が新しい文書の描画を動かさない・前の文書の getPage が後から返っても同時は 2 枚まで・新しい文書の描画は止まらない
+{
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng = o.range), real(o));
+  let wake;
+  const late = new Promise((ok) => (wake = ok));
+  pageGate = (n) => (n === 3 || n === 4 ? late : null);
+  const v = await open();
+  const both = (n, on) => (keepBand(n, on), drawBand(n, on));
+  both(3, true);
+  both(4, true);
+  await tickle();
+  assert.equal(renders.length, 0, "前提: getPage を待っているのに render を頼んだ");
+  rng.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  const old = [...ios];
+  pageGate = () => null;
+  [...document.querySelectorAll(".sh-v-center button")].find((x) => x.textContent === "再試行").click();
+  assert.ok(old.length >= 2 && old.every((o) => o.off), "再試行で前の IntersectionObserver を 2 つとも外さない");
+  const fresh = () => ["120%", "220%"].every((p) => ioOf(p) && !old.includes(ioOf(p)));
+  await waitFor(() => el(20) && fresh());
+  assert.ok(fresh(), "前提: 再試行の後に新しい IntersectionObserver が無い");
+  both(5, true);
+  both(6, true);
+  await waitFor(() => inflight().length === 2);
+  assert.deepEqual(inflight().map((t) => t.n).sort(), [5, 6], "再試行の後に新しい文書で同時 2 枚を描かない（前の文書の getPage の待ちを数に残した）");
+  // 本物の IO は外せば知らせない = 外していない前の IO だけに配る
+  for (const o of old) if (!o.off) o.f([5, 6].map((n) => ({ target: el(n), isIntersecting: false })));
+  for (const o of old) if (!o.off) o.f([9].map((n) => ({ target: el(n), isIntersecting: true })));
+  await tickle();
+  assert.deepEqual(
+    [renders.filter((t) => t.cancelled).map((t) => t.n), renders.some((t) => t.n === 9)],
+    [[], false],
+    "前の文書の IO の知らせが新しい文書の描画を動かした",
+  );
+  both(7, true);
+  both(8, true);
+  await tickle();
+  wake(); // 前の文書の getPage が遅れて返る
+  await tickle();
+  await tickle();
+  assert.deepEqual(inflight().map((t) => t.n).sort(), [5, 6], "前の文書の getPage が遅れて返ったら同時が 2 枚を超えた");
+  assert.ok(!renders.some((t) => t.n === 3 || t.n === 4), "前の文書の描きかけが render を頼んだ");
+  for (const n of [5, 6]) inflight().find((t) => t.n === n).finish();
+  await waitFor(() => inflight().length === 2);
+  assert.deepEqual(inflight().map((t) => t.n).sort(), [7, 8], "前の文書の getPage が返った後に新しい文書の描画が止まった");
+  for (const t of inflight()) t.finish();
+  await waitFor(() => [5, 6, 7, 8].every((n) => el(n).querySelector("canvas")));
+  assert.ok([5, 6, 7, 8].every((n) => el(n).querySelector("canvas")), "新しい文書のページが枠に入らない");
+  unmount(v);
+  globalThis.__pdf = real;
+  tests++;
+}
+
+// getPage を待つ描きかけ（まだ描き始めていない）は待ちと同じ = 保持帯を出た・描画帯を出たら同時の枠を返す（返さないと、読めない所で止まった
+// 2 枚が読めている所の描画を塞ぐ）。後から getPage が返っても描かない・同時は 2 枚まで・次へ進む・待つ間に入り直したページは 1 回だけ描く
+{
+  let wake;
+  const late = new Promise((ok) => (wake = ok));
+  const stuck = new Set([3, 4, 5, 6]);
+  pageGate = (n) => (stuck.has(n) ? late : null);
+  const v = await open();
+  const both = (n, on) => (keepBand(n, on), drawBand(n, on));
+  const busy = () => inflight().map((t) => t.n).sort((a, b) => a - b);
+  both(3, true);
+  both(4, true);
+  await tickle();
+  assert.equal(renders.length, 0, "前提: getPage を待っているのに render を頼んだ");
+  keepBand(3, false); // 保持帯の知らせが先（描画帯の「出た」はまだ = 保持帯の「出た」だけで枠を返す）
+  keepBand(4, false);
+  both(10, true);
+  both(11, true);
+  await waitFor(() => inflight().length === 2);
+  assert.deepEqual(busy(), [10, 11], "保持帯を出た getPage 待ちが同時の枠を返さない（帯の外で止まった 2 枚が描画を塞ぐ）");
+  drawBand(3, false);
+  drawBand(4, false);
+  for (const t of inflight()) t.finish();
+  await waitFor(() => el(10).querySelector("canvas") && el(11).querySelector("canvas"));
+  both(5, true);
+  both(6, true);
+  await tickle();
+  assert.equal(inflight().length, 0, "前提: getPage を待っているのに render を頼んだ（5・6）");
+  drawBand(5, false); // 保持帯の中のまま
+  drawBand(6, false);
+  both(12, true);
+  both(13, true);
+  await waitFor(() => inflight().length === 2);
+  assert.deepEqual(busy(), [12, 13], "描画帯を出た getPage 待ちが同時の枠を返さない");
+  both(14, true);
+  both(15, true);
+  await tickle();
+  wake(); // 枠を返した 3〜6 の getPage が遅れて返る
+  await tickle();
+  await tickle();
+  assert.deepEqual(busy(), [12, 13], "枠を返した getPage 待ちが後から返ったら同時が 2 枚を超えた");
+  assert.ok(!renders.some((t) => stuck.has(t.n)), "枠を返した getPage 待ちが後から返って render を頼んだ");
+  for (const t of inflight()) t.finish();
+  await waitFor(() => inflight().length === 2);
+  assert.deepEqual(busy(), [14, 15], "枠を返した getPage 待ちが後から返った後に次のページへ進まない（数が狂った）");
+  for (const t of inflight()) t.finish();
+  await waitFor(() => el(14).querySelector("canvas") && el(15).querySelector("canvas"));
+  // 待つ間に描画帯を出て入り直す = 返ったら 1 回だけ描く
+  let wake7;
+  const late7 = new Promise((ok) => (wake7 = ok));
+  pageGate = (n) => (n === 7 ? late7 : null);
+  both(7, true);
+  await tickle();
+  drawBand(7, false);
+  drawBand(7, true);
+  await tickle();
+  wake7();
+  await waitFor(() => inflight().some((t) => t.n === 7));
+  await tickle();
+  assert.equal(renders.filter((t) => t.n === 7).length, 1, "getPage を待つ間に描画帯を出て入り直したページを 2 度頼んだ");
+  inflight().find((t) => t.n === 7).finish();
+  assert.ok(await waitFor(() => el(7).querySelector("canvas")), "getPage を待つ間に入り直したページが枠に入らない");
+  pageGate = () => null;
+  unmount(v);
+  tests++;
+}
+
+// getPage を待つ描きかけが返らないまま、ズーム（描き直し）・隠れて 30 秒 → 戻る: その後に読めるページを同時 2 枚で描く（止まった呼び出しに枠を残さない）
+{
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const hidden = [];
+  globalThis.setTimeout = (f, ms, ...a) => {
+    if (ms !== 30000) return realSet(f, ms, ...a);
+    const h = { f, cleared: false };
+    hidden.push(h);
+    return h;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (hidden.includes(id)) id.cleared = true;
+    else realClear(id);
+  };
+  try {
+    const once = new Set([3, 4]); // 最初の getPage だけ返らない（2 度目からは読める）
+    pageGate = (n) => (once.delete(n) ? never() : null);
+    app.dropActive = false;
+    const v = await open({
+      get front() {
+        return !app.dropActive;
+      },
+    });
+    const both = (n, on) => (keepBand(n, on), drawBand(n, on));
+    both(3, true);
+    both(4, true);
+    await tickle();
+    assert.equal(renders.length, 0, "前提: getPage を待っているのに render を頼んだ");
+    zoomIn();
+    await waitFor(() => inflight().length === 2);
+    assert.deepEqual(inflight().map((t) => t.n).sort(), [3, 4], "ズームの後に読めるページを描かない（返らない getPage 待ちが枠を持ったまま）");
+    for (const t of inflight()) t.finish();
+    await waitFor(() => el(3).querySelector("canvas") && el(4).querySelector("canvas"));
+    once.add(5).add(6);
+    both(5, true);
+    both(6, true);
+    await tickle();
+    assert.equal(inflight().length, 0, "前提: getPage を待っているのに render を頼んだ（5・6）");
+    app.dropActive = true;
+    await sleep(5);
+    hidden.at(-1).f();
+    await tickle();
+    app.dropActive = false;
+    await waitFor(() => inflight().length === 2);
+    assert.equal(inflight().length, 2, "隠れて 30 秒の後に戻っても読めるページを同時 2 枚で描かない（返らない getPage 待ちが枠を持ったまま）");
+    for (let i = 0; i < 4; i++) await finishOne();
+    assert.ok(await waitFor(() => [3, 4, 5, 6].every((n) => el(n).querySelector("canvas"))), "隠れて 30 秒の後に戻って帯の全部を描かない");
+    unmount(v);
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+    app.dropActive = false;
+    pageGate = () => null;
+  }
+  tests++;
+}
+
 // 開く途中で range が読めない（失敗の画面）→ 同じ試みの pdf.js が後から開けても、失敗の画面のまま（勝手に本へ戻ると、読めなかった区間の
 // ページは頼み直されず ✕ も付かない白のまま残る）。開き直すのは「再試行」だけ
 {
@@ -1526,5 +2036,5 @@ const enter = (input) => input.dispatchEvent(new KeyboardEvent("keydown", { key:
   tests++;
 }
 
-console.log(`shelf viewer: ok (${tests} tests)`);
+console.log(`shelf viewer: ok (${tests} tests)`, globalThis.__shelfStats ?? "");
 process.exit(0);

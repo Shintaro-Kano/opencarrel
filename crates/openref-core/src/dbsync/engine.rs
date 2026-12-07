@@ -65,10 +65,7 @@ pub fn record_skip(conn: &Connection, device: &str, file: &str, line: Option<i64
         }
         r[..end].to_string()
     });
-    let sha = raw.map(|r| {
-        use sha2::Digest;
-        super::files::hex(&sha2::Sha256::digest(r.as_bytes()))
-    });
+    let sha = raw.map(|r| crate::util::sha256_hex(r.as_bytes()));
     conn.prepare_cached(
         "INSERT INTO sync_skipped (device, file, line, reason, head, raw, raw_sha)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7

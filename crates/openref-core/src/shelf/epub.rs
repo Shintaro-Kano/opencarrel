@@ -595,7 +595,8 @@ pub fn extract_cover(path: &Path, tmp: &Path) -> std::result::Result<PathBuf, St
     Ok(out)
 }
 
-/// 試験の道具（app の試験も使う = cfg(test) の外。小さな zip を組むだけ・本番の経路からは呼ばない）
+/// 試験の道具（app の試験は feature test-support で使う。小さな zip を組むだけ・本番のビルドには入らない）
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod tests_support {
     use std::io::Write;
@@ -615,8 +616,8 @@ pub mod tests_support {
 }
 
 /// 試験用の zip を書く（STORED と DEFLATE・CRC は 0 = 読み手は CRC を見ない）。entries = (名前, 中身, 圧縮するか)
-#[doc(hidden)]
-pub fn write_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
+#[cfg(any(test, feature = "test-support"))]
+fn write_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
     let mut out = Vec::new();
     let mut cd = Vec::new();
     for (name, data, deflate) in entries {

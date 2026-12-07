@@ -11,6 +11,8 @@
     this.locales = typeof locales === "string" ? { "en-US": locales } : locales || {};
     this.itemsById = {};
     this.engine = null;
+    /** citeproc に要求された言語（要求順・重複なし）。足りない言語を呼び手が取り揃えて作り直すための記録 */
+    this.requested = [];
   }
 
   /** itemsById: { key: CSL-JSON item（id フィールドは自動付与） } */
@@ -34,6 +36,7 @@
       var self = this;
       var sys = {
         retrieveLocale: function (lang) {
+          if (self.requested.indexOf(lang) < 0) self.requested.push(lang);
           return self.locales[lang] || self.locales["en-US"];
         },
         retrieveItem: function (id) {

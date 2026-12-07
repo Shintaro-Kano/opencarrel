@@ -370,6 +370,7 @@ fn list_items(db: &mut Db, a: &Value) -> Result<Value> {
         // desc の省略は GUI のメニューで別の項目へ移ったときと同じ向き（誌名 = A→Z・日付 = 新しい順）
         desc: desc.unwrap_or(sort.as_deref().map(str::trim) != Some("journal")),
         sort,
+        year: None,
     };
     let rows = search::list_items(db, &f)?;
     Ok(json!({"count": rows.len(), "limit": limit, "items": rows.iter().map(item_summary).collect::<Vec<_>>()}))
@@ -520,9 +521,10 @@ fn export_bibtex(db: &mut Db, a: &Value) -> Result<Value> {
     if keys.is_empty() {
         return Err(bad("keys か collection を指定してください"));
     }
+    let found = search::get_by_keys(db, &keys)?;
     let mut entries = Vec::new();
     for k in &keys {
-        let item = search::get_by_key(db, k)?.ok_or_else(|| CoreError::NotFound(format!("item {k}")))?;
+        let item = found.get(k).ok_or_else(|| CoreError::NotFound(format!("item {k}")))?;
         entries.push(bibtex::item_to_bibtex(&item.csl, &item.key));
     }
     Ok(json!({"count": entries.len(), "bibtex": entries.join("\n\n")}))
@@ -537,9 +539,10 @@ fn export_kb_manifest(db: &mut Db, a: &Value) -> Result<Value> {
         )?;
         keys = stmt.query_map(rusqlite::params![since], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
     }
+    let found = search::get_by_keys(db, &keys)?;
     let mut records = Vec::new();
     for k in &keys {
-        if let Some(item) = search::get_by_key(db, k)? {
+        if let Some(item) = found.get(k) {
             records.push(kbmanifest::manifest_record(&item.key, &item.csl, &item.date_added));
         }
     }
@@ -702,12 +705,10 @@ fn remove_tag(db: &mut Db, a: &Value) -> Result<Value> {
 
 fn set_tags(db: &mut Db, a: &Value) -> Result<Value> {
     let key = req_str(a, "key")?;
-    for t in str_list(a, "add")? {
-        edit::add_tag(db, &key, &t)?;
-    }
-    for t in str_list(a, "remove")? {
-        edit::remove_tag(db, &key, t.trim())?;
-    }
+    // 両方の引数を読んでから 1 つの書込で付け外す（途中で断ると半分だけ付いた状態が残る）
+    let add = str_list(a, "add")?;
+    let remove = str_list(a, "remove")?;
+    edit::set_tags(db, &key, &add, &remove)?;
     Ok(json!({"key": key, "tags": item_tags(db, &key)?}))
 }
 
@@ -1990,6 +1991,125 @@ mod tests {
         call_ok(&mut db, "trash_item", json!({"key": key}));
         assert_eq!(item_tags(&db, &key).unwrap(), want_tags);
         assert!(call_ok(&mut db, "get_item", json!({"key": key}))["deleted_at"].is_string());
+    }
+
+    /// BibTeX の書き出しは keys をまとめて引く（50 件でも問い合わせの数は件数に比例しない）。順序・重複は入力どおり・
+    /// 無い key（ゴミ箱の item を含む）は入力の順で最初の 1 つが NotFound
+    #[test]
+    fn export_bibtex_reads_keys_in_bulk() {
+        use std::cell::Cell;
+        thread_local!(static QUERIES: Cell<usize> = const { Cell::new(0) });
+        fn tick(_: &str, _: std::time::Duration) {
+            QUERIES.with(|c| c.set(c.get() + 1));
+        }
+
+        let mut db = Db::open_in_memory().unwrap();
+        let keys: Vec<String> = (0..50).map(|i| format!("BIB{i:05}")).collect();
+        for (i, k) in keys.iter().enumerate() {
+            let csl = json!({"type": "article-journal", "title": format!("T{i}"), "author": [{"family": "Kato"}], "issued": {"date-parts": [[2026]]}});
+            db.conn.execute("INSERT INTO items (key, csl) VALUES (?1, ?2)", rusqlite::params![k, csl.to_string()]).unwrap();
+        }
+        let want: Vec<String> = keys
+            .iter()
+            .map(|k| {
+                let it = search::get_by_key(&db, k).unwrap().unwrap();
+                bibtex::item_to_bibtex(&it.csl, &it.key)
+            })
+            .collect();
+        db.conn.profile(Some(tick));
+        QUERIES.with(|c| c.set(0));
+        let v = call_ok(&mut db, "export_bibtex", json!({"keys": keys}));
+        let q = QUERIES.with(|c| c.get());
+        db.conn.profile(None);
+        assert_eq!(v["count"], 50);
+        assert_eq!(v["bibtex"], want.join("\n\n"));
+        assert!(q <= 2, "問い合わせ {q} 回（件数 50 に比例しない）");
+
+        let v = call_ok(&mut db, "export_bibtex", json!({"keys": [keys[2], keys[0], keys[2]]}));
+        assert_eq!(v["count"], 3);
+        assert_eq!(v["bibtex"], [want[2].as_str(), want[0].as_str(), want[2].as_str()].join("\n\n"), "順序・重複は入力どおり");
+
+        edit::trash(&db, &keys[1]).unwrap();
+        let e = call(&mut db, "export_bibtex", &json!({"keys": [keys[0], "NOSUCH01", keys[1], "NOSUCH02"]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::NotFound(m) if m == "item NOSUCH01"));
+        let e = call(&mut db, "export_bibtex", &json!({"keys": [keys[0], keys[1], "NOSUCH01"]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::NotFound(m) if m == format!("item {}", keys[1])), "ゴミ箱の item は無い key と同じ");
+    }
+
+    /// KB manifest と bibtex_entries は入力の順・重複のまま返し、無い key・ゴミ箱の item は飛ばす
+    #[test]
+    fn manifest_and_entries_keep_input_order() {
+        let mut db = Db::open_in_memory().unwrap();
+        for k in ["ORD00001", "ORD00002", "ORD00003"] {
+            db.conn
+                .execute("INSERT INTO items (key, csl) VALUES (?1, ?2)", rusqlite::params![k, json!({"type": "article-journal", "title": k}).to_string()])
+                .unwrap();
+        }
+        edit::trash(&db, "ORD00003").unwrap();
+        let keys = json!(["ORD00002", "NOSUCH01", "ORD00001", "ORD00002", "ORD00003"]);
+        let v = call_ok(&mut db, "export_kb_manifest", json!({"keys": keys}));
+        let got: Vec<&str> = v["records"].as_array().unwrap().iter().map(|r| r["refract_key"].as_str().unwrap()).collect();
+        assert_eq!(got, ["ORD00002", "ORD00001", "ORD00002"]);
+        assert_eq!(v["count"], 3);
+        let v = call_ok(&mut db, "bibtex_entries", json!({"keys": keys}));
+        let got: Vec<&str> = v.as_array().unwrap().iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(got, ["ORD00002", "ORD00001", "ORD00002"]);
+    }
+
+    /// set_tags は全部か無か: 名前・引数の誤りは何も書かずに断る・無い key でラベルを作らない・
+    /// 両方にある名前は外れる（足してから外す = ラベルは残る）
+    #[test]
+    fn set_tags_is_all_or_nothing() {
+        let (mut db, key) = seeded_db();
+        let n_tags = |db: &Db| db.conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get::<_, i64>(0)).unwrap();
+        let tags0 = item_tags(&db, &key).unwrap();
+        let n0 = n_tags(&db);
+
+        let e = call(&mut db, "set_tags", &json!({"key": key, "add": ["a", " "]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::BadInput(_)));
+        assert_eq!(item_tags(&db, &key).unwrap(), tags0, "空の名前があれば a も付かない");
+        assert_eq!(n_tags(&db), n0, "ラベルも作らない");
+
+        let e = call_err(&mut db, "set_tags", json!({"key": key, "add": ["b"], "remove": "x"}));
+        assert!(e.contains("引数 remove は文字列の配列"), "{e}");
+        assert_eq!(item_tags(&db, &key).unwrap(), tags0, "remove が配列でなければ add も付かない");
+
+        let e = call(&mut db, "set_tags", &json!({"key": key, "add": ["c"], "remove": [""]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::BadInput(_)));
+        assert_eq!(item_tags(&db, &key).unwrap(), tags0, "remove の空の名前でも add は付かない");
+        assert_eq!(n_tags(&db), n0);
+
+        let e = call(&mut db, "set_tags", &json!({"key": "NOSUCH01", "add": ["d"]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::NotFound(_)));
+        assert_eq!(n_tags(&db), n0, "無い key でラベルが増えない");
+        let e = call(&mut db, "set_tags", &json!({"key": "NOSUCH01", "add": [" "]})).unwrap_err();
+        assert!(matches!(e.without_hint(), CoreError::BadInput(_)), "名前の検査が key の検査より先");
+
+        let v = call_ok(&mut db, "set_tags", json!({"key": key, "add": [" e ", "f", "f"], "remove": ["E", "nope"]}));
+        let mut want = tags0.clone();
+        want.push("f".into());
+        assert_eq!(v["tags"], json!(want), "両方にある名前は外れる・無い名前の remove は何もしない");
+        assert_eq!(n_tags(&db), n0 + 2, "e は作られたまま");
+        assert!(tags::tag_by_name(&db.conn, "nope").unwrap().is_none(), "remove はラベルを作らない");
+    }
+
+    /// set_tags の書込が途中で失敗したら、それまでに書いた分も残らない（ラベルの作成も付与も戻る）
+    #[test]
+    fn set_tags_rolls_back_when_a_write_fails() {
+        let (mut db, key) = seeded_db();
+        let n_tags = |db: &Db| db.conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get::<_, i64>(0)).unwrap();
+        call_ok(&mut db, "set_tags", json!({"key": key, "add": ["kept"]}));
+        let tags0 = item_tags(&db, &key).unwrap();
+        let n0 = n_tags(&db);
+        db.conn
+            .execute_batch("CREATE TEMP TRIGGER boom BEFORE INSERT ON tags WHEN NEW.name = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;")
+            .unwrap();
+        let e = call_err(&mut db, "set_tags", json!({"key": key, "add": ["x", "boom"], "remove": ["kept"]}));
+        assert!(e.contains("boom"), "{e}");
+        assert!(tags::tag_by_name(&db.conn, "x").unwrap().is_none(), "x のラベルは作られていない");
+        assert_eq!(item_tags(&db, &key).unwrap(), tags0, "item のラベルは元のまま");
+        assert_eq!(n_tags(&db), n0, "ラベルの総数は元のまま");
+        assert!(db.conn.is_autocommit(), "失敗の後に transaction が開いたまま残らない");
     }
 
     const MINI_CSL: &str = r#"<?xml version="1.0" encoding="utf-8"?>

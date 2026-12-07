@@ -26,3 +26,5 @@ path = "src/main.rs"
 
 [dev-dependencies]
 regex.workspace = true
+# 試験だけが core の試験の道具（EPUB の zip を組む）を使う
+openref-core = { path = "../../crates/openref-core", features = ["test-support"] }

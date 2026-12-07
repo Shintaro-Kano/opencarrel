@@ -9,9 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub(crate) use crate::util::sha256_hex as digest;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -333,8 +331,7 @@ impl AttachmentRoots {
         use std::os::unix::fs::MetadataExt;
         #[cfg(target_os = "macos")]
         {
-            use std::os::macos::fs::MetadataExt as MacMetadataExt;
-            if std::fs::metadata(path)?.st_flags() & 0x4000_0000 != 0 {
+            if crate::util::dataless(&std::fs::metadata(path)?) {
                 return Err(CoreError::BadInput(
                     "オンライン専用 PDF は未取得です。先にダウンロードしてから再試行してください"
                         .into(),

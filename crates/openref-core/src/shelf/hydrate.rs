@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// `st_flags` の SF_DATALESS（sys/stat.h）= 中身が手元に無い（クラウドの File Provider が持つ）
-pub const SF_DATALESS: u32 = 0x4000_0000;
+/// 未ダウンロードの印（`st_flags` の SF_DATALESS）の判定
+pub use crate::util::{dataless, flags_dataless, SF_DATALESS};
+
 /// 1 回に読む量（OS の取り寄せの単位 4 MiB に合わせる = 止める合図を見る間隔は最大で 1 回の取り寄せ）
 pub const CHUNK: usize = 4 << 20;
 /// 空き容量の守りの下限（空きがこれ未満になる本は落とさない・次の本の大きさの 2 倍の方が大きければそちら）
@@ -30,25 +31,6 @@ pub const MIN_FREE: u64 = 10 << 30;
 const TICK: Duration = Duration::from_secs(1);
 /// 読みの失敗が続いたら諦める回数（File Provider が全体の取り寄せに切り替えたときの ETIMEDOUT は待って読み直す）
 const MAX_ERRORS: u32 = 30;
-
-/// st_flags の値が未ダウンロードを示すか
-pub fn flags_dataless(flags: u32) -> bool {
-    flags & SF_DATALESS != 0
-}
-
-/// 未ダウンロードか（stat の値から = 読まない）。macOS 以外は常に false
-pub fn dataless(m: &std::fs::Metadata) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt;
-        flags_dataless(m.st_flags())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = m;
-        false
-    }
-}
 
 /// 手元に場所を取っている量（st_blocks × 512）
 pub fn local_bytes(m: &std::fs::Metadata) -> u64 {

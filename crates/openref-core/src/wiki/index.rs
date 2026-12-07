@@ -30,7 +30,6 @@ use super::{parse_html, parse_md};
 use crate::{CoreError, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -1241,9 +1240,7 @@ pub struct PageData {
     pub fts: Option<(String, String)>,
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub use crate::util::sha256_hex;
 
 /// md / html を解析する（本文が無い種類・読めない・大きすぎるものは空の Parsed）
 pub fn parse_bytes(kind: Kind, bytes: &[u8]) -> Parsed {

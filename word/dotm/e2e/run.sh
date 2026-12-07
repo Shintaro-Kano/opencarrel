@@ -7,15 +7,25 @@
 #   word/dotm/e2e/run.sh <URL>      # 別の connectd（例: 代替ポートで起動した開発版 https://localhost:23122）
 #   python3 word/dotm/e2e/mock_v2.py 23199 & word/dotm/e2e/run.sh http://127.0.0.1:23199   # 模擬（http = 表示文字列まで照合）
 #   REAL_DIALOG=1 word/dotm/e2e/run.sh <URL>  # 最後に本物のダイアログ経路（OpenRef Dialog.app）を 1 回。結果の POST は別途
-#   REAL_DIALOG=only FOREGROUND=1 …             # ダイアログ経路だけ・Word を前面で（前面化の確認。connectd のログの shown … active= key=）
+#   E2E_WAIT=300 word/dotm/e2e/run.sh …       # 結果の DONE を待つ秒数（既定 180。数字でなければ既定）
+#   REAL_DIALOG=only FOREGROUND=1 …             # ダイアログ経路だけ・Word を前面で（前面化の確認。3 秒たっても前面でなければ connectd のログに shown … active= key=・前面なら行は出ない）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BASE="${1:-}"
+# 結果の DONE を待つ秒数（数字でなければ・0 なら 180。08 などは 10 進で読む）。値のせいで落ちるなら Word を起こす前に
+WAIT="${E2E_WAIT:-180}"
+case "$WAIT" in ''|*[!0-9]*) WAIT=180 ;; esac
+WAIT=$((10#$WAIT))
+[ "$WAIT" -gt 0 ] || WAIT=180
 WD="$HOME/Library/Containers/com.microsoft.Word/Data"
 GC="$HOME/Library/Group Containers/UBF8T346G9.Office"
-STARTUP="$GC/User Content.localized/Startup.localized/Word"
-[ -d "$STARTUP" ] || STARTUP="$GC/User Content/Startup/Word"
+# Startup の場所は scripts/install-word-addin.sh・site/install.sh と同じ規則（設置した所を使う）
+if [ -d "$GC/User Content.localized" ] || [ ! -d "$GC/User Content" ]; then
+  STARTUP="$GC/User Content.localized/Startup.localized/Word"
+else
+  STARTUP="$GC/User Content/Startup/Word"
+fi
 RESULT="$WD/tmp/openref-e2e.txt"
 WORK="$(mktemp -d)"
 
@@ -94,7 +104,7 @@ printf '%s\n%s\n' "$BASE" "$MODE" > "$WD/Documents/openref-e2e.conf"
 rm -f "$RESULT"
 # 裏で起動（利用者の前面の作業を遮らない）。FOREGROUND=1 のときだけ前面（ダイアログの前面化を確かめるとき）
 if [ "${FOREGROUND:-}" = 1 ]; then open -a "Microsoft Word"; else open -g -a "Microsoft Word"; fi
-for _ in $(seq 1 360); do
+for _ in $(seq 1 $((WAIT * 2))); do
   grep -q '^DONE' "$RESULT" 2>/dev/null && break
   sleep 0.5
 done

@@ -169,6 +169,107 @@
     return m ? u.origin + m[1] + "_article" + (m[2] || "") : null;
   }
 
+  /* ===== 出版社の規則（Wiley・Thieme・Elsevier）=====
+     出版社は、ホスト名（前置きの EZproxy のホスト名方式を戻した物）か、Elsevier の論文番号では呼び手が見る DOI の接頭辞だけで決める。
+     返す URL のオリジンは元の URL のまま（プロキシの中ならプロキシ経由 = user の session はそこにある）。当たらなければ null */
+
+  /* Wiley: /doi/pdf/<DOI>・/doi/epdf/<DOI> は閲覧用のページ（HTML）を返す → PDF そのものを返す /doi/pdfdirect/<DOI> に替える（クエリは保つ）。
+     使う所: content.js の宣言された PDF の所在（citation_pdf_url・Atypon 系の組み立て） */
+  function wileyPdfUrl(url, proxy) {
+    var u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    if (!/(^|\.)onlinelibrary\.wiley\.com$/.test(deproxifyHost(u.hostname, proxy).toLowerCase())) return null;
+    var m = u.pathname.match(/^\/doi\/(?:pdf|epdf)\/(10\.\d{4,9}\/.+)$/);
+    if (!m) return null;
+    u.pathname = "/doi/pdfdirect/" + m[1];
+    return u.href;
+  }
+
+  /* Thieme（thieme-connect.de・thieme-connect.com）。PDF の所在は /products/ejournals/pdf/<DOI>.pdf（言語の指定 ?articleLanguage=en が付くこともある） */
+  function thiemeUrl(url, proxy) {
+    var u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    return /(^|\.)thieme-connect\.(com|de)$/.test(deproxifyHost(u.hostname, proxy).toLowerCase()) ? u : null;
+  }
+  /* DOI の入口 /DOI/DOI?<DOI>（doi.org の飛び先）は論文ページへ転送するだけのページ。ここでは PDF の所在を組まない
+     （組むと転送の途中で取りに行き、着いた先と違う所在を取る）。使う所: job.js の DOI ページの背景タブ = 転送の途中として次の読込を待つ */
+  function isThiemeEntryUrl(url, proxy) {
+    var u = thiemeUrl(url, proxy);
+    return !!u && /^\/DOI\/DOI\/?$/i.test(u.pathname);
+  }
+  /* 論文ページ /products/ejournals/(abstract|html)/<DOI> の PDF の所在。ページ上のリンク（links = 絶対 URL の列、または列を返す関数 =
+     Thieme のページでだけ集める）のうち、Thieme のホストでパスがこの論文の /products/ejournals/pdf/<DOI>.pdf の物を、言語の指定も含めて
+     そのまま使う（ページと同じホストの物が先・無ければ先頭の 1 つ。プロキシの中のページはプロキシの中のリンクだけ = session を外れない）。
+     無ければ着いたページのオリジンで組む（プロキシでなければ https）。DOI は cleanDoi を通し、空白・? # & を含む物は採らない。
+     使う所: content.js（ページが PDF を宣言していないとき） */
+  function thiemePdfUrl(url, proxy, links) {
+    var u = thiemeUrl(url, proxy);
+    if (!u) return null;
+    var m = u.pathname.match(/^\/products\/ejournals\/(?:abstract|html)\/(10\.\d{4,9}\/.+?)\/?$/);
+    var doi = m ? cleanDoi(safeDecode(m[1]) || "") : null;
+    if (!doi || /[\s?#&]/.test(doi)) return null;
+    var viaProxy = function (x) {
+      return deproxifyHost(x.hostname, proxy) !== x.hostname.toLowerCase();
+    };
+    var want = "/products/ejournals/pdf/" + doi.toLowerCase() + ".pdf";
+    var own = (typeof links === "function" ? links() : links || []).map(function (href) {
+      var l = thiemeUrl(href, proxy);
+      return l && (safeDecode(l.pathname) || "").toLowerCase() === want && (!viaProxy(u) || viaProxy(l)) ? l : null;
+    }).filter(Boolean);
+    var pick = own.find(function (l) {
+      return l.host === u.host;
+    }) || own[0];
+    if (pick) return pick.href;
+    return (viaProxy(u) ? u.origin : "https://" + u.hostname) + "/products/ejournals/pdf/" + doi + ".pdf";
+  }
+
+  /* Elsevier の論文番号（PII）を URL から読み、詰めた形（S0720048X25001234）で返す。無ければ null。
+     PII = S + ISSN 8 字（末尾は X もある）+ 年 2 桁 + 5 桁 + 検査文字（数字か X）。URL には詰めた形と、ハイフン・括弧の入った形
+     （S0720-048X(25)00123-4・括弧は %28 %29 のことも）があり、前に "PII"（/article/PIIS…）や "1-s2.0-"（PDF の配信 URL）が付くこともある。
+     見る所 = パスの段のどれか 1 つがまるごと PII（linkinghub と雑誌サイトの /retrieve/pii/<PII>・雑誌サイトの /article/<PII>/fulltext・
+     ScienceDirect の /science/article/pii/<PII>）と、クエリの pii=（/action/showPdf?pii=）。
+     形だけで決めるので、呼び手（job.js）は DOI が Elsevier（10.1016/）の論文のときだけ使う */
+  var PII_SHAPE = /^(?:PII|1-s2\.0-)?(S\d{4}-?\d{3}[\dX]\(?\d{2}\)?\d{5}-?[\dX])$/i;
+  function elsevierPii(url) {
+    var u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    var parts = u.pathname.split("/").concat(u.searchParams.getAll("pii"));
+    for (var i = 0; i < parts.length; i++) {
+      var m = PII_SHAPE.exec(safeDecode(parts[i]) || "");
+      if (m) return m[1].replace(/[-()]/g, "").toUpperCase();
+    }
+    return null;
+  }
+  /* PII → ScienceDirect の論文ページ（そこの View PDF = content.js の ScienceDirect の規則が拾う pdfft） */
+  function sciencedirectUrl(pii) {
+    return "https://www.sciencedirect.com/science/article/pii/" + pii;
+  }
+
+  /* bot 対策の確認ページの URL か: Elsevier（ScienceDirect・雑誌サイト）の確認は /craft/capi/cfts/init と crasolve のページへ移る。
+     見るのはパスだけ（クエリの中の URL は見ない）。使う所: job.js の失敗の分類（取得の着き先・背景タブの URL）→ challenge */
+  function isChallengeUrl(url) {
+    var u;
+    try {
+      u = new URL(url);
+    } catch (e) {
+      return false;
+    }
+    return /\/craft\/capi\/cfts\/init(\/|$)/i.test(u.pathname) || /crasolve/i.test(u.pathname);
+  }
+
   /* ===== 大学プロキシの前置き（実験的）。設定は拡張のオプション（options.html）の 1 つだけ =====
      受けるのは https:// の URL だけ。見た目のホスト（https:// から最初の / ? # まで）と、例の URL を通して組んだ URL を
      new URL で読んだホストが同じで、ユーザー名・パスワードが無いときだけ {text, host}。ほかは {error: 理由}
@@ -239,8 +340,9 @@
   // 工程全体の上限。超えた工程は「中断」と記録し、以後 connectd へ送らない。開始がこれより古い「走行中」の記録は
   // 中断として扱う（以後の保存が断られ続けないように）。値の根拠は job.js の JOB_LIMIT の説明
   var JOB_LIMIT_MS = 15 * 60 * 1000;
-  // ページが宣言した「この論文の PDF」の所在（content.js の pdfSource）。link = ページ上の .pdf リンク拾いは含めない
-  var DECLARED = ["meta", "self", "atypon", "sciencedirect"];
+  // ページが宣言した「この論文の PDF」の所在（content.js の pdfSource）。link = ページ上の .pdf リンク拾いは含めない。
+  // atypon・thieme = 論文ページの URL の DOI から出版社の規則で組み立てた所在
+  var DECLARED = ["meta", "self", "atypon", "sciencedirect", "thieme"];
   /* ページが宣言した PDF の URL があるか（page = 解析の結果）。確認の窓・プロキシ経由で開く先・PDF タブで開き直す条件が使う */
   function declaredPdf(page) {
     return !!page.pdfUrl && DECLARED.indexOf(page.pdfSource) >= 0;
@@ -252,6 +354,111 @@
   function isPdfBytes(b) {
     return b.length > 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46;
   }
+  /* 応答が bot 対策の確認ページか。見るのは応答ヘッダの印だけ（本文・サイトの一覧は見ない = 出版社名で分岐しない）:
+     - AWS WAF: x-amzn-waf-action が challenge か captcha（WAF が確認・CAPTCHA のページの応答に付ける印）
+     - Cloudflare: cf-mitigated が challenge（Cloudflare が確認ページの応答に付ける印）
+     印があるときだけ真。無い = 分からない（403 だけでは付けない = 購読なしでも 403 は返る）。
+     別オリジンのページ内 fetch は CORS でこれらのヘッダが見えないことがある（そのときは印なし = 今までどおり）。
+     ページ内 fetch（content.js）と拡張 fetch（background.js）が同じ 1 つを使う */
+  var CHALLENGE_HEADERS = { "x-amzn-waf-action": ["challenge", "captcha"], "cf-mitigated": ["challenge"] };
+  function challengeHeaders(headers) {
+    if (!headers || typeof headers.get !== "function") return false;
+    return Object.keys(CHALLENGE_HEADERS).some(function (name) {
+      var v;
+      try {
+        v = headers.get(name);
+      } catch (e) {
+        return false;
+      }
+      return typeof v === "string" && CHALLENGE_HEADERS[name].indexOf(v.toLowerCase()) >= 0; // Headers.get は前後の空白を外した値
+    });
+  }
+
+  /* 受け取る PDF の大きさの上限（バイト）。core の pdffetch.rs の PDF_CAP と同じ値（connectd の受け口の上限 512 MiB の内側）。
+     ページ内 fetch・控えの読み出し（content.js）・拡張 fetch（background.js）・タブからの受け渡し（job.js の portFetch）が同じ 1 つを使う */
+  var MAX_PDF_BYTES = 200 * 1024 * 1024;
+  /* PDF ではない本体を読む量（HTML の 1 回追従が飛び先を探す範囲と同じ。大きい zip や動画を全部ためない） */
+  var HTML_PEEK_BYTES = 2 * 1024 * 1024;
+  /* content script から service worker へ PDF を渡す 1 通の大きさ（base64 にする前。Chrome の 1 通の上限より十分小さく） */
+  var PORT_CHUNK_BYTES = 3 * 1024 * 1024;
+  var MIB = 1024 * 1024;
+  /* 上限を超えた PDF の Error（印 tooLarge）。size = 先に分かった大きさ（Content-Length・タブが言った大きさ）・null = 届いた量で超えた。
+     大きさの側は切り上げる（上限をわずかに超えた物を「上限と同じ大きさ」と言わない） */
+  function tooLargeError(size, max) {
+    var mb = function (n) { return Math.round(n / MIB) + " MB"; };
+    var up = function (n) { return Math.ceil(n / MIB) + " MB"; };
+    return Object.assign(new Error("PDF が大きすぎます（" + (size == null ? "上限 " + mb(max) + " を超えた所で止めました" : up(size) + "・上限 " + mb(max)) + "）"),
+      { tooLarge: true });
+  }
+  /* stream を止める（失敗は握る = cancel の無い・投げる・reject する reader でも呼び手を落とさない） */
+  function cancelQuietly(reader) {
+    try {
+      var p = typeof reader.cancel === "function" ? reader.cancel() : null;
+      if (p && typeof p.then === "function") p.then(null, function () {});
+    } catch (e) { /* 止められない reader */ }
+  }
+
+  /* 応答の本体を stream で少しずつ読み、届くたびに onBytes(届いた量, 全体の量) を呼ぶ（全体 = Content-Length・無ければ 0。
+     応答ヘッダが届いた時点で 1 回 = 届いた量 0）。stream の無い応答は arrayBuffer で 1 回に読む。戻り値 = Uint8Array。
+     PDF かどうかは先頭 5 バイトがそろってから決める（届く切れ目をまたいでもためて見る・Content-Length を先には見ない）:
+     %PDF で始まる本体は、Content-Length か届いた量が max（既定 MAX_PDF_BYTES）を超えたら stream を止めて tooLarge の Error。
+     %PDF でない本体は HTML_PEEK_BYTES で読むのをやめ、そこまでを返す（呼び手の「PDF ではない応答」と追従は今のまま = 大きい zip や動画を
+     「大きすぎる PDF」と言わない）。止める（時間切れ・中断）のは呼び手の AbortController（fetch の signal）。
+     ページ内 fetch・控えの読み出し（content.js）と拡張 fetch（background.js）が同じ 1 つを使う */
+  async function readBody(r, onBytes, max) {
+    var tell = typeof onBytes === "function" ? onBytes : function () {};
+    var limit = max > 0 ? max : MAX_PDF_BYTES;
+    var total = 0;
+    try {
+      total = parseInt(r.headers.get("content-length"), 10) || 0;
+    } catch (e) { /* headers の無い応答 = 全体は分からない */ }
+    tell(0, total);
+    var reader = r.body && typeof r.body.getReader === "function" ? r.body.getReader() : null;
+    if (!reader) {
+      var whole = new Uint8Array(await r.arrayBuffer());
+      tell(whole.length, total);
+      if (whole.length < 5) return whole;
+      if (!isPdfBytes(whole)) return whole.length > HTML_PEEK_BYTES ? whole.subarray(0, HTML_PEEK_BYTES) : whole;
+      if (total > limit || whole.length > limit) throw tooLargeError(Math.max(total, whole.length), limit);
+      return whole;
+    }
+    var parts = [];
+    var n = 0;
+    var kind = null; // "pdf" | "other"（先頭 5 バイトがそろうまで null）
+    var head = [];
+    for (;;) {
+      var step = await reader.read();
+      if (step.done) break;
+      var v = step.value;
+      parts.push(v);
+      n += v.length;
+      for (var k = 0; kind === null && k < v.length && head.length < 5; k++) head.push(v[k]);
+      if (kind === null && head.length >= 5) kind = isPdfBytes(head) ? "pdf" : "other";
+      if (kind === "pdf" && (total > limit || n > limit)) {
+        cancelQuietly(reader);
+        throw tooLargeError(total > limit ? total : null, limit);
+      }
+      if (kind === "other" && n >= HTML_PEEK_BYTES) {
+        cancelQuietly(reader);
+        n = HTML_PEEK_BYTES;
+        tell(n, total);
+        break;
+      }
+      tell(n, total);
+    }
+    var out = new Uint8Array(n);
+    var at = 0;
+    for (var i = 0; i < parts.length && at < n; i++) {
+      var part = parts[i].length > n - at ? parts[i].subarray(0, n - at) : parts[i];
+      out.set(part, at);
+      at += part.length;
+    }
+    return out;
+  }
+  /* 保存の工程（service worker）がタブの content script に PDF を取らせる Port の名前（chrome.tabs.connect = service worker の側から始める経路。
+     content script は進み具合と結果をこの Port で返す。content script 発の新しい受け口は作らない） */
+  var FETCH_PORT = "openref-fetch";
+
   /* バイト列（Uint8Array）→ base64。32 KB ずつ文字列にする（String.fromCharCode の引数の数の上限を超えない） */
   function bytesToB64(b) {
     var CHUNK = 0x8000;
@@ -308,7 +515,7 @@
      識別子が無く、かつ ①タブ自体が PDF ②citation_pdf_url がある（ページ自身が論文本体の PDF を宣言）
      ③content script を注入できなかった（chrome:// 等・PDF ビューアに入れられない Chrome。URL が .pdf で終わらない出版社 PDF も
      ここで拾う。中身が PDF かどうかは fetch したバイト列で判定し、違えば題名のみの保存へ落ちる）のいずれか。
-     ページ上のリンク拾い（pdfSource "link" / "atypon"）は検索結果ページで無関係な論文を登録し得るので回さない */
+     ページ上のリンク拾い（pdfSource "link"）と URL から組み立てた所在（"atypon" / "thieme"）は検索結果ページで無関係な論文を登録し得るので回さない */
   function shouldIngestPdf(page, contentScriptOk) {
     if (page.pmid || page.doi) return false;
     if (isPdfTab(page)) return true;
@@ -339,6 +546,9 @@
     JOB_LIMIT_MS: JOB_LIMIT_MS, DECLARED: DECLARED,
     usableProxy: usableProxy, plainUrl: plainUrl, isLoginUrl: isLoginUrl, isPdfTab: isPdfTab, shouldIngestPdf: shouldIngestPdf,
     doiUrl: doiUrl, withTimeout: withTimeout, isPdfBytes: isPdfBytes, bytesToB64: bytesToB64, declaredPdf: declaredPdf,
+    challengeHeaders: challengeHeaders, readBody: readBody, FETCH_PORT: FETCH_PORT,
+    MAX_PDF_BYTES: MAX_PDF_BYTES, HTML_PEEK_BYTES: HTML_PEEK_BYTES, PORT_CHUNK_BYTES: PORT_CHUNK_BYTES, tooLargeError: tooLargeError,
+    wileyPdfUrl: wileyPdfUrl, thiemePdfUrl: thiemePdfUrl, isThiemeEntryUrl: isThiemeEntryUrl, elsevierPii: elsevierPii, sciencedirectUrl: sciencedirectUrl, isChallengeUrl: isChallengeUrl,
     RETRY_CLASSES: RETRY_CLASSES, PROXY_SAMPLE: PROXY_SAMPLE,
   };
   var s = g.OpenRefShared;

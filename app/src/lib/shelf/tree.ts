@@ -144,9 +144,11 @@ export function filterBooks(books: ShelfBook[], query: string): ShelfBook[] {
   });
 }
 
+/** 題名の順（和文の照合）。モジュールに 1 つ = 並べ替えのたびに作らない */
+const titleOrder = new Intl.Collator("ja");
 /** 並べ替えた新しい配列（引数は変えない = folder.books を直接渡せる）。名前 = 昇順・更新とサイズ = 大きい順 */
 export function sortBooks(books: ShelfBook[], key: ShelfSortKey): ShelfBook[] {
-  return [...books].sort((a, b) => (key === "title" ? a.title.localeCompare(b.title, "ja") : key === "mtime" ? b.mtime - a.mtime : b.size - a.size));
+  return [...books].sort((a, b) => (key === "title" ? titleOrder.compare(a.title, b.title) : key === "mtime" ? b.mtime - a.mtime : b.size - a.size));
 }
 
 /** フォルダカードの代表の表紙（直下 → 子孫の順で最大 n 冊） */

@@ -10,8 +10,12 @@ tokio.workspace = true
 axum.workspace = true
 axum-server.workspace = true
 rcgen.workspace = true
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 openref-core = { path = "../openref-core" }
+
+[dev-dependencies]
+# 時間を止めた試験（ダイアログの long-poll）
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "openref-connectd"

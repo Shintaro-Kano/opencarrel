@@ -139,8 +139,253 @@ check("render radiology: 番号の後ろの空白はスタイルのまま（足�
   assert.ok(!out.bib.text.startsWith("1.  "), "空白は 1 つ");
 });
 
-check("locales: スタイルの要求する locale（cite-core と同じ）", () => {
-  assert.deepStrictEqual(R.locales(style("vancouver"), EN), ["en-US"]);
+// ---------- エンジンは 1 回だけ・足りない言語は need で返す ----------
+const fs = require("fs");
+const path = require("path");
+const harness = (f) => fs.readFileSync(path.join(__dirname, "../app/harness/cite", f), "utf8");
+const DE = harness("locales-de-DE.xml");
+const DER = harness("der-radiologe.csl"); // default-locale="de-DE"
+const W = { type: "webpage", title: "Web thing", URL: "https://example.org/x", accessed: { "date-parts": [[2024, 3, 5]] }, issued: { "date-parts": [[2020]] }, author: [{ family: "A", given: "B" }] };
+const B = { type: "chapter", title: "Ch", editor: [{ family: "Ed", given: "X" }], "container-title": "Book", publisher: "Pub", "publisher-place": "Berlin", issued: { "date-parts": [[2019]] }, page: "1-10", author: [{ family: "C", given: "D" }] };
+const DCITES = [P("K1"), { items: [{ key: "W", csl: W }, { key: "B", csl: B }] }];
+
+/** fn の間に作られた CSL.Engine の数（Proxy で包む = citeproc の中から CSL.Engine.xxx を読んでも同じ物が見える） */
+function engines(fn) {
+  const orig = CSL.Engine;
+  let n = 0;
+  CSL.Engine = new Proxy(orig, {
+    construct(t, args) {
+      n++;
+      return Reflect.construct(t, args);
+    },
+  });
+  try {
+    return [fn(), n];
+  } finally {
+    CSL.Engine = orig;
+  }
+}
+
+check("render: en-US だけのスタイルはエンジン 1 回・need なし", () => {
+  const [out, n] = engines(() => R.render(input("vancouver", [P("K1"), P("K1", "K2")])));
+  assert.strictEqual(n, 1);
+  assert.ok(!("need" in out), JSON.stringify(out.need));
+  assert.deepStrictEqual(out.cites.map((c) => c.text), ["(1)", "(1,2)"]);
+});
+
+check("render: default-locale=de-DE を locales 無しで呼ぶと結果（en-US の語彙）と need: [de-DE]・エンジン 1 回", () => {
+  const [out, n] = engines(() => R.render({ styleXml: DER, locales: { "en-US": EN }, cites: DCITES, fresh: {} }));
+  assert.strictEqual(n, 1);
+  assert.deepStrictEqual(out.need, ["de-DE"]);
+  assert.strictEqual(out.items, 3);
+  assert.ok(out.bib.text.includes("Accessed: 05. March 2024"), out.bib.text);
+});
+
+check("render: locales の値が null の言語は need に入れない（en-US の語彙で代用）", () => {
+  const out = R.render({ styleXml: DER, locales: { "en-US": EN, "de-DE": null }, cites: DCITES, fresh: {} });
+  assert.ok(!("need" in out), JSON.stringify(out.need));
+  assert.ok(out.bib.text.includes("(ed) Book"), out.bib.text);
+});
+
+check("render: de-DE を渡せば need なしで独語の語彙", () => {
+  const out = R.render({ styleXml: DER, locales: { "en-US": EN, "de-DE": DE }, cites: DCITES, fresh: {} });
+  assert.ok(!("need" in out), JSON.stringify(out.need));
+  assert.ok(out.bib.text.includes("Zugegriffen: 05. März 2024"), out.bib.text);
+});
+
+check("render: default-locale=de（言語だけ）は citeproc の解釈どおり need: [de-DE]", () => {
+  const xml = style("vancouver").replace("<style ", '<style default-locale="de" ');
+  const out = R.render(input("vancouver", [P("K1")], { styleXml: xml }));
+  assert.deepStrictEqual(out.need, ["de-DE"]);
+});
+
+// 先に取り揃える言語 = citeproc がエンジンを作るときに要求する名前（en-US を除く・基 → 本）
+const STYLE_LOCALES = [
+  ["de", ["de-DE"]],
+  ["de-AT", ["de-DE", "de-AT"]],
+  ["pt-BR", ["pt-PT", "pt-BR"]],
+  ["en-GB", ["en-GB"]],
+  ["xx-YY", ["xx-YY"]],
+  ["de-de", ["de-DE"]],
+  ["de_AT", ["de-DE", "de-AT"]],
+  ["fr", ["fr-FR"]],
+  ["en-us", []],
+  ["en-US", []],
+  ["", []],
+  [undefined, []],
+  ["zz-ZZ-zz", []],
+  ["de-DE de-AT", []],
+];
+for (const [dl, want] of STYLE_LOCALES) {
+  check(`styleLocales(${JSON.stringify(dl)}) = ${JSON.stringify(want)}`, () => {
+    assert.deepStrictEqual(R.styleLocales(dl), want);
+  });
+}
+check("styleLocales は citeproc が実際に要求する名前とずれない（同じ default-locale のスタイルでエンジンを作った後の requested）", () => {
+  for (const [dl] of STYLE_LOCALES) {
+    if (!dl) continue;
+    const xml = style("vancouver").replace("<style ", `<style default-locale="${dl}" `);
+    const core = new OpenRefCite.CiteCore(CSL, xml, { "en-US": EN });
+    core.setItems({ K1 });
+    let broken = false;
+    try {
+      core.register(["K1"]);
+    } catch (e) {
+      broken = true; // エンジンを作れない default-locale = 先に取りに行かない
+    }
+    if (broken) assert.deepStrictEqual(R.styleLocales(dl), [], dl);
+    else assert.deepStrictEqual(R.styleLocales(dl), core.requested.filter((l) => l !== "en-US"), dl);
+  }
+  // 壊れた例は本当にエンジンが落ちること（上の分岐の対照）
+  for (const dl of ["zz-ZZ-zz", "de-DE de-AT"]) {
+    const xml = style("vancouver").replace("<style ", `<style default-locale="${dl}" `);
+    assert.throws(() => new OpenRefCite.CiteCore(CSL, xml, { "en-US": EN }).register([]), /language tag/i, dl);
+  }
+});
+
+check("OpenRefDotm.locales は無い（言語は render の need で返す）", () => {
+  assert.strictEqual(R.locales, undefined);
+});
+
+// ---------- 出力は前の実装と同じ（前の実装の render の出力を固定値にした物） ----------
+const GOLDEN = {
+  "vancouver": {
+    cites: [["(1)",""],["(1,2)",""],["(2,3)",""],["(1)",""]],
+    bib: ["1. Corrêa J. 小児の架空症例の画像所見. 日本小児放射線学会雑誌. 2024;44(8):e230216.\n2. Stoffel EM, Goggins M. Fresh title. Gastroenterology. 2023 Feb;164(5):752–65. doi:10.1053/j.gastro.2023.02.012\n3. Zed A. Old snapshot title. Gastroenterology. 2023 Feb;164(5):752–65. doi:10.1000/k3",""],
+    items: 3,
+  },
+  "american-medical-association": {
+    cites: [["1","0:1:s"],["1,2","0:3:s"],["2,3","0:3:s"],["1","0:1:s"]],
+    bib: ["1. Corrêa J. 小児の架空症例の画像所見. 日本小児放射線学会雑誌. 2024;44(8):e230216.\n2. Stoffel EM, Goggins M. Fresh title. Gastroenterology. 2023;164(5):752-765. doi:10.1053/j.gastro.2023.02.012\n3. Zed A. Old snapshot title. Gastroenterology. 2023;164(5):752-765. doi:10.1000/k3","99:16:i,201:16:i"],
+    items: 3,
+  },
+  "american-journal-of-roentgenology": {
+    cites: [["[1]",""],["[1, 2]",""],["[2, 3]",""],["[1]",""]],
+    bib: ["1. Corrêa J. 小児の架空症例の画像所見. 日本小児放射線学会雑誌 2024; 44:e230216\n2. Stoffel EM, Goggins M. Fresh title. Gastroenterology 2023; 164:752–765\n3. Zed A. Old snapshot title. Gastroenterology 2023; 164:752–765","95:16:i,160:16:i"],
+    items: 3,
+  },
+  "american-journal-of-roentgenology+doi": {
+    cites: [["[1]",""],["[1, 2]",""],["[2, 3]",""],["[1]",""]],
+    bib: ["1. Corrêa J. 小児の架空症例の画像所見. 日本小児放射線学会雑誌 2024; 44:e230216\n2. Stoffel EM, Goggins M. Fresh title. Gastroenterology 2023; 164:752–765. DOI: 10.1053/j.gastro.2023.02.012\n3. Zed A. Old snapshot title. Gastroenterology 2023; 164:752–765. DOI: 10.1000/k3","95:16:i,195:16:i"],
+    items: 3,
+  },
+  "radiology": {
+    cites: [["(1)",""],["(1,2)",""],["(2,3)",""],["(1)",""]],
+    bib: ["1. Corrêa J. 小児の架空症例の画像所見. 日本小児放射線学会雑誌. 2024;44(8):e230216.\n2. Stoffel EM, Goggins M. Fresh title. Gastroenterology. 2023;164(5):752–765. doi: 10.1053/j.gastro.2023.02.012.\n3. Zed A. Old snapshot title. Gastroenterology. 2023;164(5):752–765. doi: 10.1000/k3.",""],
+    items: 3,
+  },
+  "der-radiologe": {
+    cites: [["[3]",""],["[1, 2]",""]],
+    bib: ["1. A B (2020) Web thing. https://example.org/x. Zugegriffen: 05. März 2024\n2. C D (2019) Ch. In: Ed X (Hrsg) Book. Pub, Berlin, S 1–10\n3. Stoffel EM, Goggins M (2023) Pancreatic cancer: changing epidemiology. Gastroenterology 164:752–765. https://doi.org/10.1053/j.gastro.2023.02.012",""],
+    items: 3,
+  },
+  "der-radiologe-en": {
+    cites: [["[3]",""],["[1, 2]",""]],
+    bib: ["1. A B (2020) Web thing. https://example.org/x. Accessed: 05. March 2024\n2. C D (2019) Ch. In: Ed X (ed) Book. Pub, Berlin, pp 1–10\n3. Stoffel EM, Goggins M (2023) Pancreatic cancer: changing epidemiology. Gastroenterology 164:752–765. https://doi.org/10.1053/j.gastro.2023.02.012",""],
+    items: 3,
+  },
+};
+const GCITES = [P("K2"), P("K1", "K2"), P("K3", "K1"), P("K2")];
+for (const [name, want] of Object.entries(GOLDEN)) {
+  check("render の出力が前の実装と同じ: " + name, () => {
+    let inp;
+    if (name.startsWith("der-radiologe")) {
+      inp = { styleXml: DER, locales: name === "der-radiologe" ? { "en-US": EN, "de-DE": DE } : { "en-US": EN }, doiAlways: false, cites: DCITES, fresh: {} };
+    } else {
+      const id = name.replace(/\+doi$/, "");
+      inp = input(id, GCITES, { doiAlways: name.endsWith("+doi"), fresh: { K1: { ...K1, title: "Fresh title" } } });
+    }
+    const out = R.render(inp);
+    assert.deepStrictEqual(out.cites.map((c) => [c.text, c.runs]), want.cites);
+    assert.deepStrictEqual([out.bib.text, out.bib.runs], want.bib);
+    assert.strictEqual(out.items, want.items);
+  });
+}
+
+// ---------- citeproc の警告 ----------
+check("render: citeproc の警告はその回の warnings に入り、次の回へ持ち越さない・console へ出さない", () => {
+  const bad = style("vancouver").replace(/<text /, '<text bogus-attr="1" ');
+  assert.notStrictEqual(bad, style("vancouver"));
+  const debug = CSL.debug;
+  const logged = [];
+  const log = console.log;
+  console.log = (...a) => logged.push(a.join(" "));
+  let w1, w2;
+  try {
+    w1 = R.render(input("vancouver", [P("K1")], { styleXml: bad })).warnings;
+    w2 = R.render(input("vancouver", [P("K1")])).warnings;
+  } finally {
+    console.log = log;
+  }
+  assert.strictEqual(w1.length, 1, JSON.stringify(w1));
+  assert.ok(w1[0].includes("bogus-attr"), w1[0]);
+  assert.deepStrictEqual(w2, []);
+  assert.deepStrictEqual(logged, []);
+  assert.strictEqual(CSL.debug, debug, "CSL.debug は元に戻す");
+});
+
+check("render: 警告は 1 回の render で 50 件まで", () => {
+  const attrs = Array.from({ length: 60 }, (_, i) => `bogus${i}="1"`).join(" ");
+  const bad = style("vancouver").replace(/<text /, `<text ${attrs} `);
+  const w = R.render(input("vancouver", [P("K1")], { styleXml: bad })).warnings;
+  assert.strictEqual(w.length, 50);
+});
+
+check("render: 例外で抜けても CSL.debug は元に戻す", () => {
+  const debug = CSL.debug;
+  assert.throws(() => R.render(input("vancouver", [P("K1")], { styleXml: "<style" })));
+  assert.strictEqual(CSL.debug, debug);
+});
+
+// ---------- 原型の名前の key ----------
+check("render: key が原型の名前の引用も整形される・蔵書（fresh の own）があれば蔵書が勝ち、無ければ snapshot", () => {
+  const snap = (key, title) => ({ items: [{ key, csl: { ...K2, title } }] });
+  // fresh の own = toString / constructor。hasOwnProperty / __proto__ は fresh に無い（原型から受け継ぐだけ = 蔵書の書誌として読まない）
+  const fresh = { toString: { ...K2, title: "Fresh toString" }, constructor: { ...K2, title: "Fresh constructor" } };
+  const out = R.render(
+    input("vancouver", [snap("toString", "Title toString"), snap("__proto__", "Title proto"), snap("constructor", "Title constructor"), snap("hasOwnProperty", "Title hasOwnProperty"), snap("toString", "Title toString")], { fresh })
+  );
+  assert.deepStrictEqual(out.cites.map((c) => c.text), ["(1)", "(2)", "(3)", "(4)", "(1)"]);
+  assert.strictEqual(out.items, 4);
+  const lines = out.bib.text.split("\n");
+  assert.ok(lines[0].includes("Fresh toString"), lines[0]);
+  assert.ok(lines[1].includes("Title proto"), lines[1]);
+  assert.ok(lines[2].includes("Fresh constructor"), lines[2]);
+  assert.ok(lines[3].includes("Title hasOwnProperty"), lines[3]);
+});
+
+// ---------- connectd の入口（JSON の文字列）: "__proto__" という名前のプロパティはどの深さでも読まない ----------
+const json = (o) => JSON.stringify(o);
+check("renderJson: csl の最上位の __proto__ の DOI / URL を doiAlways で書誌に付けない", () => {
+  const text = json(input("american-journal-of-roentgenology", [], { doiAlways: true }))
+    .replace('"cites":[]', '"cites":[{"items":[{"key":"S","csl":{"type":"article-journal","title":"Proto title","author":[{"family":"P","given":"Q"}],"container-title":"J","issued":{"date-parts":[[2020]]},"__proto__":{"DOI":"10.1000/inherited"}}}]},{"items":[{"key":"F","csl":{"title":"x"}}]}]')
+    .replace('"fresh":{}', '"fresh":{"F":{"type":"article-journal","title":"Fresh proto","__proto__":{"URL":"https://example.org/inherited"}}}');
+  assert.ok(text.includes('"__proto__":{"DOI"') && text.includes('"__proto__":{"URL"'), text.slice(-400));
+  const out = R.renderJson(text);
+  assert.ok(out.bib.text.includes("Proto title") && out.bib.text.includes("Fresh proto"), out.bib.text);
+  assert.ok(!out.bib.text.includes("inherited"), out.bib.text);
+});
+
+check("renderJson: 入れ子（issued）の __proto__ の season を受け継がない", () => {
+  const text = json(input("vancouver", [], {})).replace(
+    '"cites":[]',
+    '"cites":[{"items":[{"key":"S","csl":{"type":"article-journal","title":"Season title","author":[{"family":"P","given":"Q"}],"container-title":"J","issued":{"__proto__":{"season":"1"},"date-parts":[[2021]]}}}]}]'
+  );
+  assert.ok(text.includes('"__proto__":{"season"'));
+  const out = R.renderJson(text);
+  assert.ok(out.bib.text.endsWith("2021."), out.bib.text);
+  assert.ok(!out.bib.text.includes("Spring"), out.bib.text);
+});
+
+check("renderJson: key の値が __proto__ の引用は整形される・fresh の \"__proto__\" という名前の項目は読まない（snapshot で整形）", () => {
+  const snap = (key, title) => ({ items: [{ key, csl: { ...K2, title } }] });
+  const text = json(input("vancouver", [snap("__proto__", "Title proto"), snap("toString", "Title toString")], { fresh: { PLACEHOLDER: { ...K2, title: "Fresh proto" } } })).replace('"PLACEHOLDER"', '"__proto__"');
+  const out = R.renderJson(text);
+  assert.deepStrictEqual(out.cites.map((c) => c.text), ["(1)", "(2)"]);
+  const lines = out.bib.text.split("\n");
+  assert.ok(lines[0].includes("Title proto"), lines[0]);
+  assert.ok(lines[1].includes("Title toString"), lines[1]);
+  assert.ok(!out.bib.text.includes("Fresh proto"), out.bib.text);
 });
 
 console.log(failures ? `\n${failures} FAILED` : "\nALL PASS");

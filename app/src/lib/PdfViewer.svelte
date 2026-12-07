@@ -13,8 +13,9 @@
      ※ readTextContent ラッパーと manualTextLayer は温存（WKWebView/JSC 対応の要）。 */
   import { tick, untrack } from "svelte";
   import * as pdfjs from "pdfjs-dist";
+  import type { TextContent, TextItem } from "pdfjs-dist/types/src/display/api";
   import noteIconUrl from "pdfjs-dist/web/images/annotation-note.svg?url";
-  import "pdfjs-dist/web/pdf_viewer.css"; // v6: textLayer は公式 CSS + --total-scale-factor が前提
+  import "./viewer/pdf-layers.css"; // v6: textLayer は公式 CSS（使う規則の抜粋）+ --total-scale-factor が前提
   import { api, type AnnotationRow, type AnnotationPatch } from "./api";
   import { app, covered, toast, type TabViewer } from "./state.svelte";
   import { showViewerSide, toggleViewerSide } from "./prefs.svelte";
@@ -54,6 +55,7 @@
     isClaudeAuthor,
     normalizedColor,
     popoverPosition,
+    canvasBackingScale,
     type ZoomMode,
     type Match,
     type PopoverPos,
@@ -101,7 +103,7 @@
   // 本文の選択（selInfo = 4 字以上・mouseup で確定）を見ている物の選択に（前面のタブだけ・読み手がいるときだけ = viewing.svelte の effect）。
   // selInfo はスクロール / Esc / 注釈の保存でも消えるので、消えても選択は残す（外すのは × か送信か別の元へ移ったとき = ページの選択と同じ寿命）
   followItemSelection(itemKey, () => front, () => selInfo?.text ?? null);
-  let sideDoc = $state<any>(null); // load 後の doc をタブ（目次/ページ）へ橋渡し（反応駆動用）
+  let sideDoc = $state<pdfjs.PDFDocumentProxy | null>(null); // load 後の doc をタブ（目次/ページ）へ橋渡し（反応駆動用）
   let pagesWrap = $state<HTMLDivElement | null>(null); // ポップオーバー配置の基準
 
   const POP_W = 264; // ポップオーバー概算寸法（位置クランプ用。CSS の width と揃える）
@@ -160,9 +162,9 @@
   );
 
   // ---- 非反応の内部状態（DOM/描画管理） ----
-  let doc: any = null;
+  let doc: pdfjs.PDFDocumentProxy | null = null;
   // pdf.js の読込タスク。後始末はこれを destroy する（worker 側の文書も捨てる。pdfjs-dist 6 の PDFDocumentProxy は destroy を持たない）
-  let loadingTask: any = null;
+  let loadingTask: pdfjs.PDFDocumentLoadingTask | null = null;
   let loaded = false;
   const pageEls: (HTMLElement | null)[] = []; // 1-indexed
   const baseSizes: { w: number; h: number }[] = []; // 1-indexed・intrinsic(scale=1)
@@ -196,7 +198,7 @@
   // ページのテキスト索引（PageText = util.ts）。全ページ分を検索用に保持し、描画中のページの geom もこれを参照する
   const pageTexts = new Map<number, PageText>();
   const fallbackSet = new Set<number>();
-  const renderTasks = new Map<number, any>(); // ページ毎の現行 RenderTask（invalidateAll / 解放時に cancel）
+  const renderTasks = new Map<number, pdfjs.RenderTask>(); // ページ毎の現行 RenderTask（invalidateAll / 解放時に cancel）
   let matches: Match[] = [];
   let renderGen = 0;
   let io: IntersectionObserver | null = null; // 描画帯（active）監視
@@ -226,7 +228,7 @@
       // 全ページの基準寸法（プレースホルダを正確に配置するため先に取得）
       await Promise.all(
         Array.from({ length: pageCount }, (_, i) => i + 1).map(async (n) => {
-          const page = await doc.getPage(n);
+          const page = await doc!.getPage(n);
           const vp = page.getViewport({ scale: 1 });
           baseSizes[n] = { w: vp.width, h: vp.height };
           pageRotates[n] = page.rotate;
@@ -250,14 +252,29 @@
     }
   }
 
+  /** 頁ごとの埋め込み注釈の読み。右バーの一覧（readEmbeddedComments）と頁の注釈の層（renderEmbeddedLayer）が同じ Promise を使う
+      = worker に頁ごとに 1 回だけ頼む（描き直しのたびに取り直さない）。失敗した読みは Map から外す = 次に頼んだ時に取り直す。
+      外すのは Map の中身がその Promise の時だけ。中の配列と注釈は共有 = 読み手は書き換えない（層へは inertMarkup の写しを渡す） */
+  const annotationReads = new Map<number, ReturnType<pdfjs.PDFPageProxy["getAnnotations"]>>();
+  function pageAnnotations(page: pdfjs.PDFPageProxy, n: number): ReturnType<pdfjs.PDFPageProxy["getAnnotations"]> {
+    const had = annotationReads.get(n);
+    if (had) return had;
+    const read = (async () => page.getAnnotations({ intent: "display" }))();
+    annotationReads.set(n, read);
+    read.catch(() => {
+      if (annotationReads.get(n) === read) annotationReads.delete(n);
+    });
+    return read;
+  }
+
   async function readEmbeddedComments() {
     embeddedLoading=true;
     const comments:EmbeddedComment[]=[];
     try {
       for(let n=1;n<=pageCount;n++) {
         if(disposed)return;
-        const page=await doc.getPage(n);
-        const annotations=await page.getAnnotations({intent:"display"});
+        const page=await doc!.getPage(n);
+        const annotations=await pageAnnotations(page,n);
         if(disposed)return;
         comments.push(...embeddedComments(annotations,n));
         // Batch state updates; yield so a long PDF remains responsive.
@@ -268,10 +285,10 @@
   }
 
   /** L0 = 呼び手の ensureRendered が立てた Layer。layers.get(n) が L0 でなくなったら（解放・描き直し）古い継続なので何もしない */
-  async function renderEmbeddedLayer(page:any,L0:Layer,viewport:any,n:number) {
+  async function renderEmbeddedLayer(page:pdfjs.PDFPageProxy,L0:Layer,viewport:pdfjs.PageViewport,n:number) {
     const wrap=L0.wrap;
     try {
-      const annotations=inertMarkup(await page.getAnnotations({intent:"display"}));
+      const annotations=inertMarkup(await pageAnnotations(page,n));
       if(disposed || layers.get(n)!==L0 || !annotations.length)return;
       const div=document.createElement("div");div.className="annotationLayer embedded-annotation-layer";
       div.setAttribute("aria-hidden","true");div.inert=true;
@@ -370,7 +387,7 @@
     // 解放は「描画帯にも保持帯にも居ない」ページのみ（ヒステリシス）。gotoPage 等が手動で
     // active.add したページは active 条件で保護される（従来どおり）。描画帯を出ても保持帯に
     // 残る間は解放しないので、境界を跨ぐ度に 描画↔解放 を繰り返すスラッシングが消える。
-    for (const n of [...rendered]) if (!active.has(n) && !keep.has(n)) releasePage(n);
+    for (const n of [...rendered]) if (!active.has(n) && !keep.has(n)) releasePage(n, true);
   }
 
   /** IO 由来の描画要求を pending に積みポンプを起動する（reconcile 専用の入口）。
@@ -418,7 +435,7 @@
 
   /** invalidateAll / releasePage / unmount による意図的キャンセルかどうか（pdfjs-dist 実物で export/name を確認済み）。 */
   function isCancelledRender(e: unknown): boolean {
-    return e instanceof pdfjs.RenderingCancelledException || (e as any)?.name === "RenderingCancelledException";
+    return e instanceof pdfjs.RenderingCancelledException || (e as Error | null)?.name === "RenderingCancelledException";
   }
 
   /** ページ n の in-flight RenderTask があれば cancel して破棄する（CPU 浪費防止）。 */
@@ -443,20 +460,28 @@
     // releasePage は renderGen を上げないので、gen と rendered だけでは「同じ世代の解放 → 再描画」の古い継続を止められない
     let L0: Layer | undefined;
     try {
-      const page = await doc.getPage(n);
+      const page = await doc!.getPage(n);
       // layers.has(n): 解放 → 再描画で重なった同じページの別の呼び出しが先に Layer を立てた（そちらが描く）
       if (gen !== renderGen || !rendered.has(n) || layers.has(n)) return;
       const rot = absRotation(pageRotates[n], userRotation);
       const viewport = page.getViewport({ scale, rotation: rot });
-      const dpr = window.devicePixelRatio || 1;
+      // canvas の実寸の倍率 = ふだんは dpr・大きい頁だけ上限まで下げる（CSS の寸法は viewport のまま）
+      const px = canvasBackingScale(viewport.width, viewport.height, window.devicePixelRatio || 1);
 
       const canvas = document.createElement("canvas");
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
+      canvas.width = Math.floor(viewport.width * px);
+      canvas.height = Math.floor(viewport.height * px);
       canvas.style.width = viewport.width + "px";
       canvas.style.height = viewport.height + "px";
       const ctx = canvas.getContext("2d")!;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // pdf.js の白い下塗りはこの変換のまま canvas の寸法を塗る = 倍率 1 未満では左上しか覆わない → 先に恒等変換のまま全面を白に
+      if (px < 1) {
+        const fill = ctx.fillStyle;
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = fill;
+      }
+      ctx.setTransform(px, 0, 0, px, 0, 0);
 
       const textLayer = document.createElement("div");
       textLayer.className = "textLayer";
@@ -492,7 +517,7 @@
       layers.set(n, L0);
 
       // canvas は render に渡さない（渡すと canvasContext が無視され DPR 変換が失われる v6 挙動）
-      const task = page.render({ canvasContext: ctx, viewport });
+      const task = page.render({ canvasContext: ctx, viewport } as Parameters<typeof page.render>[0]);
       renderTasks.set(n, task);
       try {
         await task.promise;
@@ -555,15 +580,28 @@
     container?.querySelectorAll<HTMLElement>(".pageerr").forEach(pageErrText);
   });
 
-  function releasePage(n: number) {
+  /** 描画済みのページ n を枠だけに戻す。canvas は外す前に bitmap を返す（WebKit は canvas の GC を待たない）。
+      cleanup = pdf.js のページの描画命令も捨てる（保持帯を出た解放だけ。ズーム・回転の描き直しは同じ命令を使い回すので捨てない） */
+  function releasePage(n: number, cleanup = false) {
     if (!rendered.has(n)) return;
     rendered.delete(n);
     layers.delete(n);
     cancelRenderTask(n);
     const el = pageEls[n];
     if (el) {
+      for (const c of el.querySelectorAll(":scope > canvas")) {
+        (c as HTMLCanvasElement).width = 0;
+        (c as HTMLCanvasElement).height = 0;
+      }
       el.replaceChildren();
       el.classList.add("placeholder");
+    }
+    if (cleanup && doc) {
+      // 投げない。描画の途中や打ち切った直後に呼ぶと、その場では片付かないことがある（描き終えた後か、次に描き終えて帯を出たときに片付く）
+      void doc
+        .getPage(n)
+        .then((p: pdfjs.PDFPageProxy) => p.cleanup())
+        .catch((e: unknown) => console.warn("page cleanup failed", n, e));
     }
   }
 
@@ -608,7 +646,7 @@
       if (disposed) return; // unmount 済み（doc 破棄済み）: 継続しない
       if (pageTexts.has(n)) continue;
       try {
-        const page = await doc.getPage(n);
+        const page = await doc!.getPage(n);
         if (disposed) return;
         const content = await readTextContent(page);
         if (disposed) return;
@@ -626,7 +664,7 @@
 
   /** L0 = 呼び手の ensureRendered が立てた Layer（テキスト層は L0.textLayer）。待つ間に解放・描き直しされたら（layers.get(n) !== L0）
       選択ガードを付けない = 新しい Layer の endDiv を古いテキスト層で上書きしない */
-  async function renderTextLayer(n: number, page: any, L0: Layer, viewport: any) {
+  async function renderTextLayer(n: number, page: pdfjs.PDFPageProxy, L0: Layer, viewport: pdfjs.PageViewport) {
     const textLayer = L0.textLayer;
     let entry = pageTexts.get(n);
     if (!entry) {
@@ -642,16 +680,25 @@
     }
     const content = entry.content;
     let count = 0;
+    let limit: ReturnType<typeof setTimeout> | undefined;
     try {
       const tl = new pdfjs.TextLayer({ textContentSource: content, container: textLayer, viewport });
       await Promise.race([
         tl.render(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error("textLayer timeout")), 8000)),
+        new Promise((_, rej) => {
+          // 切ったら TextLayer も止める = 遅れて終わった層が、代わりに置く手組みの層へ span を足さない
+          limit = setTimeout(() => {
+            rej(new Error("textLayer timeout"));
+            tl.cancel();
+          }, 8000);
+        }),
       ]);
       count = textLayer.querySelectorAll("span").length;
     } catch (e) {
       if (!tlErr) tlErr = () => `p.${n} TextLayer: ${String(e)}`;
       count = 0;
+    } finally {
+      clearTimeout(limit);
     }
     if (layers.get(n) !== L0) return;
     if (count === 0) {
@@ -669,12 +716,12 @@
   }
 
   /** 古典的テキスト層（pdf.js v3 以前の renderTextLayer 相当）。transform から位置・サイズを直接計算。 */
-  function manualTextLayer(textContent: any, viewport: any, container: HTMLElement): number {
+  function manualTextLayer(textContent: TextContent, viewport: pdfjs.PageViewport, container: HTMLElement): number {
     const measure = document.createElement("canvas").getContext("2d")!;
     let count = 0;
-    for (const item of textContent.items as any[]) {
+    for (const item of textContent.items as TextItem[]) {
       if (!item.str) continue;
-      const tx = (pdfjs as any).Util.transform(viewport.transform, item.transform);
+      const tx = pdfjs.Util.transform(viewport.transform, item.transform);
       const fontHeight = Math.hypot(tx[2], tx[3]);
       if (!fontHeight) continue;
       const style = textContent.styles?.[item.fontName];
@@ -720,7 +767,7 @@
         span は絶対配置で隙間だらけ。隙間（行間・語間・余白）でのヒットは textLayer 自身のインライン内容
         （<br> の行箱 = 左上に積まれた縦列）へ落ちるため、選択端がポインタ位置と無関係な <br> の DOM 位置へ
         跳ぶ（例: ドラッグ開始直後に帯が 2 行上へ出る）。対策 = textLayer に .endOfContent
-        （pdf_viewer.css: z-index 0 = span の z-index 1 より下。選択中はページ全面 + user-select:text）を置き、
+        （配置と z-index 0 = span の 1 より下は viewer/pdf-layers.css・常時ページ全面 + user-select:text は app.css）を置き、
         selectionchange ごとに「動いている側の端 span の直後（start 側なら直前）」へ DOM 移動する。
         隙間ヒットは endOfContent に落ち、選択端はその DOM 位置 = 現在の端 span の境界に吸着する。
         span は常に上にあるので span 上の伸縮は従来どおり。pointerup / blur / keyup / 選択解除で末尾へ戻す。
@@ -981,7 +1028,7 @@
 
   function buildRunningTable() {
     if (disposed) return;
-    const t = runningTable([...pageTexts.values()].map((pt) => (pt.content?.items ?? []) as any[]));
+    const t = runningTable([...pageTexts.values()].map((pt) => (pt.content?.items ?? []) as TextContent["items"]));
     runningKeys = t.counts;
     docBodySize = t.bodySize;
     runningByPage.clear();
@@ -995,7 +1042,7 @@
     const cached = runningByPage.get(n);
     if (cached) return cached;
     if (!runningKeys) return new Set(); // 表未構築: キャッシュせず空（prefetch 完了後に効き始める）
-    const s = runningIndexes((pageTexts.get(n)?.content?.items ?? []) as any[], runningKeys);
+    const s = runningIndexes((pageTexts.get(n)?.content?.items ?? []) as TextContent["items"], runningKeys);
     runningByPage.set(n, s);
     return s;
   }
@@ -1722,6 +1769,8 @@
       guardPrevRange = null;
       if (selPaintRaf) cancelAnimationFrame(selPaintRaf);
       disposed = true; // prefetchTexts の継続ループ・以降の reject 診断を打ち切る
+      annotationReads.clear();
+      releaseAllRendered(); // 描いたページの canvas の bitmap を返す（ページごとの cleanup はしない = 文書ごと下で破棄する）
       pending.clear(); // pump の継続を止める（in-flight は renderTasks cancel 側で処理）
       for (const n of [...renderTasks.keys()]) cancelRenderTask(n); // in-flight render を全打ち切り
       try {

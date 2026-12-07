@@ -15,9 +15,10 @@ pub struct Entry {
 
 /// keys の順に返す（見つからない key・ゴミ箱の item は飛ばす）
 pub fn entries(db: &Db, keys: &[String]) -> Result<Vec<Entry>> {
+    let found = search::get_by_keys(db, keys)?;
     let mut out = Vec::new();
     for k in keys {
-        if let Some(item) = search::get_by_key(db, k)? {
+        if let Some(item) = found.get(k) {
             out.push(Entry {
                 citekey: citekey(&item.csl, k),
                 bibtex: item_to_bibtex(&item.csl, k),

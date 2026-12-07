@@ -379,10 +379,18 @@
         }
       })
       .then((fn) => (unlisten = fn));
-    // 外（MCP・CLI・connectd）の書込を 2 秒以内に画面へ
+    // 外（MCP・CLI・connectd）の書込を 2 秒以内に画面へ。窓に戻ったら（他のアプリから戻る・隠れていた窓が見える）2 秒を待たずに 1 回
     const dataVersionTimer = setInterval(() => void pollDataVersion(), 2000);
+    const pollNow = () => void pollDataVersion();
+    const pollIfShown = () => {
+      if (!document.hidden) pollNow();
+    };
+    window.addEventListener("focus", pollNow);
+    document.addEventListener("visibilitychange", pollIfShown);
     return () => {
       clearInterval(dataVersionTimer);
+      window.removeEventListener("focus", pollNow);
+      document.removeEventListener("visibilitychange", pollIfShown);
       stopWiki();
       stopRecent();
       stopChat();

@@ -4,6 +4,7 @@ use super::clock;
 use super::engine::{self, MergeStats, Merger, Obj};
 use super::files::{self, DevRead, Device, Got, Placed};
 use super::wire::{self, Ctx};
+use crate::util::random_hex;
 use crate::{carrel_root, CoreError, Db, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -61,15 +62,6 @@ pub struct RunReport {
     pub read_batches: usize,
     /// 出したと記録している自分のファイルが置き場に無かった（新しい番号の pack で出し直した・`devices/` を書き直した）
     pub republished: Option<String>,
-}
-
-pub(super) fn random_hex() -> String {
-    let mut b = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
-    if !ok {
-        b = fastrand::u128(..).to_le_bytes();
-    }
-    files::hex(&b)
 }
 
 pub(super) struct State {

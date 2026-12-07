@@ -1,13 +1,13 @@
 /* OpenRef Capture — service worker。
    ①保存の工程（job.js）: popup の保存ボタンが openref-save を送ると、ここで工程を走らせる（popup を閉じても続く）。
      popup は開いたときに openref-job で今の記録を読む（この service worker を起こす = 起動時の直しが先に済む）。
-   ②拡張 fetch（bgFetchPdf）: ページ内 fetch（content script）が CORS 等で失敗した時の fallback。
+   ②拡張 fetch（bgFetchPdf）: ページ内 fetch（content script）が CORS 等で失敗した時の fallback（進まない時間で切る = fetchPdf）。
      activeTab 権限（または背景タブ経路で付与された全サイト権限）により、当該オリジンに fetch できる。
      service worker の fetch はページオリジンの CORS を受けない（content script の fetch は受ける）。
    ③工程が開いた背景タブの後始末（hiddenTab で登録）。
      タブ id を chrome.storage.session に持ち、(a) この SW の起動時（前の SW の工程はメモリと一緒に消えている = 残りは孤児）
      (b) alarms による期限（90 秒）で閉じる。期限が来ても、この SW で工程が走っていれば閉じずに期限を延ばす（工程の背景タブは
-     20 + 120 + 140 秒に達しうる。工程の終わり・中断・SW 起動時の後始末が閉じる）。期限で閉じるのは、工程の居ない孤児だけ。
+     着地の連鎖 40 秒 + PDF の取得（進んでいる間は最大 10 分）に達しうる。工程の終わり・中断・SW 起動時の後始末が閉じる）。期限で閉じるのは、工程の居ない孤児だけ。
      閉じるのは **登録済みの id だけ**（ブラウザ再起動で tab id が振り直されても user のタブを閉じない — storage.session は
      ブラウザ再起動で消えるので登録も消える）。工程が走っている間は job.js の延命が SW を止めない。
    ④工程の上限の alarm（job.js の JOB_ALARM）: SW が止まっていても上限の時刻に起こす（起動時の直しで記録を中断にする）。
@@ -123,34 +123,68 @@ function nextPdfUrlFromHtml(html, base) {
   return OpenRefShared.metaRefreshUrl(html, base);
 }
 
-async function fetchPdf(url, follow, hopped) {
-  const r = await fetch(url, { credentials: "include" });
-  if (!r.ok) {
-    // HTTP の状態と転送の着き先は保存の工程（job.js）の失敗の分類が使う（content.js と同じ）
-    throw Object.assign(new Error("HTTP " + r.status), { httpStatus: r.status, url: r.url || url });
-  }
-  const buf = await r.arrayBuffer();
-  const b = new Uint8Array(buf);
-  if (!OpenRefShared.isPdfBytes(b)) { // %PDF の判定は content.js と同じ 1 つ（pdfbytes.js）
-    if (follow && !hopped) {
-      const html = new TextDecoder().decode(buf.slice(0, 2 * 1024 * 1024));
-      const next = nextPdfUrlFromHtml(html, r.url || url);
-      if (next && next !== url) return fetchPdf(next, true, true);
+/* 本体は stream で読み（pdfbytes.js の readBody）、バイトが届かない時間（応答ヘッダを待つ間を含む）が FETCH_STALL_MS 続くか、
+   全体が FETCH_MAX_MS を超えたら AbortController で fetch を止める（job.js の fetchGuard・止めた理由の文 = fetchStopText・印 timeout）。
+   上限（MAX_PDF_BYTES）を超える PDF は readBody が止めて印 tooLarge の Error。戻り値 = PDF のバイト列（Uint8Array のまま工程へ渡す）。
+   opts.onBytes(届いた量, 全体の量) = 進み具合・opts.hook(止める関数) = 工程の中断で止められるように登録する（戻り値 = 登録を外す関数） */
+async function fetchPdf(url, follow, hopped, opts) {
+  const ctl = new AbortController();
+  let why = null;
+  let heard = false;
+  let got = 0;
+  let total = 0;
+  const stop = (reason) => {
+    if (why) return;
+    why = reason;
+    ctl.abort();
+  };
+  const guard = fetchGuard(() => stop("stall"), () => stop("max"));
+  const unhook = opts.hook ? opts.hook(() => stop("stopped")) : () => {};
+  try {
+    const r = await fetch(url, { credentials: "include", signal: ctl.signal });
+    heard = true;
+    guard.poke();
+    if (!r.ok) {
+      // HTTP の状態と転送の着き先は保存の工程（job.js）の失敗の分類が使う（content.js と同じ）
+      // 確認ページ（bot 対策）の印は応答ヘッダで見る（pdfbytes.js の challengeHeaders = content.js と同じ 1 つ）
+      throw Object.assign(new Error("HTTP " + r.status), { httpStatus: r.status, url: r.url || url, challenge: OpenRefShared.challengeHeaders(r.headers) });
     }
-    const err = new Error("PDF ではない応答（" + buf.byteLength + " bytes" + (hopped ? "・中継先も HTML" : "") + "）");
-    err.html = true; // 保存の工程（job.js）が「PDF タブで開いて取り直す」経路に回す目印（content.js と同じ）
-    err.url = r.url || url;
-    throw err;
+    const b = await OpenRefShared.readBody(r, (n, all) => {
+      got = n;
+      total = all;
+      guard.poke();
+      if (opts.onBytes) opts.onBytes(n, all);
+    }, OpenRefShared.MAX_PDF_BYTES);
+    if (!OpenRefShared.isPdfBytes(b)) { // %PDF の判定は content.js と同じ 1 つ（pdfbytes.js）
+      if (follow && !hopped) {
+        const html = new TextDecoder().decode(b.subarray(0, OpenRefShared.HTML_PEEK_BYTES));
+        const next = nextPdfUrlFromHtml(html, r.url || url);
+        if (next && next !== url) return fetchPdf(next, true, true, opts); // 飛び先は新しい時間で測る（この取得の見張りは finally で外す）
+      }
+      const err = new Error("PDF ではない応答（" + b.length + " bytes" + (hopped ? "・中継先も HTML" : "") + "）");
+      err.html = true; // 保存の工程（job.js）が「PDF タブで開いて取り直す」経路に回す目印（content.js と同じ）
+      err.url = r.url || url;
+      err.challenge = OpenRefShared.challengeHeaders(r.headers); // AWS WAF の確認ページは 202 + HTML で返る
+      throw err;
+    }
+    return b;
+  } catch (e) {
+    if (why) throw Object.assign(new Error(fetchStopText(why, heard, got, total)), { timeout: why !== "stopped" });
+    throw e;
+  } finally {
+    guard.stop();
+    unhook();
   }
-  return OpenRefShared.bytesToB64(b);
 }
 
-/* 拡張 fetch（工程が直接呼ぶ）。戻り値は content.js の openref-fetch-pdf の応答と同じ形
-   {ok: true, b64} か {ok: false, error, html, httpStatus, url}（html・httpStatus・url は失敗の分類が使う） */
-function bgFetchPdf(url, follow) {
-  return fetchPdf(url, !!follow, false).then(
-    (b64) => ({ ok: true, b64 }),
-    (e) => ({ ok: false, error: String(e), html: !!e.html, httpStatus: e.httpStatus || 0, url: e.url || null })
+/* 拡張 fetch（工程が直接呼ぶ）。戻り値は工程がタブの content script から受ける答え（job.js の portFetch）と同じ形
+   {ok: true, bytes} か {ok: false, error, html, httpStatus, url, challenge, timeout, tooLarge}（html・httpStatus・url・challenge・timeout・
+   tooLarge は失敗の分類が使う）。opts = {onBytes, hook}（fetchPdf の説明） */
+function bgFetchPdf(url, follow, opts) {
+  return fetchPdf(url, !!follow, false, opts || {}).then(
+    (bytes) => ({ ok: true, bytes }),
+    (e) => ({ ok: false, error: String(e), html: !!e.html, httpStatus: e.httpStatus || 0, url: e.url || null, challenge: !!e.challenge, timeout: !!e.timeout,
+      tooLarge: !!e.tooLarge })
   );
 }
 

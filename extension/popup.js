@@ -191,17 +191,26 @@ const isPdfTab = () => OpenRefShared.isPdfTab(page);
 const shouldIngestPdf = () => OpenRefShared.shouldIngestPdf(page, contentScriptOk);
 const canSave = () => !!(page && (page.pmid || page.doi || page.title || shouldIngestPdf()));
 
+/* バッジ = PDF を取りに行く道があるか（緑 ok / 灰 no）。ページの入口が無くても、DOI と全サイト許可があれば保存の工程が
+   DOI ページを背景タブで開く（job.js の saveStages）・識別子があれば OpenCarrel 側が OA を探す */
+const DOI_TAB_TITLE = "保存のとき、オープンアクセスの取得で付かなければ、DOI ページを背景のタブで開いて PDF を探します（購読や公開の状況によっては取れません）";
+const OA_TITLE = "オープンアクセスで公開されていれば、OpenCarrel 側で PDF を取得します";
+const OA_ALLSITES_TITLE = "。拡張の設定（アイコンを右クリック → オプション）で全サイトへのアクセスを許可すると、DOI ページからも探します";
+function pageBadge() {
+  if (isPdfTab()) return { cls: "ok", text: "PDF タブ" };
+  if (page.pmcUrl) return { cls: "ok", text: "PMC 本文あり" };
+  if (page.pdfUrl) return { cls: "ok", text: "PDF あり" };
+  if (!contentScriptOk && !page.pmid && !page.doi) return { cls: "ok", text: "PDF タブ？" };
+  if (page.doi && allSites) return { cls: "ok", text: "DOI から PDF 取得", title: DOI_TAB_TITLE };
+  if (page.doi || page.pmid) return { cls: "no", text: "OA なら PDF 取得", title: OA_TITLE + (allSites ? "" : OA_ALLSITES_TITLE) };
+  return { cls: "no", text: "PDF リンクなし" };
+}
+
 function renderPage() {
   $("title").textContent = page.title || "（タイトル不明）";
   const bits = [];
   if (page.pmid) bits.push("PMID " + page.pmid);
   if (page.doi) bits.push("DOI " + page.doi);
-  let badge;
-  if (isPdfTab()) badge = '<span class="badge ok">PDF タブ</span>';
-  else if (page.pmcUrl) badge = '<span class="badge ok">PMC 本文あり</span>';
-  else if (page.pdfUrl) badge = '<span class="badge ok">PDF あり</span>';
-  else if (!contentScriptOk && !page.pmid && !page.doi) badge = '<span class="badge ok">PDF タブ？</span>';
-  else badge = '<span class="badge no">PDF リンクなし</span>';
   if (!page.pmid && !page.doi) {
     bits.push(
       shouldIngestPdf()
@@ -209,7 +218,13 @@ function renderPage() {
         : "識別子なし（タイトルのみで保存）"
     );
   }
-  $("ids").innerHTML = badge + bits.join(" · ");
+  // DOM で組む（DOI・PMID はページ由来 = 文字として出す。HTML に混ぜない）
+  const b = pageBadge();
+  const badge = document.createElement("span");
+  badge.className = "badge " + b.cls;
+  if (b.title) badge.title = b.title;
+  badge.textContent = b.text;
+  $("ids").replaceChildren(badge, document.createTextNode(bits.join(" · ")));
   $("save").disabled = !canSave();
   focusSaveIfIdle();
 }

@@ -319,28 +319,8 @@ fn unlock(p: &Path) -> std::io::Result<()> {
 
 /// from を to へ（to が既にあれば失敗 = 上書きしない）
 fn rename_excl(from: &Path, to: &Path) -> std::io::Result<()> {
-    rename_excl_with(from, to, renamex_excl, |f, t| std::fs::hard_link(f, t))
-}
-
-/// renamex_np(RENAME_EXCL)。macOS 以外は「非対応」= rename_excl_with が hard link へ進む
-fn renamex_excl(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let f = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-        let t = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-        // SAFETY: NUL 終端の C 文字列を渡すだけ
-        if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (from, to);
-        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
-    }
+    // renamex_np(RENAME_EXCL)。macOS 以外は「非対応」（ENOTSUP）= rename_excl_with が hard link へ進む
+    rename_excl_with(from, to, crate::util::renamex_excl, |f, t| std::fs::hard_link(f, t))
 }
 
 /// rename_excl の本体: RENAME_EXCL → 非対応なら hard link + remove → それも非対応なら O_EXCL で作って中身を写す。
@@ -2429,18 +2409,7 @@ mod tests {
         // 素の errno（記録用）
         let probe = root.join(".probe.tmp");
         std::fs::write(&probe, b"p").unwrap();
-        let excl = |f: &Path, t: &Path| {
-            use std::os::unix::ffi::OsStrExt;
-            let f = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
-            let t = std::ffi::CString::new(t.as_os_str().as_bytes()).unwrap();
-            // SAFETY: NUL 終端の C 文字列を渡すだけ
-            if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        };
-        let r = excl(&probe, &root.join("probe.md"));
+        let r = crate::util::renamex_excl(&probe, &root.join("probe.md"));
         eprintln!("renamex_np(RENAME_EXCL) = {r:?}");
         if r.is_ok() {
             std::fs::rename(root.join("probe.md"), &probe).unwrap();

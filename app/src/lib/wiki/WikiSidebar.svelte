@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  /** 木の名前順（数字は数の順・大小と全角半角は同じ）。照合はモジュールに 1 つ = 描き直すたびに作らない */
+  const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  export const byName = (a: string, b: string) => nameOrder.compare(a, b);
+</script>
+
 <script lang="ts">
   /* Note の左ペイン = セグメント + vault の木（wiki_list の全件から組む）。
      フォルダは閉じた状態から（開いた物だけ行を作る = 7,000 ページでも行は少ない）。前面のページの祖先は自動で開く。
@@ -82,8 +88,6 @@
     }
     return root;
   });
-
-  const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 
   const rows = $derived.by(() => {
     const out: Row[] = [];

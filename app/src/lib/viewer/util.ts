@@ -40,6 +40,14 @@ export function stepZoomPct(currentRatio: number, dir: 1 | -1): number {
   return clampZoomPct(next);
 }
 
+/** canvas の実寸の倍率（CSS px あたりの canvas px）。ふだんは dpr。総ピクセルか 1 辺が上限を超える大きい頁だけ下げる
+    （既定の上限は pdf.js のビューアの maxCanvasPixels・maxCanvasDim と同じ）。floor した幅 × 高さも maxPixels を超えない
+    （積の誤差は 1 px より十分小さい）。寸法が 0・負・NaN・Infinity のときは dpr のまま */
+export function canvasBackingScale(cssW: number, cssH: number, dpr: number, maxPixels = 2 ** 25, maxDim = 32767): number {
+  if (!(cssW > 0 && cssH > 0 && Number.isFinite(cssW) && Number.isFinite(cssH))) return dpr;
+  return Math.min(dpr, Math.sqrt(maxPixels / (cssW * cssH)), maxDim / cssW, maxDim / cssH);
+}
+
 /** 0/90/180/270 へ正規化（負値・360 超も吸収） */
 export function normRotation(deg: number): number {
   return (((deg % 360) + 360) % 360);

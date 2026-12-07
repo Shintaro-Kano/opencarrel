@@ -5,7 +5,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import { t, tn } from "../i18n.svelte";
-import { app, clearChecks, frontShelf, openShelfBookTab, openTab, setView, shelfHome, toast, type Tab } from "../state.svelte";
+import { app, clearChecks, forgetTabItems, frontKind, frontShelf, openShelfBookTab, openTab, reloadDetail, setView, shelfHome, toast, type Tab } from "../state.svelte";
 import { shelfIpc, type ShelfPullEvent, type ShelfPullProgress } from "./ipc";
 import {
   breadcrumbOf,
@@ -338,10 +338,14 @@ async function dropTabs(pred: (root: string) => boolean) {
     if (tab.id === app.tab) front = true;
     else {
       tab.view = { kind: "all" };
-      tab.items = [];
+      forgetTabItems(tab.id);
     }
   }
-  if (front) await setView({ kind: "all" });
+  if (!front) return;
+  // 下の一覧が見えるようになる = 一覧は setView が取り直す・本棚の間は取り直していない詳細も読み直す
+  const id = app.tab;
+  await setView({ kind: "all" });
+  if (app.tab === id && frontKind() === "list") await reloadDetail();
 }
 
 /** この本棚を履歴から外す（表と表紙も消す・結果の toast は Rust）。開いているタブは文献の「すべて」へ。

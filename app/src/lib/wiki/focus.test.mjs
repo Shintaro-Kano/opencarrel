@@ -80,6 +80,8 @@ assert.deepEqual(normal, { header: true, tree: true, info: true, main: "", focus
 const els = () => [$(".tabs-page > header"), $("main > .wk-sidebar"), $("main > .wk-info")];
 const kept = els();
 const reads = () => calls.filter((c) => c.name === "wiki_backlinks").length;
+// 右ペインの最初の読みが済んでから数え始める（Note のタブを開く切替は一覧を読み直さない = 開いた直後はまだ読んでいないことがある）
+assert.ok(await waitFor(() => reads() > 0, 3000), "右ペインが被リンクを読まない");
 const reads0 = reads();
 /** 集中モードが触ってはいけない設定（計画 = この 2 つに書かない。他の機能 = 最近開いたページ等の記録は比べない） */
 const guarded = () => ({ ui_wiki_info: prefs.ui_wiki_info, ui_chat_dock: prefs.ui_chat_dock });

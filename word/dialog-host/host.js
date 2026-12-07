@@ -14,6 +14,8 @@ var DEFAULT_BASE = "https://localhost:23120";
 var DONE = "openref:done";
 /** 1 回の起動で処理するセッションの上限（connectd が壊れて同じものを返し続けても止まる） */
 var MAX_SESSIONS = 50;
+/** 窓を開いてからこの時間たっても前面・キー窓でなければ connectd のログへ 1 行（前面なら送らない） */
+var FRONT_CHECK_MS = 3000;
 
 function args() {
   var a = $.NSProcessInfo.processInfo.arguments;
@@ -22,13 +24,13 @@ function args() {
   return out;
 }
 
-/** 同期 HTTP（X-OpenRef ヘッダ付き）。戻り値 {ok（応答が来た）, text（本文。204 は ""）}。
+/** 同期 HTTP（X-OpenRef ヘッダ付き）。戻り値 {ok（応答が来た）, text（本文。204 は ""）}。timeout = 秒（既定 15）。
     returningResponse の Ref は読まない（JXA で中身を参照すると osascript ごと落ちる・アプレットでは statusCode が
     undefined になる）→ 判定は本文だけで行う */
-function http(method, url, body) {
+function http(method, url, body, timeout) {
   var req = $.NSMutableURLRequest.requestWithURL($.NSURL.URLWithString(url));
   req.HTTPMethod = method;
-  req.timeoutInterval = 15;
+  req.timeoutInterval = timeout || 15;
   req.setValueForHTTPHeaderField("word", "X-OpenRef");
   if (body !== undefined) {
     req.setValueForHTTPHeaderField("application/json", "Content-Type");
@@ -40,10 +42,11 @@ function http(method, url, body) {
   return { ok: true, text: s && !s.isNil() ? s.js : "" };
 }
 
-/** connectd のログへ（アプレットの stderr はどこにも残らない） */
+/** connectd のログへ（アプレットの stderr はどこにも残らない）。同期で送る = 待つ間は窓も次のセッションも止まる →
+    timeout は 2 秒（ログは届かなくてもよい。connectd が応答しないときに 15 秒ずつ止まらない） */
 function report(base, level, message) {
   try {
-    http("POST", base + "/word/v2/log", JSON.stringify({ level: level, message: "OpenRef Dialog.app: " + message }));
+    http("POST", base + "/word/v2/log", JSON.stringify({ level: level, message: "OpenRef Dialog.app: " + message }), 2);
   } catch (e) {
     /* connectd に届かない */
   }
@@ -74,9 +77,9 @@ function installMenu(app) {
   app.mainMenu = main;
 }
 
-/** 1 セッションの窓を開き、閉じるまで回す。戻り値 "done"（ページが結果を送った）/ "closed"（× など）。
-    開いて 0.8 秒後に前面化できたか（active / key）を connectd のログへ 1 行（macOS は前面のアプリ以外からの起動を
-    前面化しないことがある = そのときは窓をクリックすれば入力できる） */
+/** 1 セッションの窓を開き、閉じる（ページが結果を送った / × など）まで回す。
+    開いて FRONT_CHECK_MS たっても前面・キー窓でなければ connectd のログへ 1 行（macOS は前面のアプリ以外からの起動を
+    前面化しないことがある = そのときは窓をクリックすれば入力できる。VBA が前面の Word から open -a し直すと後から前面になる） */
 function show(app, s, base) {
   var w = s.width || 600;
   var h = s.height || 460;
@@ -103,9 +106,8 @@ function show(app, s, base) {
   app.activateIgnoringOtherApps(true);
 
   var t0 = Date.now();
-  var how = "closed";
-  // 前面・キー窓になったかを connectd のログへ（0.8 秒・3 秒・6 秒。VBA が前面の Word から open -a し直すと後から前面になる）
-  var notes = [800, 3000, 6000];
+  var checked = false;
+  // 最大 0.05 秒待ってイベントを 1 つ処理し（来ればすぐ回る）、閉じたか・結果を送ったか・前面か（1 回だけ）を見る
   for (;;) {
     var ev = app.nextEventMatchingMaskUntilDateInModeDequeue(
       $.NSEventMaskAny,
@@ -116,16 +118,15 @@ function show(app, s, base) {
     if (ev && !ev.isNil()) app.sendEvent(ev);
     if (!win.isVisible) break;
     var t = wv.title;
-    if (t && !t.isNil() && t.js.indexOf(DONE) === 0) {
-      how = "done";
-      break;
-    }
-    if (notes.length && Date.now() - t0 > notes[0]) {
-      report(base, "info", "shown " + s.sid + " +" + notes.shift() + "ms active=" + app.isActive + " key=" + win.isKeyWindow);
+    if (t && !t.isNil() && t.js.indexOf(DONE) === 0) break;
+    if (!checked && Date.now() - t0 >= FRONT_CHECK_MS) {
+      checked = true;
+      if (!app.isActive || !win.isKeyWindow) {
+        report(base, "info", "shown " + s.sid + " +" + FRONT_CHECK_MS + "ms active=" + app.isActive + " key=" + win.isKeyWindow);
+      }
     }
   }
   win.orderOut(null);
-  return how;
 }
 
 function run() {

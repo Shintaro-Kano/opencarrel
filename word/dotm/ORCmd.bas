@@ -5,7 +5,8 @@ Option Explicit
 ' （ツール > ユーザー設定 > キーボード でショートカットを割り当てられる）。
 ' ダイアログは connectd に頼んで OpenRef Dialog.app に出し、結果を long-poll で待つ（待つ間も Word は操作できる = DoEvents）。
 
-Public Const OR_VERSION As String = "2.0.0"
+' 版。ビルドが Cargo.toml の版に差し替える（scripts/build-word-dotm.py）
+Public Const OR_VERSION As String = "dev"
 
 Private gBusy As Boolean
 ' 変更履歴の記録を止めている文書（OpenRef の書き換えの間だけ。位置で書式を当てるので、削除の記録が残ると位置がずれる）
@@ -157,13 +158,11 @@ Private Sub UndoEnd()
     Err.Clear
 End Sub
 
-Private Function NoCitesMsg() As String
-    NoCitesMsg = "この文書に OpenRef の引用が見つかりません。"
-End Function
-
-Private Function NoCitesDetail() As String
-    NoCitesDetail = "Add/Edit Citation で引用を挿入してください。"
-End Function
+' 文書に OpenRef の引用が無いときの通知（Update・Move bibliography・Remove Citation Codes で同じ）
+Private Sub NotifyNoCites()
+    Dim r As String
+    r = Notice("error", "", "この文書に OpenRef の引用が見つかりません。", "Add/Edit Citation で引用を挿入してください。")
+End Sub
 
 ' ---------- ダイアログ ----------
 ' body = connectd /word/v2/dialog の要求。戻り値 = R 行の欄（0 = "R", 1 = type, 2… = kind ごと）
@@ -237,7 +236,7 @@ Private Sub CmdAddEdit(ByVal doc As Document)
     Dim existing As String, style As String, doi As Boolean, pinned As Boolean, body As String, r() As String
     Dim num As Long, desc As String
     ORDoc.ImportLegacy doc
-    ORDoc.Context doc, kind, at
+    ORDoc.Context kind, at
     If kind = "bib" Then ORIpc.Fail "文献リストの中には引用を挿入できません。本文にカーソルを置いてください。"
     If kind = "cite" Then
         ' この引用の中に変更履歴の記録が残っていれば、編集・削除で記録が消える → ダイアログの前に止める（Move bibliography と同じ）
@@ -314,7 +313,7 @@ Private Sub CmdUpdate(ByVal doc As Document)
         If noData > 0 Then
             r = Notice("error", "", "引用はありますが OpenRef の引用データがありません（別の文書から貼り付けた引用は Add/Edit で付け直してください）")
         Else
-            r = Notice("error", "", NoCitesMsg(), NoCitesDetail())
+            NotifyNoCites
         End If
     End If
 End Sub
@@ -341,14 +340,14 @@ Private Sub CmdSettings(ByVal doc As Document, ByVal tabName As String)
 End Sub
 
 Private Sub CmdMoveBib(ByVal doc As Document)
-    Dim withData As Long, noData As Long, nItems As Long, nBib As Long, nHead As Long, nPending As Long, kind As String, at As ContentControl, r As String
+    Dim withData As Long, noData As Long, nItems As Long, nBib As Long, nHead As Long, nPending As Long, kind As String, at As ContentControl
     ORDoc.ImportLegacy doc
     ORDoc.Summary doc, withData, noData, nItems, nBib, nHead, nPending
     If withData = 0 Then
-        r = Notice("error", "", NoCitesMsg(), NoCitesDetail())
+        NotifyNoCites
         Exit Sub
     End If
-    ORDoc.Context doc, kind, at
+    ORDoc.Context kind, at
     If kind <> "body" Then ORIpc.Fail "本文の段落にカーソルを置いてください。", "引用・文献リスト・References 見出し・仮置きの中には移動できません。"
     UndoStart "OpenRef: Move Bibliography"
     TrackPause doc
@@ -364,7 +363,7 @@ End Function
 
 Private Sub CmdRemoveCodes(ByVal doc As Document)
     Dim withData As Long, noData As Long, nItems As Long, nBib As Long, nHead As Long, nPending As Long, r As String
-    Dim nCites As Long, nB As Long, nP As Long, nVars As Long, hasVars As Boolean, v As Variable
+    Dim hasVars As Boolean, v As Variable
     ORDoc.ImportLegacy doc
     ORDoc.Summary doc, withData, noData, nItems, nBib, nHead, nPending
     For Each v In doc.Variables
@@ -374,14 +373,14 @@ Private Sub CmdRemoveCodes(ByVal doc As Document)
         End If
     Next
     If withData = 0 And noData = 0 And nBib = 0 And nHead = 0 And nPending = 0 And Not hasVars Then
-        r = Notice("error", "", NoCitesMsg(), NoCitesDetail())
+        NotifyNoCites
         Exit Sub
     End If
     r = Notice("confirm", "引用コードの削除", RemoveMsg(), "", "削除", True)
     If r <> "ok" Then Exit Sub
     UndoStart "OpenRef: Remove Citation Codes"
     TrackPause doc
-    ORDoc.RemoveCodes doc, nCites, nB, nP, nVars
+    ORDoc.RemoveCodes doc
     TrackResume
     UndoEnd
     ' 旧版（Office JS アドイン）の document settings は VBA から消せない（webextension パート）
@@ -415,7 +414,7 @@ Private Sub CmdDiagnostics(ByVal doc As Document)
         Err.Clear
         style = ORDoc.CurrentStyle(doc)
         doi = ORDoc.CurrentDoi(doc)
-        pinned = ORDoc.IsPinned(doc)
+        ' EffectivePrefs が失敗するのは文書にスタイルと DOI の固定が無いときだけ（固定済みなら connectd に問わずに返す）= pinned は False のまま
     End If
     On Error GoTo 0
     ORDoc.FontConf doc, fname, fsize
@@ -439,8 +438,9 @@ Private Sub CmdDiagnostics(ByVal doc As Document)
     End If
 End Sub
 
-' ---------- E2E テスト用（word/dotm/e2e から Application.Run で呼ぶ） ----------
+' ---------- E2E テスト用（word/dotm/e2e から呼ぶ。製品のビルドでは生成器が塊ごと落とす） ----------
 ' 引数ありの Sub = マクロ一覧（vbaData・ツール > マクロ）に出ない（利用者が誤って実行しない）
+#If OPENREF_E2E Then
 Public Sub OR_TestBegin(Optional ByVal unused As Long = 0)
     gTestMode = True
     Set gTestQueue = New Collection
@@ -462,3 +462,4 @@ Public Sub OR_TestEnd(Optional ByVal unused As Long = 0)
     gTestMode = False
     Set gTestQueue = Nothing
 End Sub
+#End If

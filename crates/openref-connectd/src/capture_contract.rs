@@ -6,7 +6,9 @@
 //!   source（fetch-oa の成功 = ネットが要るので対象外）・title・first_author・year・journal・items・collections[].id / path / n_items
 //!   （409 は HTTP の status code で見分け、found_doi は読まない）
 //! - 拡張は読まないが応答の契約として固定するキー: found_doi・warnings・filename・ok・app・version
-//! - :23119 の body 上限（`CONNECTOR_BODY_LIMIT`）: ちょうど上限の body は受け、1 byte 超えると 413
+//! - :23119 の body 上限（`CONNECTOR_BODY_LIMIT`）: ちょうど上限の body は受け、1 byte 超えると 413。上限が大きいのは PDF を受ける
+//!   attachment・pdf だけ（ほかの口は axum の既定の 2 MiB）
+//! - DB のロックを待つ要求が tokio の worker を塞がない（DB を使わない口は応え続ける）
 //! - 外した Zotero Connector 互換（`/connector` 配下）: どのパス・メソッドでも 404 + {error}（fallback の 200 {} に落ちない）。
 //!   404 を契約として固定する（要件は「非 200 の明示のエラー」。別の code に変えるならこの試験も意図して変える）
 
@@ -465,6 +467,182 @@ async fn capture_body_limit() {
     assert_eq!(post_sized(port, "/capture/attachment", CONNECTOR_BODY_LIMIT + 1).await, 413, "上限超えは 413");
 }
 
+/// 上限の大きい口は PDF を受ける 2 つ（attachment・pdf）だけ。ほかの口（save・fetch-oa）は axum の既定の 2 MiB:
+/// ちょうど 2 MiB は handler に届き（JSON でない本文 = save は 422・fetch-oa は key が無いので 400）、1 byte 超えると 413。
+/// PDF の 2 つは 2 MiB を超えても handler に届く（読むだけの蔵書にして 409 = 取込に進まない）
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_body_limit_per_route() {
+    const MIB2: usize = 2 * 1024 * 1024;
+    let lib = temp_lib("limit-route");
+    let port = serve(lib.st.clone()).await;
+    assert_eq!(post_sized(port, "/capture/save", MIB2 + 1).await, 413, "save: 2 MiB 超えは 413");
+    assert_eq!(post_sized(port, "/capture/save", MIB2).await, 422, "save: ちょうど 2 MiB は handler に届く");
+    assert_eq!(post_sized(port, "/capture/fetch-oa", MIB2 + 1).await, 413, "fetch-oa: 2 MiB 超えは 413");
+    assert_eq!(post_sized(port, "/capture/fetch-oa", MIB2).await, 400, "fetch-oa: ちょうど 2 MiB は handler に届く");
+    lib.st.db().conn.execute_batch("UPDATE sync_gate SET enabled = 1, readonly = 1 WHERE id = 1").unwrap();
+    assert_eq!(post_sized(port, "/capture/pdf", MIB2 + 1).await, 409, "pdf: 2 MiB を超えても handler に届く");
+    assert_eq!(post_sized(port, "/capture/attachment?key=K", MIB2 + 1).await, 409, "attachment: 2 MiB を超えても handler に届く");
+    assert_eq!(post_sized(port, "/capture/pdf", CONNECTOR_BODY_LIMIT).await, 409, "pdf: 上限ちょうどは handler に届く");
+    assert_eq!(post_sized(port, "/capture/pdf", CONNECTOR_BODY_LIMIT + 1).await, 413, "pdf: 上限超えは 413");
+}
+
+/// std のソケットで送る要求 1 本（Host と Content-Length・Connection: close は送るときに付ける）。
+/// headers = 追加のヘッダ行（それぞれ `\r\n` で終える）・code = ロックが無いときに返るはずの status
+pub(crate) struct Ask {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub headers: &'static str,
+    pub body: &'static [u8],
+    pub code: u16,
+}
+
+/// 素の HTTP/1.1 を std のソケットで 1 往復し、status code を返す（limit 以内に応答の頭を読めなければ None）
+fn send_std(port: u16, host: &str, a: &Ask, limit: std::time::Duration) -> Option<u16> {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(limit)).ok()?;
+    s.set_write_timeout(Some(limit)).ok()?;
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: {host}:{port}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        a.method,
+        a.path,
+        a.headers,
+        a.body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(a.body);
+    s.write_all(&req).ok()?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    String::from_utf8_lossy(&raw).split(' ').nth(1)?.parse().ok()
+}
+
+/// 口 1 つぶんの結果: DB のロックを握っている間に `fast` が 2 秒で返した status・ロックを離した後に 3 本が返した status
+pub(crate) struct Probed {
+    pub path: &'static str,
+    pub fast: Option<u16>,
+    pub slow: Vec<Option<u16>>,
+}
+
+/// DB のロックを待つ要求が tokio の worker を塞がないことを確かめる型（取込の口と Word の口が使う）。
+/// worker 2 本の runtime に make(port) の router を 1 つ立て、`slow`（DB を読む口）を 1 つずつ順に回す: 別スレッドが DB のロックを
+/// 握る → その口を 3 本 → 500 ms → DB を使わない `fast` が 2 秒で返した status を取る → 離す → 3 本の status を集める。
+/// worker が全部塞がると tokio の送り手もタイマーも進まないので、送り手は std のソケットを別スレッドで回し、読みに上限を付ける。
+/// 落ちる道でもロックを離し、送り手のスレッドを join してから次の口へ進み、最後に runtime を閉じる（表明は呼び手がする）
+pub(crate) fn probe_while_db_locked(
+    st: Arc<St>,
+    make: impl FnOnce(u16) -> Router,
+    host: &'static str,
+    fast: Ask,
+    slow: Vec<Ask>,
+) -> Vec<Probed> {
+    use std::time::Duration;
+    let long = Duration::from_secs(60);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let app = make(port);
+    rt.spawn(async move {
+        let l = tokio::net::TcpListener::from_std(listener).unwrap();
+        axum::serve(l, app).await.unwrap()
+    });
+    // 立ち上がりを待つ（ロックを握る前は応える）
+    let warm = send_std(port, host, &fast, long);
+    let fast = Arc::new(fast);
+    let mut out = Vec::new();
+    for a in slow {
+        let a = Arc::new(a);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let st2 = st.clone();
+        let holder = std::thread::spawn(move || {
+            let g = st2.db();
+            let _ = locked_tx.send(());
+            // 離す合図か、送り手が消えたら離す
+            let _ = release_rx.recv();
+            drop(g);
+        });
+        let _ = locked_rx.recv();
+        let senders: Vec<_> = (0..3)
+            .map(|_| {
+                let a = a.clone();
+                std::thread::spawn(move || send_std(port, host, &a, long))
+            })
+            .collect();
+        // 3 本が handler に着くのを待つ（足りないと worker を塞ぐ道でも fast が通りうる = 塞がない道の表明には効かない）
+        std::thread::sleep(Duration::from_millis(500));
+        let fast_code = send_std(port, host, &fast, Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        let slow_codes: Vec<Option<u16>> = senders.into_iter().map(|h| h.join().unwrap_or(None)).collect();
+        out.push(Probed { path: a.path, fast: fast_code, slow: slow_codes });
+    }
+    rt.shutdown_timeout(Duration::from_secs(5));
+    assert_eq!(warm, Some(fast.code), "ロックを握る前に {} が応えない", fast.path);
+    out
+}
+
+/// `probe_while_db_locked` の結果の表明: ロックを待つ間に `fast` が返らなかった口を全部挙げて落ちる。離した後は 3 本とも今までの status
+pub(crate) fn assert_no_worker_blocked(fast: &str, fast_code: u16, slow: &[(&str, u16)], got: &[Probed]) {
+    let blocked: Vec<String> = got
+        .iter()
+        .filter(|p| p.fast != Some(fast_code))
+        .map(|p| format!("{}（{fast} = {:?}）", p.path, p.fast))
+        .collect();
+    assert!(blocked.is_empty(), "DB のロックを待つ要求が worker を塞ぎ、{fast} が 2 秒で応えない口: {}", blocked.join("・"));
+    assert_eq!(got.len(), slow.len());
+    for (p, (path, code)) in got.iter().zip(slow) {
+        assert_eq!(p.slow, vec![Some(*code); 3], "{path}: ロックを離した後の status");
+    }
+}
+
+/// 取込の口のうち DB を読む 6 つ: ロックを待つ要求が worker を全部塞いでも、DB を使わない /connector は 2 秒以内に 404。
+/// POST は外へ出ず蔵書を変えない入力（離した後は今までどおりの 4xx）
+#[test]
+fn capture_endpoints_waiting_for_db_do_not_block_workers() {
+    let lib = temp_lib("blocked-worker");
+    let json = "Content-Type: application/json\r\n";
+    let pdf = "Content-Type: application/pdf\r\n";
+    let slow = vec![
+        Ask { method: "GET", path: "/capture/status", headers: "", body: b"", code: 200 },
+        Ask { method: "GET", path: "/capture/collections", headers: "", body: b"", code: 200 },
+        Ask { method: "POST", path: "/capture/save", headers: json, body: b"{}", code: 422 },
+        Ask { method: "POST", path: "/capture/attachment", headers: pdf, body: b"%PDF-1.4", code: 400 },
+        Ask { method: "POST", path: "/capture/pdf", headers: pdf, body: b"not a pdf", code: 422 },
+        Ask { method: "POST", path: "/capture/fetch-oa", headers: json, body: b"{}", code: 400 },
+    ];
+    let expect: Vec<(&str, u16)> = slow.iter().map(|a| (a.path, a.code)).collect();
+    let fast = Ask { method: "GET", path: "/connector", headers: "", body: b"", code: 404 };
+    let got = probe_while_db_locked(lib.st.clone(), |port| connector_router(lib.st.clone(), port), "127.0.0.1", fast, slow);
+    assert_no_worker_blocked("/connector", 404, &expect, &got);
+    assert_eq!(live_item_count(&lib.st.db()).unwrap(), 0, "蔵書を変えない入力");
+}
+
+/// 読むだけの蔵書の 409 は、ほかの断り（key なし 400・PDF でない 422）より先（重なった入力でも 409）
+#[tokio::test(flavor = "multi_thread")]
+async fn readonly_refusal_comes_first() {
+    let lib = temp_lib("readonly-order");
+    lib.st.db().conn.execute_batch("UPDATE sync_gate SET enabled = 1, readonly = 1 WHERE id = 1").unwrap();
+    let port = serve(lib.st.clone()).await;
+    let msg = openref_core::dbsync::READONLY_MSG;
+    for (ctx, r) in [
+        ("attachment key なし + PDF でない", call(port, "POST", "/capture/attachment", "application/pdf", b"<html>".to_vec()).await),
+        ("attachment key なし", post_pdf(port, "/capture/attachment", &pdf("x")).await),
+        ("attachment 無い key + PDF でない", call(port, "POST", "/capture/attachment?key=NOSUCHKEY", "application/pdf", b"<html>".to_vec()).await),
+        ("pdf PDF でない", call(port, "POST", "/capture/pdf", "application/pdf", b"<html>".to_vec()).await),
+        ("fetch-oa key なし", post_json(port, "/capture/fetch-oa", json!({})).await),
+        ("fetch-oa JSON でない", call(port, "POST", "/capture/fetch-oa", "application/json", b"x".to_vec()).await),
+        ("save 識別子も題名もなし", post_json(port, "/capture/save", json!({})).await),
+    ] {
+        shape(ctx, &r, 409, &["error"]);
+        assert_eq!(r.1["error"], msg, "{ctx}");
+    }
+    // 書ける蔵書に戻すと、同じ入力は今までの断り（400 → 422 の順）
+    lib.st.db().conn.execute_batch("UPDATE sync_gate SET readonly = 0 WHERE id = 1").unwrap();
+    shape("attachment key なし + PDF でない", &call(port, "POST", "/capture/attachment", "application/pdf", b"<html>".to_vec()).await, 400, &["error"]);
+    shape("attachment 無い key + PDF でない", &call(port, "POST", "/capture/attachment?key=NOSUCHKEY", "application/pdf", b"<html>".to_vec()).await, 422, &["error"]);
+}
+
 /// Zotero Connector 互換は 3.0.0 で外した: 旧 route 12 本（ping は GET / POST）も、`/connector` 配下の
 /// 未知のパスも、どのメソッドでも 404 + {error}（理由に Capture 拡張の案内）。Zotero を名乗るヘッダは付けない。
 /// fallback（200 {}）に落ちると Zotero Connector には保存が成功したように見える = ここで検出する。
@@ -614,20 +792,25 @@ async fn capture_rejects_foreign_host_and_origin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn capture_refuses_writes_when_readonly() {
     // 読むだけで繋いでいる蔵書: 保存・添付・PDF・取り寄せの口は通信の前に 409 + 断りの文。状態と一覧は読める
+    // 入力は、断りが無くても外へ出ない物にしてある（保存 = 登録済みの DOI で existing・PDF = PDF でない本体で 422・
+    // 取り寄せ = 無い key で見つからない・添付 = 手元の照合だけ）
     let lib = temp_lib("readonly");
     let key = add(&lib.st, Some("10.1234/ro"), None, "Readonly paper");
     lib.st.db().conn.execute_batch("UPDATE sync_gate SET enabled = 1, readonly = 1 WHERE id = 1").unwrap();
     let port = serve(lib.st.clone()).await;
     let msg = openref_core::dbsync::READONLY_MSG;
-    let r = post_json(port, "/capture/save", json!({ "doi": "10.9999/never-resolved" })).await;
+    let r = post_json(port, "/capture/save", json!({ "doi": "10.1234/ro" })).await;
     shape("save", &r, 409, &["error"]);
-    assert_eq!(r.1["error"], msg);
+    assert_eq!(r.1["error"], msg, "save");
     let r = post_pdf(port, &format!("/capture/attachment?key={key}&source=meta&via=page"), &pdf("Readonly paper doi:10.1234/ro")).await;
     shape("attachment", &r, 409, &["error"]);
-    let r = post_pdf(port, "/capture/pdf", &pdf("Readonly stub")).await;
+    assert_eq!(r.1["error"], msg, "attachment");
+    let r = call(port, "POST", "/capture/pdf", "application/pdf", b"<html>readonly</html>".to_vec()).await;
     shape("pdf", &r, 409, &["error"]);
-    let r = post_json(port, "/capture/fetch-oa", json!({ "key": key })).await;
+    assert_eq!(r.1["error"], msg, "pdf");
+    let r = post_json(port, "/capture/fetch-oa", json!({ "key": "NOSUCHKEY" })).await;
     shape("fetch-oa", &r, 409, &["error"]);
+    assert_eq!(r.1["error"], msg, "fetch-oa");
     assert_eq!(live_item_count(&lib.st.db()).unwrap(), 1);
     assert_eq!(lib.st.db().conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let r = get_json(port, "/capture/status").await;

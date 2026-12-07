@@ -10,7 +10,7 @@
    ⑰ 「/」メニュー（editor/slash.ts）: 開く条件・絞り込み・雛形の挿入（行の頭 / 文の途中）・埋め込みはファイル選択 → wiki_import_file
    ⑱ PICK_EXT = core の media_kind（取り込める拡張子の一覧の一致を Rust のソースを読んで固定）
    ⑲ WikiInfo（右ペイン）は保存のたびにバックリンクと文献カードを読み直さない（wk.page の置換 ≠ ページの変化。別のページ・items の変化では読む）
-   ⑳-0 ShadowPage の描画の計測（performance.measure）は旗 __wkMeasure のときだけ残る・`![[ページ]]` の読みは世代（wk.embedGen = 索引の変更 + 保存の成功）に 1 回（失敗は覚えない）
+   ⑳-0 ShadowPage の描画の計測（performance.measure）は旗 __wkMeasure のときだけ残る（host の配置の読み = 同期のレイアウトも旗のときだけ）・`![[ページ]]` の読みは世代（wk.embedGen = 索引の変更 + 保存の成功）に 1 回（失敗は覚えない）
    ⑳ ShadowPage（md）は参照フォルダ（refs）を足すと表示中のリンクの分類を描き直す（refs は描画の依存）
    ㉑ 分割のプレビューは保存・page 以外の props の変化で描き直さない（previewPage は path と ed.preview から組む。打鍵では描き直す）
    ㉒ Wiki のモーダル（wk.dialog・conflict・チャットの説明・救出）が開いている間はタブの切替・開く・閉じる（⌘1〜9・⌘⇧]・⌘T・⌘W）を受け付けない
@@ -382,7 +382,8 @@ E.cfg.retry = 100000;
   assert.ok(await waitFor(() => E.ed.state === "saved", 500), `自動で再試行しない: ${E.ed.state}`);
   assert.equal(writes().at(-1).args.content, "xyz");
   E.cfg.retry = 100000;
-  // 保存できれば閉じられる
+  // 保存できれば閉じられる（最後の 1 枚 = 中身を外すと下の蔵書の一覧が見える = 読み直す）
+  handlers.list_items = () => [];
   await S.closeTab(S.app.tab);
   assert.equal(tab.wiki, null, "保存できたのに閉じない");
   E.detach(h);
@@ -1330,6 +1331,17 @@ handlers.get_ui_pref = () => null;
   const embedded = () => target.querySelector(".wk-md")?.shadowRoot?.querySelector(".wk-embed-page-body")?.textContent ?? "";
   const shown = () => target.querySelector(".wk-md")?.shadowRoot?.textContent ?? "";
   assert.notEqual(globalThis.__wkMeasure, true, "旗が最初から立っている");
+  // host（.wk-md）の配置の読み（offsetHeight = 同期のレイアウト）を初回の描画から数える。この節の host の読みだけを数える（他の要素は数えない）・
+  // 本物の値は元の getter から返す・節の終わりで元の descriptor に戻す
+  const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+  let hostReads = 0;
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+    ...offsetHeight,
+    get() {
+      if (this.classList.contains("wk-md") && target.contains(this)) hostReads++;
+      return offsetHeight.get.call(this);
+    },
+  });
   const cmp = mount(ShadowPage, { target, props });
   flushSync();
   assert.ok(await waitFor(() => embedded().includes("埋め込み本文 1")), "埋め込みを描かない");
@@ -1379,11 +1391,14 @@ handlers.get_ui_pref = () => null;
   flushSync();
   assert.ok(await waitFor(() => embedded().includes("復帰")), "失敗した読みを覚えて読み直さない");
   assert.equal(reads.length, 5);
+  assert.equal(hostReads, 0, "旗が無いのに描画（初回 + 描き直し）が host の配置を読んだ（offsetHeight = 同期のレイアウト）");
   // 旗を立てると計測が残る（以下のテストが描き直しの回数に使う）
   globalThis.__wkMeasure = true;
   props.page = mk(7);
   flushSync();
   assert.ok(await waitFor(() => measures() === 1), "旗を立てても計測が残らない");
+  assert.ok(hostReads >= 1, "旗を立てても描画が host の配置を読まない（初回描画の計測に配置が入らない）");
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", offsetHeight);
   unmount(cmp);
   target.remove();
   tests++;

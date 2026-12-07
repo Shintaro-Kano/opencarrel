@@ -23,8 +23,9 @@ sed '$d' "$REPO/site/uninstall.sh" > "$T/uninst.sh"
 
 # 偽の security / launchctl(PATH の先頭)。関数の差し替えが外れても本物には届かない = 呼ばれた引数を記録して終わる
 mkdir -p "$T/bin"
+# launchctl print だけは「登録なし」を返す(偽物の関数が外れても、止まるのを待つ所が上限まで回らない)
 for c in security launchctl; do
-  printf '#!/bin/bash\necho "PATH-STUB %s $*" >> "%s/calls"\nexit 0\n' "$c" "$T" > "$T/bin/$c"
+  printf '#!/bin/bash\necho "PATH-STUB %s $*" >> "%s/calls"\n[ "$1" = print ] && exit 113\nexit 0\n' "$c" "$T" > "$T/bin/$c"
   chmod +x "$T/bin/$c"
 done
 PATH="$T/bin:$PATH"; export PATH
@@ -60,8 +61,20 @@ fake_security() {
     esac
     return 1
   }
-  launchctl() { echo "launchctl $*" >> "$T/calls"; }
+  # launchctl print: $T/left の回数だけ「まだ登録がある」(0)を返してから「登録なし」(113)。stuck = 消えない。無ければすぐ「登録なし」
+  launchctl() {
+    echo "launchctl $*" >> "$T/calls"
+    if [ "$1" = print ]; then
+      local n; n="$(cat "$T/left" 2>/dev/null || echo 0)"
+      [ "$n" = stuck ] && return 0
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$T/left"; return 0; fi
+      return 113
+    fi
+    return 0
+  }
 }
+# 止まるのを待つ間の sleep は数えるだけ(試験は待たない)
+fake_sleep() { sleep() { echo "sleep $*" >> "$T/calls"; }; }
 mkcert() {
   openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 2 -keyout "$1.key" -out "$1" >/dev/null 2>&1
   openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g'
@@ -89,7 +102,34 @@ echo "== install: 旧いログがリンクなら触らない・無ければ何�
   check "symlink kept, target kept" '[ -L "$T/link.log" ] && [ "$(cat "$T/target.log")" = keep ]' )
 ended $?
 
+echo "== install: 取込サービスを止める・登録がすぐ消える → 待たずに進む"
+( new_home s1; source "$T/inst.sh"; fake_security; fake_sleep; guard; : > "$T/calls"; rm -f "$T/left"
+  run_out stop_agent dev.openref.connectd
+  check "bootout, then print once" '[ "$(calls)" = "$(printf "launchctl bootout gui/%s/dev.openref.connectd\nlaunchctl print gui/%s/dev.openref.connectd" "$(id -u)" "$(id -u)")" ]'
+  check "no sleep, no notice" '! grep -q "^sleep" "$T/calls" && [ -z "$out" ]' )
+ended $?
+
+echo "== install: 登録が数回残ってから消える → 消えた後に bootstrap"
+( new_home s2; source "$T/inst.sh"; fake_security; fake_sleep; guard; : > "$T/calls"; echo 3 > "$T/left"
+  P="$HOME/Library/LaunchAgents/dev.openref.connectd.plist"
+  run_out stop_agent dev.openref.connectd
+  install_agent dev.openref.connectd "$P" "$HOME/bin/openref-connectd" "$HOME/Library/Logs/OpenRef/connectd.log" "$T/none.log"
+  check "print 4 times (3 left + gone), sleep 3 times" '[ "$(grep -c "^launchctl print" "$T/calls")" = 4 ] && [ "$(grep -c "^sleep 0.5$" "$T/calls")" = 3 ]'
+  check "bootstrap comes after the last print" '[ "$(tail -n 1 "$T/calls")" = "launchctl bootstrap gui/$(id -u) $P" ] && [ "$(grep -n "^launchctl print" "$T/calls" | tail -n 1 | cut -d: -f1)" -lt "$(grep -n "^launchctl bootstrap" "$T/calls" | cut -d: -f1)" ]'
+  check "no notice" '[ -z "$out" ]' )
+ended $?
+
+echo "== install: 登録が上限まで消えない → 注意を出して先へ進む(set -e でも止まらない)"
+( new_home s3; source "$T/inst.sh"; fake_security; fake_sleep; guard; : > "$T/calls"; echo stuck > "$T/left"
+  run_out stop_agent dev.openref.connectd
+  ok "continues under set -e (reached the next line)"
+  check "print 40 times, sleep 40 times (0.5 s each = 20 s)" '[ "$(grep -c "^launchctl print" "$T/calls")" = 40 ] && [ "$(grep -c "^sleep 0.5$" "$T/calls")" = 40 ]'
+  check "notice: what happened and what to do (the whole line)" '[ "$out" = "$(printf "\033[1;33m注意:\033[0m %s" "取込サービスが 20 秒で止まりませんでした。この後の登録に失敗して止まったときは、少し待ってから、もう一度インストーラを実行してください")" ]' )
+ended $?
+
 echo "== install: main の中身(本文を読むだけ)"
+check "main stops the agent with stop_agent before replacing the binaries" '[ "$(grep -n -F "stop_agent \"\$AGENT_LABEL\"" "$REPO/site/install.sh" | head -1 | cut -d: -f1)" -lt "$(grep -n -F "for bin in openref openref-mcp openref-connectd" "$REPO/site/install.sh" | cut -d: -f1)" ]'
+check "main has no bare bootout of the agent" '! grep -q -F "launchctl bootout \"gui/\$(id -u)/\$AGENT_LABEL\"" "$REPO/site/install.sh"'
 check "main calls install_agent with the new log and the old /tmp log" 'grep -q -F "install_agent \"\$AGENT_LABEL\" \"\$AGENT_PLIST\" \"\$SUPPORT/bin/openref-connectd\" \"\$CONNECTD_LOG\" \"/tmp/openref-connectd.log\"" "$REPO/site/install.sh"'
 check "CONNECTD_LOG = ~/Library/Logs/OpenRef/connectd.log" 'grep -q -F "CONNECTD_LOG=\"\$HOME/Library/Logs/OpenRef/connectd.log\"" "$REPO/site/install.sh"'
 check "no StandardErrorPath to /tmp" '! grep -q "StandardErrorPath</key><string>/tmp" "$REPO/site/install.sh"'
@@ -153,6 +193,6 @@ check "removes logs after stopping the agent" '[ "$(grep -n -F "remove_logs \"\$
 
 echo
 pass="$(grep -c '^ok$' "$RESULTS")"; fail="$(grep -c '^FAIL$' "$RESULTS")"
-EXPECT=33
+EXPECT=43
 echo "install-connectd: $pass ok, $fail failed (expected $EXPECT checks)"
 [ "$fail" = 0 ] && [ "$((pass+fail))" = "$EXPECT" ]

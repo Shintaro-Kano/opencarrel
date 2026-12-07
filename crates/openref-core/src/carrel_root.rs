@@ -15,6 +15,7 @@
 //! - `Paperpile` という名前のフォルダの中は置き場にしない（Paperpile が書くフォルダ = 動かさない・書かない）
 //! - 置き場を変える口は GUI だけ（MCP / CLI は読むだけ）
 
+use crate::util::random_hex;
 use crate::{CoreError, Db, Result};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -32,16 +33,6 @@ pub const SHORTCUT_TARGETS: &str = ".shortcut-targets-by-id";
 /// 蔵書の印の形式の版
 pub const MARK_FORMAT: u32 = 1;
 const MARK_FILE: &str = "library.json";
-
-/// 乱数 16 バイトの 16 進（/dev/urandom・読めなければ fastrand）
-fn random_hex() -> String {
-    let mut b = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
-    if !ok {
-        b = fastrand::u128(..).to_le_bytes();
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 
 /// この Mac の ID。無ければ作って保存する（同じ IMMEDIATE の中で読んでから書く = 2 つのプロセスが別の ID を作らない）
 pub fn device_id(db: &Db) -> Result<String> {

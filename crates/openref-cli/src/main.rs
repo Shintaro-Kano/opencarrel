@@ -784,6 +784,8 @@ fn cmd_cutover(db: &Db, action: CutoverAction) -> anyhow::Result<()> {
 }
 
 fn cmd_add(db: &mut Db, input: &str) -> anyhow::Result<()> {
+    // 読むだけの蔵書は resolver に出る前に断る（DB のトリガーが断るのは引き終えた後）
+    openref_core::dbsync::ensure_writable(db)?;
     let parsed = resolver::parse_input(input)?;
     match &parsed {
         resolver::AddInput::Pmid(p) => eprintln!("resolving PMID {p} …"),
@@ -907,6 +909,8 @@ fn cmd_show(db: &Db, key: &str, as_json: bool) -> anyhow::Result<()> {
 }
 
 fn cmd_fetch_pdf(db: &Db, key: Option<&str>, missing: bool) -> anyhow::Result<()> {
+    // 読むだけの蔵書は取得に出る前に断る（--missing だと全件ぶん外へ出てから 1 件ずつ断られる）
+    openref_core::dbsync::ensure_writable(db)?;
     let keys: Vec<String> = if missing {
         let mut stmt = db.conn.prepare(
             "SELECT key FROM items i WHERE i.deleted_at IS NULL
@@ -938,6 +942,8 @@ fn cmd_refresh(
     source: Option<&str>,
     all: bool,
 ) -> anyhow::Result<()> {
+    // 読むだけの蔵書は引き直しに出る前に断る
+    openref_core::dbsync::ensure_writable(db)?;
     let keys: Vec<String> = if let Some(k) = key {
         vec![k.to_string()]
     } else if source.is_some() || all {
@@ -1684,6 +1690,8 @@ fn cmd_library_import(
 /// PDF 一括登録。1 件ごとに結果を出し、最後に内訳を集計（GUI の取込モーダルと同じ分類）。
 fn cmd_import_pdf(db: &mut Db, paths: &[PathBuf]) -> anyhow::Result<()> {
     use openref_core::pdfingest::{ingest_pdf_report, is_review_stub, IngestOpts, PdfIngestOutcome};
+    // 読むだけの蔵書は読み取り・識別子の解決に出る前に断る
+    openref_core::dbsync::ensure_writable(db)?;
     let (mut added, mut attached, mut review, mut dup, mut failed) = (0, 0, 0, 0, 0);
     // NCBI 3 req/s の間隔は core（resolver/pubmed.rs の EUTILS_THROTTLE）が要求ごとに守る
     for (i, p) in paths.iter().enumerate() {

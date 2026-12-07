@@ -31,6 +31,7 @@ pub mod sync;
 pub mod tags;
 pub mod types;
 pub mod update;
+pub(crate) mod util;
 pub mod wiki;
 
 pub use db::Db;

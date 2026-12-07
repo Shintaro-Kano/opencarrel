@@ -3,7 +3,7 @@
 //! - VBA 向けの応答は HTTP 200 + 行形式（1 行目 `OK` / `ERR<TAB>文言[<TAB>補足]`、以降 `<種別><TAB><欄>…`。各行は "\n" で終わる）。
 //!   **TAB・LF と印字可能 ASCII（`\` `~` を除く）のみ**: 日本語ロケールの Mac Word は popen の出力を MacJapanese で読む
 //!   （0x5C = ¥・0x7E = ‾）ため、欄は `%` でエスケープする（`%%` `%t` `%n` `%r`・それ以外は `%uXXXX` = UTF-16 単位。[`esc`]）
-//! - ダイアログのページ・アプレット向け（params / result / next / closed）は JSON
+//! - ダイアログのページ・アプレット向け（result / next / closed）は JSON
 //! - すべて `X-OpenRef: word` ヘッダ必須（無ければ 403。カスタムヘッダは CORS preflight を起こすので他サイトのページから呼べない）
 //! - 整形 = citeproc を JavaScriptCore で（jsc.rs + word/dotm-render.js）。番号 = 文書順の初出順・書誌は蔵書の最新を優先し、
 //!   蔵書に無い key は文書内の payload（snapshot）
@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 macro_rules! word_src {
     ($p:expr) => {
@@ -50,6 +51,8 @@ pub const QUEUE_GRACE: Duration = Duration::from_secs(3);
 pub const MAX_LAUNCHES: u32 = 3;
 /// 窓を開いているアプレットの生存確認の間隔（落ちた = 窓が消えた → cancel）
 pub const PROBE_EVERY: Duration = Duration::from_secs(2);
+/// VBA の long-poll は結果の知らせが無くてもこの間隔で状態を見直す（起動の猶予・生存確認は時間で変わる）
+pub const WAKE_EVERY: Duration = Duration::from_millis(500);
 /// VBA が受け取った結果を残す時間（取り直しに答える）
 pub const KEEP_CONSUMED: Duration = Duration::from_secs(60);
 /// 誰も poll しなくなったセッションを捨てるまで（Word を閉じた・VBA が止まった）
@@ -62,15 +65,104 @@ pub struct V2 {
     base: String,
     /// `OpenRef Dialog.app`（既定 = DB と同階層の word/。`OPENREF_DIALOG_APP` で差し替え）
     app: PathBuf,
+    /// セッションに結果が入った知らせ（数を進める）。VBA の long-poll はこれで起きる
+    notify: watch::Sender<u64>,
+    #[cfg(test)]
+    fake: Mutex<Fake>,
+}
+
+/// 試験用の差し替え
+#[cfg(test)]
+#[derive(Default)]
+struct Fake {
+    /// Some = アプレットの生存確認と起動を差し替える（ps も open も呼ばず、spawn_blocking も使わない）: (動いているか, 起動の結果)
+    applet: Option<(bool, Result<(), String>)>,
+    /// long-poll が状態を初めて読んだ直後に 1 回だけ呼ぶ（読みと待ちの間に結果が入る場合を作る）
+    after_read: Option<AfterRead>,
+    /// [`V2::log`] が出した行
+    logs: Vec<String>,
+}
+
+#[cfg(test)]
+type AfterRead = Box<dyn FnOnce(&V2) + Send>;
+
+/// ダイアログのセッションの時刻（tokio の時計 = 時間を止めた試験でも進む。本番では std の時計と同じ）
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
 }
 
 impl V2 {
+    fn new(st: Arc<St>, base: String, app: PathBuf) -> Self {
+        V2 {
+            st,
+            dialogs: Mutex::new(Dialogs::default()),
+            base,
+            app,
+            notify: watch::Sender::new(0),
+            #[cfg(test)]
+            fake: Mutex::default(),
+        }
+    }
+
     fn dialogs(&self) -> std::sync::MutexGuard<'_, Dialogs> {
         self.dialogs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn wake(&self) {
+        self.notify.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// ページの結果を入れる。入れたら（Some(true)）待っている poll を起こす
+    fn set_result(&self, sid: &str, text: String, now: Instant) -> Option<bool> {
+        let r = self.dialogs().set_result(sid, text, now);
+        if r == Some(true) {
+            self.wake();
+        }
+        r
+    }
+
+    /// アプレットの closed（結果が無ければ cancel）。入れたら待っている poll を起こす
+    fn closed(&self, sid: &str, now: Instant) -> Option<bool> {
+        let r = self.dialogs().closed(sid, now);
+        if r == Some(true) {
+            self.wake();
+        }
+        r
+    }
+
+    /// アプレットのプロセスがあるか（[`applet_running`] を spawn_blocking で）
+    async fn applet_alive(&self) -> bool {
+        #[cfg(test)]
+        if let Some((alive, _)) = self.fake.lock().unwrap().applet.clone() {
+            return alive;
+        }
+        let app = self.app.clone();
+        tokio::task::spawn_blocking(move || applet_running(&app)).await.unwrap_or(true)
+    }
+
+    /// ダイアログのログの行（作成からの経過つき）を出す
+    fn log(&self, sid: &str, what: &str, now: Instant) {
+        let created = self.dialogs().created(sid).unwrap_or(now);
+        let line = dialog_log(sid, what, created, now);
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.fake.lock().unwrap().logs.push(line);
+    }
+
+    #[cfg(test)]
+    fn after_read(&self) {
+        let f = self.fake.lock().unwrap().after_read.take();
+        if let Some(f) = f {
+            f(self);
+        }
+    }
+
     /// アプレットを起動する（[`launch_applet`] を spawn_blocking で）
     async fn launch(&self) -> Result<(), UserErr> {
+        #[cfg(test)]
+        if let Some((_, r)) = self.fake.lock().unwrap().applet.clone() {
+            return r.map_err(|d| UserErr::new("ダイアログを表示できません。", Some(d)));
+        }
         let (app, base) = (self.app.clone(), self.base.clone());
         tokio::task::spawn_blocking(move || launch_applet(&app, &base))
             .await
@@ -80,12 +172,7 @@ impl V2 {
 
 pub fn router(st: Arc<St>, word_port: u16, app_dir: &Path) -> Router {
     let app = dialog_app(app_dir);
-    routes(Arc::new(V2 {
-        st,
-        dialogs: Mutex::new(Dialogs::default()),
-        base: format!("https://localhost:{word_port}"),
-        app,
-    }))
+    routes(Arc::new(V2::new(st, format!("https://localhost:{word_port}"), app)))
 }
 
 fn routes(v2: Arc<V2>) -> Router {
@@ -98,7 +185,6 @@ fn routes(v2: Arc<V2>) -> Router {
         .route("/word/v2/dialog/next", get(dialog_next))
         .route("/word/v2/dialog/focus", post(dialog_focus))
         .route("/word/v2/dialog/:sid", get(dialog_poll))
-        .route("/word/v2/dialog/:sid/params", get(dialog_params))
         .route("/word/v2/dialog/:sid/result", post(dialog_result))
         .route("/word/v2/dialog/:sid/closed", post(dialog_closed))
         .route_layer(middleware::from_fn(require_header))
@@ -300,9 +386,9 @@ fn font_size_of(v: Option<&Value>) -> Option<f64> {
     num(v).filter(|x| x.is_finite() && *x > 0.0)
 }
 
-/// 要求の style（無い・文字列でない・空なら既定のスタイル）
+/// 要求の style（前後の空白は落とす。無い・文字列でない・空なら既定のスタイル）
 fn style_of(req: &Value) -> &str {
-    str_of(req, "style").filter(|s| !s.is_empty()).unwrap_or(citestyle::DEFAULT_STYLE)
+    str_of(req, "style").map(str::trim).filter(|s| !s.is_empty()).unwrap_or(citestyle::DEFAULT_STYLE)
 }
 
 /// フォントの大きさ等の数値 → 文字列（JS の Number の toString と同じ形: 10.5 / 12）
@@ -369,17 +455,15 @@ pub fn ascii_json(v: &Value) -> String {
 /// 選んだ key（順序どおり・重複なし）から payload を作る: 蔵書（ゴミ箱外）の書誌 → 無ければ snapshot（snapshot に同じ key が
 /// 複数あれば後の方が勝つ）。csl から abstract を除く。どちらにも無い key があれば Err(その key 一覧)
 pub fn build_payload(db: &Db, keys: &[String], snapshot: &[(String, Value)]) -> Result<Value, Vec<String>> {
+    // 読めなければログ 1 行にして、全 key を蔵書に無い物として snapshot で続ける
+    let found = search::get_by_keys(db, keys).unwrap_or_else(|e| {
+        eprintln!("word v2: 書誌を読めません（snapshot で続けます）: {e}");
+        Default::default()
+    });
     let mut items = Vec::new();
     let mut missing = Vec::new();
     for k in keys {
-        let fresh = match search::get_by_key(db, k) {
-            Ok(Some(it)) if it.csl.is_object() => Some(it.csl),
-            Ok(_) => None,
-            Err(e) => {
-                eprintln!("word v2: {k} の書誌を読めません: {e}");
-                None
-            }
-        };
+        let fresh = found.get(k).filter(|it| it.csl.is_object()).map(|it| it.csl.clone());
         match fresh.or_else(|| snapshot.iter().rev().find(|(sk, _)| sk == k).map(|(_, c)| c.clone())) {
             Some(c) => items.push((k.clone(), strip_abstract(&c))),
             None => missing.push(k.clone()),
@@ -585,14 +669,35 @@ pub struct Rendered {
     /// JavaScriptCore の準備（context + citeproc 等の評価）/ 整形の所要時間
     pub load_ms: u128,
     pub render_ms: u128,
+    /// 整形した回数（足りない言語を取り揃えて整形し直したら 2）
+    pub passes: u32,
 }
 
 fn js_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// OpenRefDotm.renderJson で 1 回整形する。入力は JSON の文字列リテラルで渡す
+/// （"__proto__" という名前のプロパティは入口がどの深さでも落とす）
+fn render_once(ctx: &jsc::Context, input: &Value) -> Result<Value, String> {
+    let src = format!(
+        "(function () {{ try {{ return JSON.stringify({{ ok: OpenRefDotm.renderJson({}) }}); }} \
+         catch (e) {{ return JSON.stringify({{ error: String((e && e.message) || e), stack: String((e && e.stack) || '') }}); }} }})()",
+        js_lit(&input.to_string())
+    );
+    let mut res: Value = serde_json::from_str(&ctx.eval(&src, "render")?).map_err(|e| format!("整形の結果を読めません: {e}"))?;
+    if let Some(e) = res.get("error").and_then(|v| v.as_str()) {
+        let stack = res.get("stack").and_then(|v| v.as_str()).unwrap_or("");
+        eprintln!("word v2 render: citeproc の例外: {e}\n{stack}");
+        return Err(format!("citeproc: {e}"));
+    }
+    Ok(res["ok"].take())
+}
+
 /// citeproc で整形する（word/dotm-render.js の render）。cites = 文書順の payload（{items:[{key,csl}]}）・
-/// fresh = 蔵書にあった key の CSL。locale = 言語 → XML（取れなければ None = en-US の語彙で代用）
+/// fresh = 蔵書にあった key の CSL。locale = 言語 → XML（取れなければ None = en-US の語彙で代用）。
+/// locale は要る言語だけを 1 回ずつ聞く: スタイルの default-locale から citeproc が要求する言語（OpenRefDotm.styleLocales）を先に取り、
+/// 整形の結果が足りない言語（need）を返したら、1 つでも取れたときだけ足して 1 回だけ整形し直す
 pub fn render_js(
     style_xml: &str,
     doi_always: bool,
@@ -608,40 +713,51 @@ pub fn render_js(
     let load_ms = t0.elapsed().as_millis();
 
     let t1 = Instant::now();
-    let en = citestyle::LOCALE_EN_US;
-    let langs: Vec<String> = serde_json::from_str(&ctx.eval(
-        &format!("JSON.stringify(OpenRefDotm.locales({}, {}))", js_lit(style_xml), js_lit(en)),
-        "locales",
-    )?)
-    .map_err(|e| format!("locale の一覧を読めません: {e}"))?;
     let mut locales = Map::new();
-    locales.insert("en-US".into(), json!(en));
-    for l in langs {
-        if locales.contains_key(&l) {
-            continue;
-        }
-        if let Some(x) = locale(&l) {
-            locales.insert(l, json!(x));
+    locales.insert("en-US".into(), json!(citestyle::LOCALE_EN_US));
+    // default-locale から citeproc が要求する名前を citeproc 自身の関数で出して先に取る（取れなければ null）。
+    // スタイルが読めない・関数が例外なら先読みなし（スタイルの誤りは整形の側で Err になる）
+    if let Some(dl) = citestyle::parse_meta(style_xml).ok().and_then(|m| m.default_locale) {
+        let langs = ctx
+            .eval(&format!("JSON.stringify(OpenRefDotm.styleLocales({}))", js_lit(&dl)), "styleLocales")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        for l in langs {
+            if !locales.contains_key(&l) {
+                let x = locale(&l);
+                locales.insert(l, x.map_or(Value::Null, Value::String));
+            }
         }
     }
-    let input = json!({
+    let mut input = json!({
         "styleXml": style_xml,
         "locales": locales,
         "doiAlways": doi_always,
         "cites": cites,
         "fresh": fresh,
     });
-    let src = format!(
-        "(function () {{ try {{ return JSON.stringify({{ ok: OpenRefDotm.render({input}) }}); }} \
-         catch (e) {{ return JSON.stringify({{ error: String((e && e.message) || e), stack: String((e && e.stack) || '') }}); }} }})()"
-    );
-    let res: Value = serde_json::from_str(&ctx.eval(&src, "render")?).map_err(|e| format!("整形の結果を読めません: {e}"))?;
-    if let Some(e) = res.get("error").and_then(|v| v.as_str()) {
-        let stack = res.get("stack").and_then(|v| v.as_str()).unwrap_or("");
-        eprintln!("word v2 render: citeproc の例外: {e}\n{stack}");
-        return Err(format!("citeproc: {e}"));
+    let mut r = render_once(&ctx, &input)?;
+    let mut passes = 1;
+    let need: Vec<String> = r["need"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    if !need.is_empty() {
+        let mut got = false;
+        let locales = input["locales"].as_object_mut().expect("locales は object");
+        for l in need {
+            if locales.contains_key(&l) {
+                continue;
+            }
+            let x = locale(&l);
+            got |= x.is_some();
+            // 取れなかった言語も null で入れる = 整形し直しても need に戻らない
+            locales.insert(l, x.map_or(Value::Null, Value::String));
+        }
+        // 取れなければ 1 回目（en-US の語彙で代用した結果）のまま。2 回目の need は見ない
+        if got {
+            r = render_once(&ctx, &input)?;
+            passes += 1;
+        }
     }
-    let r = &res["ok"];
     let pair = |v: &Value| (v["text"].as_str().unwrap_or("").to_string(), v["runs"].as_str().unwrap_or("").to_string());
     let out_cites: Vec<(String, String)> = r["cites"].as_array().map(|a| a.iter().map(pair).collect()).unwrap_or_default();
     if out_cites.len() != cites.len() {
@@ -657,6 +773,7 @@ pub fn render_js(
             .unwrap_or_default(),
         load_ms,
         render_ms: t1.elapsed().as_millis(),
+        passes,
     })
 }
 
@@ -674,14 +791,16 @@ fn render_doc(st: &St, style: &str, doi_always: bool, cites: &[Vec<(String, Valu
     }
     let (fresh, dir) = {
         let db = st.db();
+        // 読めなければログ 1 行にして、全 key を snapshot で整形する
+        let mut found = search::get_by_keys(&db, &keys).unwrap_or_else(|e| {
+            eprintln!("word v2 render: 書誌を読めません（snapshot で整形）: {e}");
+            Default::default()
+        });
         let mut m = Map::new();
         for k in &keys {
-            match search::get_by_key(&db, k) {
-                Ok(Some(it)) => {
-                    m.insert(k.to_string(), it.csl);
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("word v2 render: {k} の書誌を読めません（snapshot で整形）: {e}"),
+            // csl が object でない行は蔵書に無い物として snapshot で整形する（build_payload と同じ）
+            if let Some(it) = found.remove(*k).filter(|it| it.csl.is_object()) {
+                m.insert(k.to_string(), it.csl);
             }
         }
         (m, citestyle::styles_dir(&db))
@@ -699,13 +818,14 @@ fn render_doc(st: &St, style: &str, doi_always: bool, cites: &[Vec<(String, Valu
     lines.push(line("B", &[&r.bib.0, &r.bib.1]));
     lines.push(line("S", &[style, &r.items.to_string()]));
     eprintln!(
-        "word v2 render: 引用 {} 箇所・文献 {}（蔵書 {} / snapshot {}）・{style} · 準備 {} ms + 整形 {} ms · 計 {} ms",
+        "word v2 render: 引用 {} 箇所・文献 {}（蔵書 {} / snapshot {}）・{style} · 準備 {} ms + 整形 {} ms{} · 計 {} ms",
         cites.len(),
         r.items,
         fresh.len(),
         keys.len() - fresh.len(),
         r.load_ms,
         r.render_ms,
+        if r.passes > 1 { format!("（{} 回）", r.passes) } else { String::new() },
         t0.elapsed().as_millis()
     );
     Ok(lines)
@@ -718,11 +838,7 @@ async fn render(State(v2): State<Arc<V2>>, body: Bytes) -> Response {
         Ok(v) => v,
         Err(e) => return err(&e),
     };
-    let style = str_of(&req, "style")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(citestyle::DEFAULT_STYLE)
-        .to_string();
+    let style = style_of(&req).to_string();
     if !citestyle::valid_id(&style) {
         return err(&UserErr::new(format!("スタイル id が不正です: {style}"), None));
     }
@@ -760,9 +876,12 @@ async fn render(State(v2): State<Arc<V2>>, body: Bytes) -> Response {
 
 /// `POST /word/v2/prefs` → `P<TAB>app 既定 style<TAB>doi 0/1`（新規文書の初期値）
 async fn prefs(State(v2): State<Arc<V2>>) -> Response {
-    // 読めなければ既定スタイルに畳まない（新規文書に app の既定と違うスタイルを黙って付ける）
-    let p = match citestyle::prefs(&v2.st.db()) {
-        Ok(p) => p,
+    // 読めなければ既定スタイルに畳まない（新規文書に app の既定と違うスタイルを黙って付ける）。
+    // DB のロックは spawn_blocking の中で取る（待つ要求が tokio の worker を塞がない）
+    let st = v2.st.clone();
+    let p = match tokio::task::spawn_blocking(move || citestyle::prefs(&st.db()).map_err(|e| e.to_string())).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return err(&UserErr::new("app の既定スタイルを読めません。", Some(e))),
         Err(e) => return err(&UserErr::new("app の既定スタイルを読めません。", Some(e.to_string()))),
     };
     let style = p["style"].as_str().unwrap_or(citestyle::DEFAULT_STYLE).to_string();
@@ -822,6 +941,7 @@ pub struct Spec {
     pub title: &'static str,
 }
 
+/// blocking（DB のロックを取る）。ロックは styles_dir を読む間だけ（スタイルのファイルを読む前に離す）
 fn style_title(st: &St, id: &str) -> String {
     let dir = citestyle::styles_dir(&st.db());
     citestyle::installed(&dir)
@@ -973,11 +1093,11 @@ pub fn result_text(db: &Db, kind: &Kind, msg: &Value) -> String {
             }
             "delete" if *edit => r(&["delete"]),
             // cancel・× で閉じた・不正なメッセージ = キャンセル
-            _ => r(&["cancel"]),
+            _ => cancel_text(),
         },
         Kind::Settings { style, doi_always } => {
             if ty != "apply" {
-                return r(&["cancel"]);
+                return cancel_text();
             }
             let style = match msg.get("style") {
                 None | Some(Value::Null) => style.clone(),
@@ -1004,7 +1124,7 @@ pub fn result_text(db: &Db, kind: &Kind, msg: &Value) -> String {
         Kind::Notice => match ty {
             "ok" => r(&["ok"]),
             "close" => r(&["close"]),
-            _ => r(&["cancel"]),
+            _ => cancel_text(),
         },
     }
 }
@@ -1030,6 +1150,8 @@ pub struct Session {
     pub phase: Phase,
     /// VBA が最後に poll した時刻
     pub polled: Instant,
+    /// 作った時刻（ログの行の経過時間）
+    pub created: Instant,
 }
 
 /// VBA の poll 1 回分の結果
@@ -1058,7 +1180,7 @@ impl Dialogs {
 
     pub fn create(&mut self, sid: String, spec: Spec, url: String, now: Instant) {
         self.sweep(now);
-        self.list.push(Session { sid, spec, url, phase: Phase::Queued { since: now, launches: 1 }, polled: now });
+        self.list.push(Session { sid, spec, url, phase: Phase::Queued { since: now, launches: 1 }, polled: now, created: now });
     }
 
     pub fn remove(&mut self, sid: &str) {
@@ -1077,11 +1199,8 @@ impl Dialogs {
         self.list.iter().find(|s| s.sid == sid).map(|s| s.spec.kind.clone())
     }
 
-    pub fn params(&self, sid: &str) -> Option<Value> {
-        self.list
-            .iter()
-            .find(|s| s.sid == sid)
-            .map(|s| json!({ "page": s.spec.page, "tab": s.spec.tab, "d": s.spec.d }))
+    pub fn created(&self, sid: &str) -> Option<Instant> {
+        self.list.iter().find(|s| s.sid == sid).map(|s| s.created)
     }
 
     /// 結果を入れる。None = 不明なセッション / Some(false) = 既に結果あり（最初の結果が勝つ）
@@ -1210,6 +1329,11 @@ fn applet_running(app: &Path) -> bool {
     }
 }
 
+/// ダイアログのログの行。末尾に作成からの経過（connectd.log には時刻が無い = どこで時間を使ったかを読む）
+fn dialog_log(sid: &str, what: &str, created: Instant, now: Instant) -> String {
+    format!("word v2 dialog: {sid} {what} +{} ms", now.saturating_duration_since(created).as_millis())
+}
+
 fn new_sid() -> String {
     format!("{}{}", keys::new_key(), keys::new_key()).to_ascii_lowercase()
 }
@@ -1220,14 +1344,17 @@ async fn dialog_create(State(v2): State<Arc<V2>>, body: Bytes) -> Response {
         Ok(v) => v,
         Err(e) => return err(&e),
     };
-    let spec = match dialog_spec(&req, &|id| style_title(&v2.st, id)) {
-        Ok(s) => s,
-        Err(e) => return err(&e),
+    // style_title が DB のロックを取る = spawn_blocking の中で
+    let st = v2.st.clone();
+    let spec = match tokio::task::spawn_blocking(move || dialog_spec(&req, &|id| style_title(&st, id))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return err(&e),
+        Err(e) => return err(&UserErr::new("ダイアログを表示できません。", Some(e.to_string()))),
     };
     let sid = new_sid();
     let url = dialog_url(&v2.base, &sid, &spec);
     let page = spec.page;
-    v2.dialogs().create(sid.clone(), spec, url, Instant::now());
+    v2.dialogs().create(sid.clone(), spec, url, now());
     if let Err(e) = v2.launch().await {
         v2.dialogs().remove(&sid);
         eprintln!("word v2 dialog: {page} を開けません: {}", e.detail.as_deref().unwrap_or(""));
@@ -1239,23 +1366,28 @@ async fn dialog_create(State(v2): State<Arc<V2>>, body: Bytes) -> Response {
     ok(&[line("D", &[&sid, &v2.app.display().to_string()])])
 }
 
-/// `GET /word/v2/dialog/<sid>?wait=<ms>`（VBA の long-poll）→ `PENDING` / `R…` / `ERR`
+/// `GET /word/v2/dialog/<sid>?wait=<ms>`（VBA の long-poll）→ `PENDING` / `R…` / `ERR`。
+/// 結果の知らせで起きる。知らせが無くても [`WAKE_EVERY`] ごとに見直す（起動の猶予・生存確認）
 async fn dialog_poll(
     State(v2): State<Arc<V2>>,
     AxPath(sid): AxPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let wait = q.get("wait").and_then(|w| w.trim().parse::<u64>().ok()).unwrap_or(0).min(30_000);
-    let deadline = Instant::now() + Duration::from_millis(wait);
+    // 締切は tokio の時計で数える（時間を止めた試験でも締切が来る）
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
+    // 状態を読む前に知らせを受け始める（読んでから待つまでの間に入った結果を逃さない）
+    let mut woke = v2.notify.subscribe();
     loop {
         let mut alive = None;
         let step = loop {
-            let p = v2.dialogs().poll(&sid, Instant::now(), alive);
+            let p = v2.dialogs().poll(&sid, now(), alive);
+            #[cfg(test)]
+            v2.after_read();
             if p != Poll::Probe {
                 break p;
             }
-            let app = v2.app.clone();
-            alive = Some(tokio::task::spawn_blocking(move || applet_running(&app)).await.unwrap_or(true));
+            alive = Some(v2.applet_alive().await);
         };
         match step {
             Poll::Unknown => {
@@ -1268,14 +1400,22 @@ async fn dialog_poll(
             Poll::Relaunch => {
                 eprintln!("word v2 dialog: {sid} をアプレットが取りに来ない → 起動し直す");
                 let res = v2.launch().await;
-                v2.dialogs().relaunched(&sid, Instant::now(), res);
+                v2.dialogs().relaunched(&sid, now(), res);
+                // 待たずに見直す（起動の失敗 = ERR をすぐ返す）
+                continue;
             }
             Poll::Pending | Poll::Probe => {}
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
             return ok(&["PENDING".into()]);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cap = left.min(WAKE_EVERY);
+        match tokio::time::timeout(cap, woke.changed()).await {
+            Ok(Ok(())) | Err(_) => {}
+            // 送り手が無い（V2 が持っているので起きない）。すぐ回し直すと空回りになる = 間隔だけ待つ
+            Ok(Err(_)) => tokio::time::sleep(cap).await,
+        }
     }
 }
 
@@ -1291,30 +1431,28 @@ async fn dialog_focus(State(v2): State<Arc<V2>>) -> Response {
 
 /// `GET /word/v2/dialog/next`（アプレット）→ `{sid,url,width,height,title}` / 204
 async fn dialog_next(State(v2): State<Arc<V2>>) -> Response {
-    let mut d = v2.dialogs();
-    match d.next(Instant::now()) {
-        Some(s) => Json(json!({
+    let t = now();
+    let opened = v2.dialogs().next(t).map(|s| {
+        let body = json!({
             "sid": s.sid,
             "url": s.url,
             "width": s.spec.width,
             "height": s.spec.height,
             "title": s.spec.title,
-        }))
-        .into_response(),
+        });
+        (s.sid.clone(), body)
+    });
+    match opened {
+        Some((sid, body)) => {
+            v2.log(&sid, "をアプレットが開く", t);
+            Json(body).into_response()
+        }
         None => StatusCode::NO_CONTENT.into_response(),
     }
 }
 
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": "ダイアログが見つかりません" }))).into_response()
-}
-
-/// `GET /word/v2/dialog/<sid>/params`（ページ）→ `{page, tab, d}`
-async fn dialog_params(State(v2): State<Arc<V2>>, AxPath(sid): AxPath<String>) -> Response {
-    match v2.dialogs().params(&sid) {
-        Some(p) => Json(p).into_response(),
-        None => not_found(),
-    }
 }
 
 /// `POST /word/v2/dialog/<sid>/result`（ページの結果メッセージ {type:…}）→ `{ok}`。
@@ -1330,9 +1468,10 @@ async fn dialog_result(State(v2): State<Arc<V2>>, AxPath(sid): AxPath<String>, b
         Err(e) => err_text("ダイアログの結果を処理できません。", Some(&e.to_string())),
     };
     let head: String = t.lines().find(|l| *l != "OK").unwrap_or("").chars().take(40).collect();
-    match v2.dialogs().set_result(&sid, t, Instant::now()) {
+    let t0 = now();
+    match v2.set_result(&sid, t, t0) {
         Some(stored) => {
-            eprintln!("word v2 dialog: {sid} → {head}{}", if stored { "" } else { "（結果は既にあるので無視）" });
+            v2.log(&sid, &format!("→ {head}{}", if stored { "" } else { "（結果は既にあるので無視）" }), t0);
             Json(json!({ "ok": true, "ignored": !stored })).into_response()
         }
         None => not_found(),
@@ -1341,10 +1480,11 @@ async fn dialog_result(State(v2): State<Arc<V2>>, AxPath(sid): AxPath<String>, b
 
 /// `POST /word/v2/dialog/<sid>/closed`（アプレット: 窓が閉じた）→ 結果が無ければ cancel
 async fn dialog_closed(State(v2): State<Arc<V2>>, AxPath(sid): AxPath<String>) -> Response {
-    match v2.dialogs().closed(&sid, Instant::now()) {
+    let t = now();
+    match v2.closed(&sid, t) {
         Some(changed) => {
             if changed {
-                eprintln!("word v2 dialog: {sid} は結果なしで閉じた → cancel");
+                v2.log(&sid, "は結果なしで閉じた → cancel", t);
             }
             Json(json!({ "ok": true })).into_response()
         }
@@ -1504,6 +1644,18 @@ mod tests {
         assert!(items[1].1.get("abstract").is_none());
         let e = build_payload(&db, &["NOPE0001".into(), key, "NOPE0002".into()], &snap).unwrap_err();
         assert_eq!(e, vec!["NOPE0001".to_string(), "NOPE0002".to_string()]);
+    }
+
+    /// 蔵書の行の csl が object でなければ蔵書に無い物として扱う（snapshot があれば snapshot・無ければ missing）
+    #[test]
+    fn payload_ignores_non_object_library_csl() {
+        let st = test_st();
+        let db = st.db();
+        db.conn.execute_batch("INSERT INTO items (key, csl) VALUES ('ARR00001', '[]'), ('ARR00002', '[]')").unwrap();
+        let snap = vec![("ARR00001".to_string(), json!({"title": "snapshot"}))];
+        let p = build_payload(&db, &["ARR00001".into()], &snap).unwrap();
+        assert_eq!(payload_items(&p).unwrap()[0].1["title"], "snapshot");
+        assert_eq!(build_payload(&db, &["ARR00001".into(), "ARR00002".into()], &snap).unwrap_err(), vec!["ARR00002".to_string()]);
     }
 
     #[test]
@@ -1741,6 +1893,146 @@ mod tests {
         assert_eq!(d.poll("idle", t0 + KEEP_IDLE + Duration::from_secs(1), None), Poll::Unknown);
     }
 
+    #[test]
+    fn cancel_results_are_cancel_text() {
+        let db = Db::open_in_memory().unwrap();
+        let kinds = [
+            Kind::Cite { edit: true, snapshot: vec![] },
+            Kind::Settings { style: "vancouver".into(), doi_always: false },
+            Kind::Notice,
+        ];
+        for kind in &kinds {
+            for msg in [json!({"type": "cancel"}), json!({"type": "nope"}), Value::Null] {
+                assert_eq!(result_text(&db, kind, &msg), cancel_text(), "{kind:?} {msg}");
+            }
+        }
+        assert_eq!(cancel_text(), "OK\nR\tcancel\n");
+    }
+
+    #[test]
+    fn dialog_log_line_has_elapsed_since_create() {
+        let t0 = Instant::now();
+        assert_eq!(dialog_log("s1", "をアプレットが開く", t0, t0 + Duration::from_millis(1234)), "word v2 dialog: s1 をアプレットが開く +1234 ms");
+        assert_eq!(dialog_log("s1", "→ R\tok", t0, t0), "word v2 dialog: s1 → R\tok +0 ms");
+        // 時刻が前後しても負にしない
+        assert_eq!(dialog_log("s1", "x", t0 + Duration::from_secs(1), t0), "word v2 dialog: s1 x +0 ms");
+    }
+
+    // ---------- long-poll（時間を止めた tokio。handler を直に呼ぶ = ソケットも spawn_blocking も無い） ----------
+
+    /// 器の生存確認と起動は差し替える（ps も open も呼ばない）
+    fn paused_v2(alive: bool, launch: Result<(), String>) -> Arc<V2> {
+        let v2 = Arc::new(V2::new(test_st(), "https://localhost:1".into(), PathBuf::from("/nonexistent/OpenRef Dialog.app")));
+        v2.fake.lock().unwrap().applet = Some((alive, launch));
+        v2.dialogs().create("s".into(), spec(), "u".into(), now());
+        v2
+    }
+
+    async fn poll_body(v2: Arc<V2>, sid: &str, wait: u64) -> String {
+        let q = HashMap::from([("wait".to_string(), wait.to_string())]);
+        let r = dialog_poll(State(v2), AxPath(sid.to_string()), Query(q)).await;
+        String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_wakes_on_result_without_time_passing() {
+        let v2 = paused_v2(true, Ok(()));
+        let t0 = tokio::time::Instant::now();
+        // 2 本が同時に待つ
+        let a = tokio::spawn(poll_body(v2.clone(), "s", 10_000));
+        let b = tokio::spawn(poll_body(v2.clone(), "s", 10_000));
+        tokio::task::yield_now().await;
+        assert!(!a.is_finished() && !b.is_finished());
+        assert_eq!(v2.set_result("s", "OK\nR\tok\n".into(), now()), Some(true));
+        assert_eq!(a.await.unwrap(), "OK\nR\tok\n");
+        assert_eq!(b.await.unwrap(), "OK\nR\tok\n");
+        assert_eq!(t0.elapsed(), Duration::ZERO, "知らせで起きる（間隔の見直しを待たない）");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_wakes_on_closed() {
+        let v2 = paused_v2(true, Ok(()));
+        let t0 = tokio::time::Instant::now();
+        let a = tokio::spawn(poll_body(v2.clone(), "s", 10_000));
+        tokio::task::yield_now().await;
+        assert!(!a.is_finished());
+        assert_eq!(v2.closed("s", now()), Some(true));
+        assert_eq!(a.await.unwrap(), cancel_text());
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+    }
+
+    /// 状態を読んでから待つまでの間に結果が入っても逃さない（逃すと WAKE_EVERY まで寝る）
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_catches_result_between_read_and_wait() {
+        let v2 = paused_v2(true, Ok(()));
+        v2.fake.lock().unwrap().after_read = Some(Box::new(|v2: &V2| {
+            assert_eq!(v2.set_result("s", "OK\nR\tok\n".into(), now()), Some(true));
+        }));
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(poll_body(v2.clone(), "s", 10_000).await, "OK\nR\tok\n");
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+    }
+
+    /// next / result / closed の handler が出すログの行の +N ms = 作ってからの経過（poll した時刻からではない）
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dialog_log_lines_count_from_create() {
+        let v2 = paused_v2(true, Ok(()));
+        v2.dialogs().create("t".into(), spec(), "u".into(), now());
+        tokio::time::advance(Duration::from_millis(700)).await;
+        // poll で polled を進めておく（作った時刻と違う値にする）
+        assert_eq!(poll_body(v2.clone(), "s", 0).await, "OK\nPENDING\n");
+        assert_eq!(poll_body(v2.clone(), "t", 0).await, "OK\nPENDING\n");
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert_eq!(dialog_next(State(v2.clone())).await.status(), StatusCode::OK);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let r = dialog_result(State(v2.clone()), AxPath("s".into()), Bytes::from_static(br#"{"type":"ok"}"#)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(dialog_closed(State(v2.clone()), AxPath("t".into())).await.status(), StatusCode::OK);
+        assert_eq!(
+            v2.fake.lock().unwrap().logs,
+            [
+                "word v2 dialog: s をアプレットが開く +1000 ms",
+                "word v2 dialog: s → R\tok +1250 ms",
+                "word v2 dialog: t は結果なしで閉じた → cancel +1500 ms",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_returns_pending_at_deadline() {
+        let v2 = paused_v2(true, Ok(()));
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(poll_body(v2.clone(), "s", 1234).await, "OK\nPENDING\n");
+        assert_eq!(t0.elapsed(), Duration::from_millis(1234), "締切ちょうど");
+        // wait=0 は 1 回見て返す
+        let t1 = tokio::time::Instant::now();
+        assert_eq!(poll_body(v2.clone(), "s", 0).await, "OK\nPENDING\n");
+        assert_eq!(t1.elapsed(), Duration::ZERO);
+    }
+
+    /// 知らせが無くても WAKE_EVERY ごとに見直す: 起動の猶予の 100 ms 前から待つ → 500 ms 後の見直しで生存確認 → 起動し直し
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_rechecks_every_wake_interval() {
+        let v2 = paused_v2(false, Err("open: だめ".into()));
+        tokio::time::advance(QUEUE_GRACE - Duration::from_millis(100)).await;
+        let t0 = tokio::time::Instant::now();
+        let body = poll_body(v2.clone(), "s", 10_000).await;
+        assert!(body.starts_with("ERR\t"), "{body}");
+        assert_eq!(t0.elapsed(), WAKE_EVERY);
+        assert_eq!(WAKE_EVERY, Duration::from_millis(500));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_poll_returns_relaunch_failure_without_waiting() {
+        let v2 = paused_v2(false, Err("open: だめ".into()));
+        tokio::time::advance(QUEUE_GRACE).await;
+        let t0 = tokio::time::Instant::now();
+        let body = poll_body(v2.clone(), "s", 10_000).await;
+        assert!(body.starts_with("ERR\t") && unesc(&body).contains("open: だめ"), "{body}");
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+    }
+
     // ---------- 整形（本物の citeproc on JavaScriptCore） ----------
 
     #[cfg(target_os = "macos")]
@@ -1779,6 +2071,170 @@ mod tests {
         assert!(r.bib.1.split(',').any(|x| x == format!("{off}:16:i")), "{} / {}", r.bib.0, r.bib.1);
         // 不正な CSL は Err（文書に触れない）
         assert!(render_js("<style", false, &[p(&["K1"])], &Map::new(), &mut |_| None).is_err());
+    }
+
+    /// 独語のスタイル（default-locale="de-DE"・CSL リポジトリの実物）と独語の locale（app/harness/cite の fixture）
+    #[cfg(target_os = "macos")]
+    const DER_RADIOLOGE: &str = include_str!("../../../app/harness/cite/der-radiologe.csl");
+    #[cfg(target_os = "macos")]
+    const LOCALE_DE_DE: &str = include_str!("../../../app/harness/cite/locales-de-DE.xml");
+
+    /// 独語の語彙が出る書誌（webpage の「Zugegriffen」・chapter の「Hrsg」）
+    #[cfg(target_os = "macos")]
+    fn de_payload() -> Value {
+        json!({"items": [
+            {"key": "W", "csl": {"type": "webpage", "title": "Web thing", "URL": "https://example.org/x",
+                "accessed": {"date-parts": [[2024, 3, 5]]}, "issued": {"date-parts": [[2020]]}, "author": [{"family": "A", "given": "B"}]}},
+            {"key": "B", "csl": {"type": "chapter", "title": "Ch", "editor": [{"family": "Ed", "given": "X"}], "container-title": "Book",
+                "publisher": "Pub", "publisher-place": "Berlin", "issued": {"date-parts": [[2019]]}, "page": "1-10", "author": [{"family": "C", "given": "D"}]}},
+        ]})
+    }
+
+    /// locale の関数は citeproc が要求する言語だけ・1 回ずつ呼ばれ、default-locale から当てられる言語は先に取るので整形は 1 回。
+    /// 取れない言語は呼び直さずに en-US の語彙で完走する（外へは取りに行かない = 関数を差し替える）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_js_asks_only_needed_locales_once() {
+        let run = |style: &str, give: bool| {
+            let mut asked: Vec<String> = Vec::new();
+            let r = render_js(style, false, &[de_payload()], &Map::new(), &mut |l| {
+                asked.push(l.to_string());
+                (give && l.starts_with("de-")).then(|| LOCALE_DE_DE.to_string())
+            })
+            .unwrap();
+            assert_eq!(r.cites.len(), 1);
+            assert_eq!(r.items, 2);
+            (asked, r.passes, r.bib.0)
+        };
+        let with = |dl: &str| citestyle::with_default_locale(DER_RADIOLOGE, dl);
+        let (asked, passes, _) = run(citestyle::builtin_xml("vancouver").unwrap(), true);
+        assert_eq!((asked, passes), (vec![], 1), "en-US だけ");
+        let (asked, passes, bib) = run(DER_RADIOLOGE, true);
+        assert_eq!((asked, passes), (vec!["de-DE".to_string()], 1), "de-DE");
+        assert!(bib.contains("Zugegriffen: 05. März 2024") && bib.contains("(Hrsg)"), "{bib}");
+        let (asked, passes, bib) = run(&with("de"), true);
+        assert_eq!((asked, passes), (vec!["de-DE".to_string()], 1), "de = citeproc は de-DE を要求する");
+        assert!(bib.contains("Zugegriffen"), "{bib}");
+        let (asked, passes, bib) = run(&with("de-AT"), true);
+        assert_eq!((asked, passes), (vec!["de-DE".to_string(), "de-AT".to_string()], 1), "de-AT = 基の de-DE → de-AT");
+        assert!(bib.contains("Zugegriffen"), "{bib}");
+        let (asked, passes, _) = run(&with("en-us"), true);
+        assert_eq!((asked, passes), (vec![], 1), "en-us は citeproc が en-US と読む = 取りに行かない");
+        // 取れない: 呼び直さずに en-US の語彙で完走
+        let (asked, passes, bib) = run(DER_RADIOLOGE, false);
+        assert_eq!((asked, passes), (vec!["de-DE".to_string()], 1), "de-DE が取れない");
+        assert!(bib.contains("Accessed: 05. March 2024") && bib.contains("(ed) Book"), "{bib}");
+    }
+
+    /// default-locale からは当てられない言語（layout の locale 属性）は、整形の結果の need で後から取る:
+    /// 取れたら 1 回だけ整形し直してその言語の語彙・取れなければ 1 回目のまま
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_js_fetches_needed_locale_then_renders_again_once() {
+        let style = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+<info><title>t</title><id>t</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+<citation><layout><text variable="title"/></layout></citation>
+<bibliography>
+<layout locale="de"><group delimiter=" "><text term="accessed"/><text variable="title"/></group></layout>
+<layout><group delimiter=" "><text term="accessed"/><text variable="title"/></group></layout>
+</bibliography></style>"#;
+        let p = json!({"items": [{"key": "W", "csl": {"type": "webpage", "title": "Web thing", "language": "de"}}]});
+        for give in [true, false] {
+            let mut asked: Vec<String> = Vec::new();
+            let r = render_js(style, false, std::slice::from_ref(&p), &Map::new(), &mut |l| {
+                asked.push(l.to_string());
+                give.then(|| LOCALE_DE_DE.to_string())
+            })
+            .unwrap();
+            assert_eq!(asked, vec!["de-DE"], "give={give}");
+            if give {
+                assert_eq!((r.passes, r.bib.0.as_str()), (2, "Zugegriffen Web thing"));
+            } else {
+                assert_eq!((r.passes, r.bib.0.as_str()), (1, "Accessed Web thing"));
+            }
+        }
+    }
+
+    /// key の値が原型の名前（__proto__・toString）の引用も整形する。toString は蔵書（fresh）が snapshot に勝つ。
+    /// "__proto__" という名前のプロパティは読まない = fresh の "__proto__" の項目は落ち、その key は snapshot で整形する
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_js_accepts_prototype_named_keys() {
+        let style = citestyle::builtin_xml("vancouver").unwrap();
+        let mut snap_proto = k2();
+        snap_proto["title"] = json!("Snapshot proto");
+        let mut snap_tostring = k2();
+        snap_tostring["title"] = json!("Snapshot toString");
+        let mut fresh_proto = k1();
+        fresh_proto["title"] = json!("Fresh proto");
+        let mut fresh_tostring = k1();
+        fresh_tostring["title"] = json!("Fresh toString");
+        let mut fresh = Map::new();
+        fresh.insert("__proto__".into(), fresh_proto);
+        fresh.insert("toString".into(), fresh_tostring);
+        let cites = [
+            payload_value(&[("toString".to_string(), snap_tostring)]),
+            payload_value(&[("__proto__".to_string(), snap_proto), ("constructor".to_string(), k2())]),
+        ];
+        let r = render_js(style, false, &cites, &fresh, &mut |_| None).unwrap();
+        assert_eq!(r.cites, vec![("(1)".into(), "".into()), ("(2,3)".into(), "".into())]);
+        let bib: Vec<&str> = r.bib.0.split('\n').collect();
+        assert!(bib[0].contains("Fresh toString"), "蔵書が snapshot に勝つ: {}", r.bib.0);
+        assert!(bib[1].contains("Snapshot proto") && !r.bib.0.contains("Fresh proto"), "{}", r.bib.0);
+        assert!(bib[2].contains("小児の架空症例の画像所見"), "{}", r.bib.0);
+    }
+
+    /// 入れ子の "__proto__"（issued の中の season）も読まない = citeproc の中の写しで受け継がれない
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_js_ignores_nested_proto_properties() {
+        let style = citestyle::builtin_xml("vancouver").unwrap();
+        let csl: Value = serde_json::from_str(
+            r#"{"type":"article-journal","title":"Season title","author":[{"family":"P","given":"Q"}],"container-title":"J","issued":{"__proto__":{"season":"1"},"date-parts":[[2021]]}}"#,
+        )
+        .unwrap();
+        assert!(csl["issued"].get("__proto__").is_some());
+        let r = render_js(style, false, &[payload_value(&[("S".to_string(), csl)])], &Map::new(), &mut |_| None).unwrap();
+        assert!(r.bib.0.ends_with("2021.") && !r.bib.0.contains("Spring"), "{}", r.bib.0);
+    }
+
+    /// citeproc の警告（未知の属性）はその回の warnings に入り、次の回には出ない
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_js_collects_citeproc_warnings_per_call() {
+        let style = citestyle::builtin_xml("vancouver").unwrap();
+        let bad = style.replacen("<text ", "<text bogus-attr=\"1\" ", 1);
+        let p = payload_value(&[("K1".to_string(), k1())]);
+        let r = render_js(&bad, false, std::slice::from_ref(&p), &Map::new(), &mut |_| None).unwrap();
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("bogus-attr"), "{:?}", r.warnings);
+        let r = render_js(style, false, &[p], &Map::new(), &mut |_| None).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    /// 蔵書の行の csl が object でなければ、render でも蔵書に無い物として snapshot で整形する
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn render_doc_falls_back_to_snapshot_for_non_object_library_csl() {
+        let st = test_st();
+        st.db().conn.execute_batch("INSERT INTO items (key, csl) VALUES ('ARR00001', '[]')").unwrap();
+        let mut snap = k2();
+        snap["title"] = json!("Snapshot title");
+        let lines = render_doc(&st, "vancouver", false, &[vec![("ARR00001".to_string(), snap)]]).unwrap();
+        let b = lines.iter().find(|l| l.starts_with("B\t")).unwrap();
+        assert!(unesc(b).contains("Snapshot title"), "{b}");
+    }
+
+    /// 要求の style は前後の空白を落とす（空白だけなら既定のスタイル）
+    #[test]
+    fn style_of_trims_and_defaults() {
+        assert_eq!(style_of(&json!({"style": "  radiology \n"})), "radiology");
+        assert_eq!(style_of(&json!({"style": " \t "})), citestyle::DEFAULT_STYLE);
+        assert_eq!(style_of(&json!({"style": ""})), citestyle::DEFAULT_STYLE);
+        assert_eq!(style_of(&json!({"style": 3})), citestyle::DEFAULT_STYLE);
+        assert_eq!(style_of(&json!({})), citestyle::DEFAULT_STYLE);
+        let spec = dialog_spec(&json!({"kind": "settings", "style": " radiology "}), &|s: &str| s.to_string()).unwrap();
+        assert_eq!(spec.d["style"], "radiology");
     }
 
     // ---------- HTTP（ヘッダ・render・prefs・legacy・ダイアログの往復） ----------
@@ -1833,12 +2289,7 @@ mod tests {
     async fn serve(st: Arc<St>) -> (u16, Arc<V2>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let v2 = Arc::new(V2 {
-            st,
-            dialogs: Mutex::new(Dialogs::default()),
-            base: format!("https://localhost:{port}"),
-            app: PathBuf::from("/nonexistent/OpenRef Dialog.app"),
-        });
+        let v2 = Arc::new(V2::new(st, format!("https://localhost:{port}"), PathBuf::from("/nonexistent/OpenRef Dialog.app")));
         let app = routes(v2.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, v2)
@@ -1912,6 +2363,8 @@ mod tests {
         assert!(vba(port, "POST", "/word/v2/render", r#"{"cites":[{"items":[]}]}"#.into()).await.starts_with("ERR\t"));
         assert_eq!(vba(port, "POST", "/word/v2/render", r#"{"style":"radiology","cites":[]}"#.into()).await, "OK\nS\tradiology\t0\n");
         assert!(vba(port, "POST", "/word/v2/render", "{not json \\ ~".into()).await.starts_with("ERR\t"));
+        // style の前後の空白は落とす
+        assert_eq!(vba(port, "POST", "/word/v2/render", r#"{"style":" radiology\n","cites":[]}"#.into()).await, "OK\nS\tradiology\t0\n");
 
         // legacy（payload の \ ~ も %u で運ぶ）
         let cite = json!({"items": [{"key": "K3", "csl": k3()}]});
@@ -1939,7 +2392,7 @@ mod tests {
         assert!(vba(port, "POST", "/word/v2/dialog", r#"{"kind":"nope"}"#.into()).await.starts_with("ERR\t"));
         assert!(vba(port, "GET", "/word/v2/dialog/none", String::new()).await.starts_with("ERR\t"), "不明な sid は ERR");
 
-        // 起動を飛ばしてセッションを入れ、アプレット（next）→ ページ（params・result）→ VBA（poll）を往復する
+        // 起動を飛ばしてセッションを入れ、アプレット（next）→ ページ（result）→ VBA（poll）を往復する。ページは書誌を URL の d で受ける
         let spec = dialog_spec(
             &json!({"kind": "cite", "mode": "edit", "style": "vancouver", "missing": false, "existing": {"items": [{"key": "GONE0003", "csl": k3()}]}}),
             &|s: &str| s.to_string(),
@@ -1954,10 +2407,8 @@ mod tests {
         assert_eq!(next["sid"], "sid1");
         assert!(next["url"].as_str().unwrap().contains("/word/cite-dialog.html?host=dotm&sid=sid1&d="));
         assert_eq!((next["width"].as_u64(), next["height"].as_u64()), (Some(640), Some(480)));
-        let (_, body) = call(port, "GET", "/word/v2/dialog/sid1/params".into(), true, String::new()).await;
-        let params: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(params["d"]["mode"], "edit");
-        assert_eq!(params["d"]["items"][0], json!({"key": "GONE0003", "label": "Tilde~Back\\slash 2022"}));
+        let (code, _) = call(port, "GET", "/word/v2/dialog/sid1/params".into(), true, String::new()).await;
+        assert_eq!(code, 404, "/params は無い");
         // VBA の long-poll の最中にページの結果が届く（蔵書の key + 蔵書に無い key = 既存の snapshot）
         let poll = tokio::spawn(vba(port, "GET", "/word/v2/dialog/sid1?wait=3000", String::new()));
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1977,5 +2428,18 @@ mod tests {
         assert_eq!(vba(port, "GET", "/word/v2/dialog/sid1", String::new()).await, body);
         let (code, _) = call(port, "POST", "/word/v2/dialog/nope/result".into(), true, "{}".into()).await;
         assert_eq!(code, 404);
+    }
+
+    /// settings が読めない DB では /word/v2/prefs は既定のスタイルに畳まず ERR（新規文書に app の既定と違うスタイルを黙って付けない）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefs_errs_when_settings_is_broken() {
+        let st = test_st();
+        st.db().conn.execute_batch("DROP TABLE settings;").unwrap();
+        let (port, _v2) = serve(st).await;
+        let body = vba(port, "POST", "/word/v2/prefs", "{}".into()).await;
+        let first = body.lines().next().unwrap_or("");
+        assert!(first.starts_with("ERR\t"), "{body}");
+        assert_eq!(unesc(first.split('\t').nth(1).unwrap_or("")), "app の既定スタイルを読めません。", "{body}");
+        assert!(!body.contains("\nP\t"), "既定のスタイルの行を返さない: {body}");
     }
 }

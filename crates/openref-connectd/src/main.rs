@@ -48,7 +48,7 @@ fn zjson(status: StatusCode, v: Value) -> impl IntoResponse {
 }
 
 /// 蔵書を変える `/capture/*`（保存・添付・取り寄せ）の始めの確かめ: 読むだけで繋いでいる蔵書なら 409 + 断りの文
-/// （書誌の確定・PDF の取り寄せの通信をする前に断る）
+/// （書誌の確定・PDF の取り寄せの通信をする前に断る）。DB のロックを取るので spawn_blocking の中で呼ぶ
 fn readonly_refusal(st: &St) -> Option<Value> {
     match openref_core::dbsync::ensure_writable(&st.db()) {
         Ok(()) => None,
@@ -64,8 +64,8 @@ fn live_item_count(db: &Db) -> openref_core::Result<i64> {
 
 #[tokio::main]
 async fn main() {
-    // ureq(ring) と axum-server(aws-lc-rs) が両方 rustls の provider feature を有効化するため、
-    // プロセス既定 provider を明示しないと rustls が panic する
+    // rustls の provider は ring だけを組み込んでいる（axum-server は provider を持ち込まない）。
+    // 依存の feature が変わってプロセス既定 provider が自動で決まらなくなっても panic しないよう、TLS を使う前に明示して入れる
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let db_path = match datadir::db_path() {
@@ -106,16 +106,76 @@ async fn main() {
     );
     let app = connector_router(st.clone(), port);
 
+    // 終わりの合図（SIGTERM・SIGINT）: 両方の口の受付を止め、処理中の要求を待ってから終わる
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let word_handle = axum_server::Handle::new();
+    watch_shutdown_signals(stop_tx, word_handle.clone());
+
     let connector_fut = async move {
-        axum::serve(listener, app).await.unwrap();
+        let stop = async move {
+            // 送り手が無くなっても（合図を受けられない）止めない
+            let mut rx = stop_rx;
+            if rx.wait_for(|stop| *stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(stop).await {
+            eprintln!("openref-connectd: 取込（:{port}）の待受が止まりました: {e}");
+            std::process::exit(1);
+        }
     };
     // Word アドイン配信（HTTPS :23120）を先頭に置く。join! は初回を先頭の future から poll するので（tokio の実装。docs に明記は無い）、
     // cert の準備・router の構築は connector の最初の poll より前に走る。
     // Word 配信が失敗して先に終わっても、join! は connector（:23119）の終わりまで待つ
-    tokio::join!(word_https(st.clone(), &db_path), connector_fut);
+    tokio::join!(word_https(st.clone(), &db_path, word_handle), connector_fut);
+    // ここへ来るのは合図で両方の口が止まった後だけ。main から戻らずに終わる
+    // （runtime の drop は走っている spawn_blocking を待ち続ける = 数分かかる取り寄せがあると終われない）
+    // Word の口は猶予を過ぎた接続を切って止まることもあるので、要求を終えたとは言わない
+    eprintln!("openref-connectd: 取込と Word の待受が止まったので終わります");
+    std::process::exit(0);
 }
 
-/// :23119 の要求 body の上限（PDF の受け取り）。axum 既定の 2MB では図の多い論文 PDF が 413 で弾かれる。
+/// 合図を受けてから処理中の要求を待つ上限
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// SIGTERM・SIGINT を待つ糸を立てる。受けたら両方の口の受付を止め、処理中の要求を最長 SHUTDOWN_GRACE 待つ。
+/// それでも終わらなければ、残して終わる（DB の close と同期の糸の停止はしない = WAL は次の open で戻り、
+/// 置き場への書き込みは一時ファイル + rename なので途中で切れても壊れない）。
+/// 合図を受け取る登録に失敗したら、ログに出して今までどおり動く（合図ではすぐ終わる）
+fn watch_shutdown_signals(stop: tokio::sync::watch::Sender<bool>, word: axum_server::Handle) {
+    use tokio::signal::unix::{signal, Signal, SignalKind};
+    // 登録できた合図だけを待つ（登録した合図は既定の動き = すぐ終わる、に戻らないので、片方だけでも待つ糸は要る）
+    let mut term = signal(SignalKind::terminate()).map_err(|e| eprintln!("openref-connectd: SIGTERM を受け取れません（SIGTERM ではすぐ終わります）: {e}")).ok();
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| eprintln!("openref-connectd: SIGINT を受け取れません（SIGINT ではすぐ終わります）: {e}")).ok();
+    if term.is_none() && int.is_none() {
+        // 送り手を残す = 受け手（取込の口）は止まらない
+        std::mem::forget(stop);
+        return;
+    }
+    async fn recv(s: &mut Option<Signal>) {
+        match s {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+    tokio::spawn(async move {
+        let name = tokio::select! {
+            _ = recv(&mut term) => "SIGTERM",
+            _ = recv(&mut int) => "SIGINT",
+        };
+        eprintln!("openref-connectd: {name} を受けました。受付を止め、処理中の要求を最長 {} 秒待って終わります", SHUTDOWN_GRACE.as_secs());
+        let _ = stop.send(true);
+        word.graceful_shutdown(Some(SHUTDOWN_GRACE));
+        tokio::time::sleep(SHUTDOWN_GRACE + std::time::Duration::from_secs(1)).await;
+        eprintln!("openref-connectd: 処理中の要求が {} 秒で終わらないため、残して終わります", SHUTDOWN_GRACE.as_secs());
+        std::process::exit(0);
+    });
+}
+
+/// :23119 の PDF を受ける口（/capture/attachment・/capture/pdf）の要求 body の上限。axum 既定の 2MB では図の多い論文 PDF が
+/// 413 で弾かれる。ほかの口は既定の 2MB のまま。
 /// 127.0.0.1 にだけ bind し、Host と Origin の検査（guard.rs）を body を読む前に通るので、届くのは同じ Mac の
 /// ブラウザ以外の道具か Capture 拡張の要求だけ（それでも同じ Mac のプロセスは誰でも送れる = 上限は大きな PDF を受けるための値）
 const CONNECTOR_BODY_LIMIT: usize = 512 * 1024 * 1024;
@@ -132,12 +192,11 @@ fn connector_router(st: Arc<St>, port: u16) -> Router {
         .route("/capture/status", get(capture_status))
         .route("/capture/collections", get(capture_collections))
         .route("/capture/save", post(capture_save))
-        .route("/capture/attachment", post(capture_attachment))
+        .route("/capture/attachment", post(capture_attachment).layer(DefaultBodyLimit::max(CONNECTOR_BODY_LIMIT)))
         .route("/capture/fetch-oa", post(capture_fetch_oa))
-        .route("/capture/pdf", post(capture_pdf))
+        .route("/capture/pdf", post(capture_pdf).layer(DefaultBodyLimit::max(CONNECTOR_BODY_LIMIT)))
         .fallback(fallback)
         .layer(axum::middleware::from_fn(dbsync_loop::wake_after_write))
-        .layer(DefaultBodyLimit::max(CONNECTOR_BODY_LIMIT))
         .with_state(st)
         .layer(axum::middleware::from_fn_with_state(guard::Guard::capture(port), guard::layer))
 }
@@ -149,7 +208,8 @@ fn env_port(name: &str, default: u16) -> u16 {
 }
 
 /// Word アドイン配信（HTTPS）。cert・TLS の準備に失敗したらログを残して終わる（:23119 の取込は止めない）
-async fn word_https(st: Arc<St>, db_path: &std::path::Path) {
+/// handle = 終わりの合図で受付を止める口（合図が配信の始まる前に来ても、始まった直後に止まる）
+async fn word_https(st: Arc<St>, db_path: &std::path::Path, handle: axum_server::Handle) {
     let unavailable = |e: &str| eprintln!("openref-connectd: Word 配信（:23120）を起動できません: {e}");
     let Some(app_dir) = db_path.parent() else {
         return unavailable("DB パスから親ディレクトリを解決できません");
@@ -170,6 +230,7 @@ async fn word_https(st: Arc<St>, db_path: &std::path::Path) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], word_port));
     eprintln!("openref-connectd: Word add-in ready on https://localhost:{word_port}");
     if let Err(e) = axum_server::bind_rustls(addr, cfg)
+        .handle(handle)
         .serve(router.into_make_service())
         .await
     {
@@ -262,10 +323,15 @@ fn ingest_or_stub<'a>(st: &'a St, bytes: &[u8], from: &PdfFrom) -> Result<(std::
 // ---------------- Capture 拡張 API ----------------
 // 設計: 拡張は「識別子（DOI/PMID）と PDF バイト列」だけを届ける薄い層。
 // 書誌の正確さは resolver（PubMed 第一・doi.org 補完）が担う = translator 不要。
+// DB のロックは spawn_blocking の中で取る（ロックを待つ要求が tokio の worker を塞ぐと、:23119 も :23120 も応えなくなる）。
 
 async fn capture_status(State(st): State<Arc<St>>) -> impl IntoResponse {
+    let counted = match tokio::task::spawn_blocking(move || live_item_count(&st.db())).await {
+        Ok(r) => r,
+        Err(e) => return zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+    };
     let mut v = json!({ "ok": true, "app": "openref", "version": env!("CARGO_PKG_VERSION"), "items": null });
-    match live_item_count(&st.db()) {
+    match counted {
         Ok(n) => v["items"] = json!(n),
         Err(e) => {
             eprintln!("capture: status の件数を数えられません: {e}");
@@ -276,22 +342,29 @@ async fn capture_status(State(st): State<Arc<St>>) -> impl IntoResponse {
 }
 
 async fn capture_collections(State(st): State<Arc<St>>) -> impl IntoResponse {
-    let db = st.db();
-    let rows = match search::collections(&db) {
-        Ok(rows) => rows,
-        Err(e) => {
-            // 空の一覧（= フォルダが無い）に畳まない。popup はフォルダ無しで保存を続けられる
-            eprintln!("capture: フォルダ一覧を読めません: {e}");
-            return zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }));
-        }
-    };
-    let paths = search::collection_paths(&rows);
-    let path_of = |id: i64| -> String { paths[&id].clone() };
-    let out: Vec<Value> = rows
-        .iter()
-        .map(|r| json!({ "id": r.id, "path": path_of(r.id), "n_items": r.n_items }))
-        .collect();
-    zjson(StatusCode::OK, json!({ "collections": out }))
+    let res = tokio::task::spawn_blocking(move || {
+        let db = st.db();
+        let rows = match search::collections(&db) {
+            Ok(rows) => rows,
+            Err(e) => {
+                // 空の一覧（= フォルダが無い）に畳まない。popup はフォルダ無しで保存を続けられる
+                eprintln!("capture: フォルダ一覧を読めません: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }));
+            }
+        };
+        let paths = search::collection_paths(&rows);
+        let path_of = |id: i64| -> String { paths[&id].clone() };
+        let out: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({ "id": r.id, "path": path_of(r.id), "n_items": r.n_items }))
+            .collect();
+        (StatusCode::OK, json!({ "collections": out }))
+    })
+    .await;
+    match res {
+        Ok((code, v)) => zjson(code, v),
+        Err(e) => zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+    }
 }
 
 /// `/capture/save` と `/capture/pdf` の共通戻り値（popup がそのまま表示する）。
@@ -365,9 +438,6 @@ fn page_evidence(ev: Option<&Value>) -> pdfingest::PageEvidence {
 
 /// {doi?, pmid?, url?, title?, collection_id?, evidence?} → 書誌確定して登録（既存なら existing を返す）
 async fn capture_save(State(st): State<Arc<St>>, body: Bytes) -> impl IntoResponse {
-    if let Some(v) = readonly_refusal(&st) {
-        return zjson(StatusCode::CONFLICT, v);
-    }
     let p: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let clean = |k: &str| {
         p.get(k)
@@ -387,12 +457,17 @@ async fn capture_save(State(st): State<Arc<St>>, body: Bytes) -> impl IntoRespon
 
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || {
-        capture_save_unlocked(&st2, req, resolver::resolve, resolver::search_bibliographic)
+        if let Some(v) = readonly_refusal(&st2) {
+            return (StatusCode::CONFLICT, v);
+        }
+        match capture_save_unlocked(&st2, req, resolver::resolve, resolver::search_bibliographic) {
+            Ok(v) => (StatusCode::OK, v),
+            Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e })),
+        }
     })
     .await;
     match res {
-        Ok(Ok(v)) => zjson(StatusCode::OK, v),
-        Ok(Err(e)) => zjson(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e })),
+        Ok((code, v)) => zjson(code, v),
         Err(e) => zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
     }
 }
@@ -574,7 +649,7 @@ fn record_retraction(db: &mut Db, key: &str, resolved: &resolver::Resolved, deta
 /// （ページ内 fetch で取得した paywall PDF が届く本命経路。背景タブ経路の着地先でもある）。
 /// 順序: ① DB 読取（item の CSL・md5 重複なら即 skipped）→ ② ロック外で **冒頭 2 頁の DOI 照合** → ③ 再ロックして添付。
 /// 採否は `pdffetch::verdict`（サーバ側連鎖と同じ 1 箇所。所在 = `source=link`（ページ上の .pdf リンク拾い）ならヒューリスティック・
-/// meta / self / atypon なら宣言所在）をこの経路の HTTP に写す:
+/// link 以外（meta / self / atypon / thieme）なら宣言所在）をこの経路の HTTP に写す:
 /// - Mismatch（別 DOI だけがある）→ 409 + found_doi で拒否
 /// - Unverified（ヒューリスティック所在で目的 DOI を確認できない・照合不能を含む）→ 422（投稿規定や補足資料を本体として付けない）
 /// - Attach → 添付して `doi_check` に印（Match = 'match' / 宣言所在の Unknown = 'unknown' / Unchecked = NULL・未照合で警告なし）
@@ -583,20 +658,21 @@ async fn capture_attachment(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    if let Some(v) = readonly_refusal(&st) {
-        return zjson(StatusCode::CONFLICT, v);
-    }
-    let Some(key) = q.get("key").cloned() else {
-        return zjson(StatusCode::BAD_REQUEST, json!({ "error": "key 必須" }));
-    };
-    if !body.starts_with(b"%PDF") {
-        return zjson(StatusCode::UNPROCESSABLE_ENTITY, not_pdf(&body));
-    }
     let source = q.get("source").cloned().unwrap_or_default();
     let via = q.get("via").cloned().unwrap_or_else(|| "page".into());
     let kind = if source == "link" { pdffetch::LocationKind::Heuristic } else { pdffetch::LocationKind::Declared };
     let st2 = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), String> {
+        // 断りの順: 読むだけの蔵書（409）→ key なし（400）→ PDF でない（422）
+        if let Some(v) = readonly_refusal(&st2) {
+            return Ok((StatusCode::CONFLICT, v));
+        }
+        let Some(key) = q.get("key").cloned() else {
+            return Ok((StatusCode::BAD_REQUEST, json!({ "error": "key 必須" })));
+        };
+        if !body.starts_with(b"%PDF") {
+            return Ok((StatusCode::UNPROCESSABLE_ENTITY, not_pdf(&body)));
+        }
         // md5 はここで 1 度だけ取り、③ の重複判定にもそのまま渡す（照合印は添付行 id で書く）
         let md5 = pdffetch::md5_hex(&body);
         let skipped = || {
@@ -708,12 +784,6 @@ async fn capture_pdf(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    if let Some(v) = readonly_refusal(&st) {
-        return zjson(StatusCode::CONFLICT, v);
-    }
-    if !body.starts_with(b"%PDF") {
-        return zjson(StatusCode::UNPROCESSABLE_ENTITY, not_pdf(&body));
-    }
     let collection_id = q.get("collection_id").and_then(|s| s.trim().parse::<i64>().ok());
     let clean = |k: &str| q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string);
     let title_hint = clean("title");
@@ -721,16 +791,25 @@ async fn capture_pdf(
     let st2 = st.clone();
     // body（axum の Bytes）をそのまま blocking 側へ渡す: 複製せず・一時ファイルにも落とさない
     // （取込・添付・索引はバイト列から。pdftotext fallback が要るときだけ core が一時ファイルを作って消す）
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        capture_pdf_ingest(&st2, &body, title_hint, url_hint, collection_id)
+    let res = tokio::task::spawn_blocking(move || {
+        // 断りの順: 読むだけの蔵書（409）→ PDF でない（422）
+        if let Some(v) = readonly_refusal(&st2) {
+            return (StatusCode::CONFLICT, v);
+        }
+        if !body.starts_with(b"%PDF") {
+            return (StatusCode::UNPROCESSABLE_ENTITY, not_pdf(&body));
+        }
+        match capture_pdf_ingest(&st2, &body, title_hint, url_hint, collection_id) {
+            Ok(v) => (StatusCode::OK, v),
+            Err(e) => {
+                eprintln!("capture: pdf 取込失敗: {e}");
+                (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e }))
+            }
+        }
     })
     .await;
     match res {
-        Ok(Ok(v)) => zjson(StatusCode::OK, v),
-        Ok(Err(e)) => {
-            eprintln!("capture: pdf 取込失敗: {e}");
-            zjson(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e }))
-        }
+        Ok((code, v)) => zjson(code, v),
         Err(e) => zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
     }
 }
@@ -778,26 +857,31 @@ fn stub_note(fail: &Option<String>, stub_reason: &Option<String>) -> String {
 /// {key} → サーバ側の連鎖（PMC → Unpaywall → Crossref link[] → doi.org 着地ページ）で取得を試みる（ページ内 fetch 不発時の fallback）。
 /// 各段の結果はエラー文とログに全部出る。
 async fn capture_fetch_oa(State(st): State<Arc<St>>, body: Bytes) -> impl IntoResponse {
-    if let Some(v) = readonly_refusal(&st) {
-        return zjson(StatusCode::CONFLICT, v);
-    }
-    let p: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    let Some(key) = p.get("key").and_then(|v| v.as_str()).map(str::to_string) else {
-        return zjson(StatusCode::BAD_REQUEST, json!({ "error": "key 必須" }));
-    };
     let st2 = st.clone();
-    let key2 = key.clone();
-    let res = tokio::task::spawn_blocking(move || fetch_pdf_unlocked(&st2, &key2).map(|f| (f.filename, f.source))).await;
+    let res = tokio::task::spawn_blocking(move || {
+        // 断りの順: 読むだけの蔵書（409）→ key なし（400）
+        if let Some(v) = readonly_refusal(&st2) {
+            return (StatusCode::CONFLICT, v);
+        }
+        let p: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let Some(key) = p.get("key").and_then(|v| v.as_str()).map(str::to_string) else {
+            return (StatusCode::BAD_REQUEST, json!({ "error": "key 必須" }));
+        };
+        match fetch_pdf_unlocked(&st2, &key).map(|f| (f.filename, f.source)) {
+            Ok((filename, source)) => {
+                eprintln!("capture: fetch-oa {key} ✓ {source} {filename}");
+                (StatusCode::CREATED, json!({ "status": "fetched", "filename": filename, "source": source }))
+            }
+            Err(e) => {
+                // 失敗理由（pmc / unpaywall の tried 連鎖）を connectd のログ（LaunchAgent の StandardErrorPath = ~/Library/Logs/OpenRef/connectd.log）に残す
+                eprintln!("capture: fetch-oa {key} ✗ {e}");
+                (StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e.to_string() }))
+            }
+        }
+    })
+    .await;
     match res {
-        Ok(Ok((filename, source))) => {
-            eprintln!("capture: fetch-oa {key} ✓ {source} {filename}");
-            zjson(StatusCode::CREATED, json!({ "status": "fetched", "filename": filename, "source": source }))
-        }
-        Ok(Err(e)) => {
-            // 失敗理由（pmc / unpaywall の tried 連鎖）を connectd のログ（LaunchAgent の StandardErrorPath = ~/Library/Logs/OpenRef/connectd.log）に残す
-            eprintln!("capture: fetch-oa {key} ✗ {e}");
-            zjson(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": e.to_string() }))
-        }
+        Ok((code, v)) => zjson(code, v),
         Err(e) => zjson(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
     }
 }

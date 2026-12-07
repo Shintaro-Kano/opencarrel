@@ -69,7 +69,7 @@ pub(crate) fn index_descriptive(conn: &Connection, id: i64, csl: &Value) -> rusq
         |r| r.get(0),
     )?;
     if exists {
-        let fingerprint = descriptive(csl).map(|s| crate::import::files::digest(s.as_bytes()));
+        let fingerprint = descriptive(csl).map(|s| crate::util::sha256_hex(s.as_bytes()));
         conn.execute("INSERT INTO import_match_keys(item_id,fingerprint,valid) VALUES(?1,?2,1) ON CONFLICT(item_id) DO UPDATE SET fingerprint=excluded.fingerprint,valid=1",rusqlite::params![id,fingerprint])?;
     }
     Ok(())
@@ -151,6 +151,13 @@ pub(crate) fn identifier_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 移行（import）のモジュールに依らない（本番部 = 最初の `#[cfg(test)]` より前に `crate::import` が無い）
+    #[test]
+    fn production_code_does_not_use_import() {
+        let code = include_str!("identity.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("crate::import"), "identity.rs の本番部が crate::import を使っている");
+    }
 
     /// SQL の索引の式（items.doi = 生成列で小文字済み）と Rust の正規化が同じ値を出す
     #[test]

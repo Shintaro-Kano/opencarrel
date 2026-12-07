@@ -30,6 +30,8 @@ run "viewer embedded" node app/src/lib/viewer/embedded.test.mjs
 run "viewer side" node app/src/lib/viewer/side.test.mjs
 # PDF ビューアのヘッダーの段: 読めた後は出さない・読込中と失敗は題名と ×・診断はツールバー・詳細の「この添付を読む」は 2 本目以降だけ
 run "viewer head" node app/src/lib/viewer/head.test.mjs
+# pdf.js の層の CSS(viewer/pdf-layers.css = pdf_viewer.css の抜粋): 上流に在る規則だけ・同じ順・宣言を抜かない・頭の版 = pdfjs-dist の版・読む変数は宣言か両ビューアの setProperty・pdf_viewer.css の import が無い
+run "viewer pdf css" node app/src/lib/viewer/pdfcss.test.mjs
 run "i18n" node app/src/lib/i18n.test.mjs
 # フォルダ・ラベルの名前順 / 件数順の比較関数(core の COLLATE NOCASE と同じ並び)
 run "sort" node app/src/lib/sort.test.mjs
@@ -91,11 +93,13 @@ run "word styles" node word/test-styles.cjs
 run "word dotm-render" node word/test-dotm-render.cjs
 run "word dialog-dotm" node word/test-dialog-dotm.cjs
 run "word dialog-pages" node word/test-dialog-pages.cjs
+# Dialog.app(JXA)の窓の回し方: 3 秒たっても前面でないときだけログを 1 行・閉じた後は送らない(偽の Cocoa と時計で show() を回す)
+run "word dialog-host" node word/test-dialog-host.cjs
 run "dotm build" python3 word/dotm/test-build.py
 # Chrome 拡張(OpenRef Capture)
 run "capture extension" node --test extension/tests/capture.test.cjs
 # 配布物のシェルの構文(bash -n は最初のファイルしか見ないので 1 本ずつ)・インストーラの Claude Desktop 登録(偽 HOME・偽 ps)・依存のライセンス
-for f in site/install.sh site/uninstall.sh scripts/bundle-dist.sh scripts/bundle-word.sh scripts/build-dialog-host.sh word/dotm/e2e/run.sh scripts/test-all.sh scripts/test-install-desktop-mcp.sh scripts/test-install-connectd.sh scripts/test-install-tarball.sh; do
+for f in site/install.sh site/uninstall.sh scripts/bundle-dist.sh scripts/bundle-word.sh scripts/build-dialog-host.sh word/dotm/e2e/run.sh scripts/test-all.sh scripts/test-install-desktop-mcp.sh scripts/test-install-connectd.sh scripts/test-install-tarball.sh scripts/check-brand-words.sh; do
   run "shell syntax $f" bash -n "$f"
 done
 run "install desktop-mcp" /bin/bash scripts/test-install-desktop-mcp.sh   # /bin/bash 3.2 = curl | bash の利用者が使う bash
@@ -104,6 +108,17 @@ run "install tarball" /bin/bash scripts/test-install-tarball.sh   # 展開の前
 run "licenses" python3 scripts/check-licenses.py
 run "licenses tarball" python3 scripts/check-licenses.py --self-test-tarball   # 配布の tar に LICENSE と THIRD-PARTY-NOTICES.md(bundle-dist.sh が --tarball で見る)
 run "brand words" bash scripts/check-brand-words.sh
+# TLS の provider は ring だけ = Cargo.lock に aws-lc の crate が戻ったら止める(run は命令をそのまま走らせる = 否定は関数の中で)
+no_aws_lc() {
+  local g=0
+  grep -n '^name = "aws-lc' Cargo.lock || g=$?
+  case "$g" in
+    0) echo "    Cargo.lock に aws-lc の crate がある(上の行)= rustls の provider を ring だけに戻す" >&2; return 1 ;;
+    1) return 0 ;;
+    *) echo "    Cargo.lock を読めない(grep の exit ${g})= 検査できていない" >&2; return 1 ;;
+  esac
+}
+run "no aws-lc" no_aws_lc
 # pdf.js の補助データ(cmaps / standard_fonts / wasm / iccs)を写せるか = pdfjs-dist の配置が変わったらここで止まる
 run "pdf assets" node scripts/copy-pdf-assets.mjs
 # 手元だけの追加の検査(任意): scripts/local/ の *.sh を 1 本ずつ回す。フォルダが無ければ飛ばす

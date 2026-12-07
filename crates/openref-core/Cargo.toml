@@ -35,6 +35,10 @@ objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError"] }
 
+[features]
+# 試験の道具（shelf/epub.rs の tests_support）を app の試験へ出す。本番のビルドでは入れない
+test-support = []
+
 [dev-dependencies]
 # 登録表の応答のクエリ数を数えるテスト用（rusqlite の profile）
 rusqlite = { workspace = true, features = ["trace"] }

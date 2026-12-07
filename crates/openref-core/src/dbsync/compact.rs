@@ -168,7 +168,7 @@ fn compact_inner(db: &Db, opts: &CompactOptions, hooks: &CompactHooks) -> Result
     };
     let st = load_state(&db.conn)?;
     let me = st.sync_id.clone().ok_or_else(|| refuse("同期用の ID がありません"))?;
-    let epoch = run::random_hex();
+    let epoch = crate::util::random_hex();
     {
         let tx = db.write_tx()?;
         tx.execute("UPDATE sync_state SET epoch_pending = ?1 WHERE id = 1", [&epoch])?;
@@ -391,7 +391,7 @@ fn finish_inner(db: &Db, sd: &Path, lib: &Path, epoch: &str, now: i64, hooks: Op
     // 1. 置き場の前の物を消す（format.json だけを残す）
     let removed = run::gated(db, || Ok(wipe(sd)))?;
     // 2. 控えを今の姿だけにして、新しい ID と世代にする
-    let (id, inc) = (run::random_hex(), run::random_hex());
+    let (id, inc) = (crate::util::random_hex(), crate::util::random_hex());
     let mut ctx = Ctx::new(lib.to_path_buf(), old, now);
     ctx.hidden = false;
     let mut lock_ms = 0u64;

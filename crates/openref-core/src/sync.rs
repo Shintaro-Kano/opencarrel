@@ -3,7 +3,7 @@
 
 use crate::{Db, Result};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug)]
@@ -61,17 +61,23 @@ pub fn scan(db: &Db, mount: &Path) -> Result<SyncReport> {
         .collect();
     new_files.sort();
 
+    // 実体の有無は生のパスで 1 回だけ調べる（orphans と列挙ブロックの判定で使い回す）
+    let exists: Vec<bool> = linked.iter().map(|p| Path::new(p.as_str()).exists()).collect();
     let orphans: Vec<String> = linked
         .iter()
-        .filter(|p| !Path::new(p.as_str()).exists())
-        .cloned()
+        .zip(&exists)
+        .filter(|(_, e)| !**e)
+        .map(|(p, _)| p.clone())
         .collect();
 
-    // 列挙 0 件でも mount 配下の linked 実体が stat できる場合は「列挙ブロック」と判定
+    // 列挙 0 件でも mount 配下の linked 実体が stat できる場合は「列挙ブロック」と判定。
+    // 配下かどうかは両辺を NFC にして成分で比べる（文字列の前方一致だと `<mount>2/…` も拾う）
+    let mount_nfc = PathBuf::from(mount.to_string_lossy().nfc().collect::<String>());
     let enumeration_blocked = mount_files.is_empty()
         && linked
             .iter()
-            .any(|p| p.starts_with(&*mount.to_string_lossy()) && Path::new(p.as_str()).exists());
+            .zip(&exists)
+            .any(|(p, e)| *e && Path::new(&p.nfc().collect::<String>()).starts_with(&mount_nfc));
     let new_files = if enumeration_blocked { Vec::new() } else { new_files };
 
     Ok(SyncReport {
@@ -110,5 +116,60 @@ mod tests {
         got.sort();
         assert_eq!(got, ["All Papers/K/B.PDF", "All Papers/K/a.pdf", "All Papers/c.Pdf"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// linked の行を path だけで入れた in-memory の DB
+    fn db_with_linked(paths: &[String]) -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute_batch("INSERT INTO items (key, csl) VALUES ('ITEM0001', '{\"title\":\"x\",\"type\":\"article-journal\"}')")
+            .unwrap();
+        for (i, p) in paths.iter().enumerate() {
+            db.conn
+                .execute(
+                    "INSERT INTO attachments (key, item_id, mode, path) VALUES (?1, 1, 'linked', ?2)",
+                    rusqlite::params![format!("ATT{i:05}"), p],
+                )
+                .unwrap();
+        }
+        db
+    }
+
+    /// 列挙が 0 件で、mount の下の linked の実体が見える = 列挙ブロック。DB の path が NFD・mount が NFC でも同じフォルダと見る
+    #[test]
+    fn enumeration_blocked_matches_mount_across_normalization() {
+        let base = std::env::temp_dir().join(format!("openref-sync-nfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mount = base.join("マイドライブ".nfc().collect::<String>());
+        std::fs::create_dir_all(mount.join("All Papers")).unwrap();
+        // 列挙に掛からない実体（.pdf でない）= 列挙 0 件のまま stat だけ通る状態を作る
+        let file = mount.join("All Papers").join("a.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let nfd: String = file.to_string_lossy().nfd().collect();
+        assert_ne!(nfd, file.to_string_lossy(), "NFD と NFC で字が違う名前で試す");
+        let db = db_with_linked(&[nfd]);
+        let r = scan(&db, &mount).unwrap();
+        assert_eq!(r.mount_pdfs, 0);
+        assert!(r.orphans.is_empty());
+        assert!(r.enumeration_blocked);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 名前の頭が同じだけの隣のフォルダ（`<mount>2/…`）の実体は、mount の下と見ない
+    #[test]
+    fn enumeration_blocked_ignores_sibling_with_same_prefix() {
+        let base = std::env::temp_dir().join(format!("openref-sync-sib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mount = base.join("Paperpile");
+        std::fs::create_dir_all(&mount).unwrap();
+        let sibling = base.join("Paperpile2");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let file = sibling.join("a.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let db = db_with_linked(&[file.to_string_lossy().to_string()]);
+        let r = scan(&db, &mount).unwrap();
+        assert_eq!(r.mount_pdfs, 0);
+        assert!(!r.enumeration_blocked);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

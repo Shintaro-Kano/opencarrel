@@ -98,7 +98,8 @@ fn inside(path: &Path, lib: &Path, lib_canon: &Path) -> bool {
 
 /// 名前の末尾の ` [<key>]`（` (n)` の付番と拡張子の前）
 pub(crate) fn key_in_name(name: &str) -> Option<String> {
-    let re = regex::Regex::new(r" \[([0-9A-Za-z]{8})\](?: \(\d+\))?\.[^.]+$").expect("固定の正規表現");
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r" \[([0-9A-Za-z]{8})\](?: \(\d+\))?\.[^.]+$").expect("固定の正規表現"));
     Some(re.captures(name)?[1].to_string())
 }
 
@@ -358,7 +359,7 @@ fn sort_rows(rows: Vec<Row>, lib: &Path, lib_canon: &Path, storage: Option<&Path
         match std::fs::metadata(p) {
             Ok(m) if m.is_file() => {
                 let (origin, folder) = classify(p, storage);
-                cands.push(Candidate { origin, folder, size: m.len(), dataless: crate::shelf::hydrate::dataless(&m), row });
+                cands.push(Candidate { origin, folder, size: m.len(), dataless: crate::util::dataless(&m), row });
             }
             Ok(_) => missing.push(skipped(&row, home, "通常のファイルではありません".into())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(skipped(&row, home, "元のファイルが見つかりません".into())),
@@ -1158,6 +1159,13 @@ pub fn run_with<G: Deref<Target = Db>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 未ダウンロードの印は本棚の取り寄せ（shelf::hydrate）を通さずに見る（本番部 = 最初の `#[cfg(test)]` より前）
+    #[test]
+    fn production_code_does_not_use_shelf_hydrate() {
+        let code = include_str!("consolidate.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("shelf::hydrate"), "consolidate.rs の本番部が shelf::hydrate を使っている");
+    }
 
     #[test]
     fn key_in_name_parses_suffix() {

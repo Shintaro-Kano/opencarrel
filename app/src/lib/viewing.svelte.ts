@@ -5,7 +5,7 @@
 // - 読み手がいるか（wanted）は関数で登録する（setViewingWanted）。拾う前に同期で呼ぶ = 読み手が有効になった直後の最初の選択も拾う。登録が無ければ何も拾わない
 // - 選択の寿命: 外れるのは × / 送信 / 別の元へ移ったとき（PDF の selInfo が消えても残す）。「元が変わったら捨てる」は initViewing の effect
 // 依存の向き: viewing は state.svelte / wiki.svelte / wiki/selection.ts を読むが、チャットとホストの部品は import しない。
-// chat → viewing → wiki.svelte → chat の環があるので、module の評価時には wk / app に触らない（関数の中だけ）
+// 依存は chat → viewing → wiki.svelte の一方向（環を作らない = chat.test.mjs の環の試験が守る）。module の評価時には wk / app に触らない（関数の中だけ）
 
 import { untrack } from "svelte";
 import { app, frontKind, frontViewer } from "./state.svelte";

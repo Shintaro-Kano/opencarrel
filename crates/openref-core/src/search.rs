@@ -69,6 +69,25 @@ pub fn get_by_key(db: &Db, key: &str) -> Result<Option<ItemRow>> {
         .optional()?)
 }
 
+/// 複数 key をまとめて引く（`get_by_key` と同じ列・ゴミ箱を除く）→ key ごとの map。無い key は map に入らない。
+/// 1 件ずつ引くと件数ぶん問い合わせるので、500 件ずつ IN で引く（プレースホルダの上限を避ける）。空なら問い合わせない
+pub fn get_by_keys(db: &Db, keys: &[impl AsRef<str>]) -> Result<std::collections::HashMap<String, ItemRow>> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in keys.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let mut stmt = db.conn.prepare(&format!(
+            "SELECT id, key, csl, starred, date_added FROM items
+             WHERE key IN ({marks}) AND deleted_at IS NULL"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().map(|k| k.as_ref())), row_to_item)?;
+        for r in rows {
+            let it = r?;
+            out.insert(it.key.clone(), it);
+        }
+    }
+    Ok(out)
+}
+
 pub fn retraction_of(db: &Db, item_id: i64) -> Result<Option<String>> {
     Ok(db
         .conn
@@ -108,6 +127,8 @@ pub struct ListFilter {
     pub sort: Option<String>,
     /// true = 降順（`sort` が無ければ見ない）
     pub desc: bool,
+    /// 出版年（issued の date-parts の年）で絞る。検索の有無に依らず効く。出版年の無い item は出ない
+    pub year: Option<i64>,
 }
 
 /// 行・詳細に付くラベルの参照（id は GUI が detach_tag・ラベルビューに使う。名前だけで足りる MCP は名前を取り出す）
@@ -242,7 +263,7 @@ pub fn list_items(db: &Db, f: &ListFilter) -> Result<Vec<ListedItem>> {
         EXISTS(SELECT 1 FROM attachments a WHERE a.item_id = i.id) AS has_pdf,
         EXISTS(SELECT 1 FROM retraction_flags r WHERE r.item_id = i.id) AS retracted,
         EXISTS(SELECT 1 FROM notes n WHERE n.item_id = i.id) AS has_note";
-    let common = "AND (?2 IS NULL OR i.id IN (SELECT item_id FROM collection_items WHERE collection_id = ?2))
+    let common = format!("AND (?2 IS NULL OR i.id IN (SELECT item_id FROM collection_items WHERE collection_id = ?2))
         AND (?3 = 0 OR i.starred = 1)
         AND (?6 IS NULL OR i.id IN (SELECT item_id FROM item_tags WHERE tag_id = ?6))
         AND (?7 IS NULL OR i.id IN (SELECT ci.item_id FROM creators_index ci
@@ -254,7 +275,8 @@ pub fn list_items(db: &Db, f: &ListFilter) -> Result<Vec<ListedItem>> {
                UNION
                SELECT k2.key FROM jc JOIN journal_keys k1 ON k1.key = jc.k JOIN journal_keys k2 ON k2.item_id = k1.item_id
              )
-             SELECT jk.item_id FROM journal_keys jk WHERE jk.key IN (SELECT k FROM jc)))";
+             SELECT jk.item_id FROM journal_keys jk WHERE jk.key IN (SELECT k FROM jc)))
+        AND (?11 IS NULL OR {ISSUED_YEAR} = ?11)");
     let (sql, fts_q) = match &f.search {
         Some(q) if !q.trim().is_empty() => {
             let fts_q = fts_query(q);
@@ -310,7 +332,8 @@ pub fn list_items(db: &Db, f: &ListFilter) -> Result<Vec<ListedItem>> {
             f.author_family.as_deref().filter(|s| !s.trim().is_empty()),
             f.author_initial.as_deref().filter(|s| !s.trim().is_empty()),
             journal_key,
-            f.metadata_only as i64
+            f.metadata_only as i64,
+            f.year
         ],
         |row| {
             let item = row_to_item(row)?;
@@ -367,6 +390,85 @@ pub fn list_items(db: &Db, f: &ListFilter) -> Result<Vec<ListedItem>> {
         }
     }
     Ok(out.into_iter().map(|(li, _)| li).collect())
+}
+
+/// 引用の検索語の仕分け（Note の文献の引用 = app/src/lib/wiki/cite.svelte.ts の citeQuery と同じ規則。表の試験で揃える）。
+/// id = 全体が識別子の形（http(s) の URL・doi:…・10.NNNN/…・pmid:数字・素の数字 5〜9 桁）ならその文字列。
+/// それ以外は語: 最初の 4 桁の年（1800〜2099）を外して year に・残りを空白 1 つで繋いで terms に
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiteQuery {
+    pub id: Option<String>,
+    pub terms: String,
+    pub year: Option<i64>,
+}
+
+/// 識別子の形（4 桁の数字は年と読む = PMID の形にしない）。\d は ASCII に限る（Unicode の数字を PMID と読まない）
+fn cite_id_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^(?:https?://\S+|doi:\s*\S+|10\.[0-9]{4,9}/\S+|pmid:\s*[0-9]+|[0-9]{5,9})$").unwrap()
+    })
+}
+
+fn is_year(w: &str) -> bool {
+    w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()) && matches!(&w[..2], "18" | "19" | "20")
+}
+
+/// 語の仕分け（規則は [`CiteQuery`]）。空白と大小の扱いは JS と 3 字だけ違う（U+FEFF は JS だけが空白・U+0085 は Rust だけが空白・
+/// `(?i)` で `ſ` が `s` に当たるのは Rust だけ）= 揃えない（Word の引用ダイアログは検索欄の値を JS の trim の後で送る・まれ）。表の試験には入れていない
+pub fn cite_query(q: &str) -> CiteQuery {
+    let s = q.trim();
+    if cite_id_re().is_match(s) {
+        return CiteQuery { id: Some(s.to_string()), terms: s.to_string(), year: None };
+    }
+    let mut year = None;
+    let mut rest = Vec::new();
+    for w in s.split_whitespace() {
+        if year.is_none() && is_year(w) {
+            year = w.parse().ok();
+        } else {
+            rest.push(w);
+        }
+    }
+    CiteQuery { id: None, terms: rest.join(" "), year }
+}
+
+/// 引用の候補を探す（Word の引用ダイアログ）。ゴミ箱の item は出さない・書誌だけで引く（PDF の本文は見ない）。
+/// ① 全体が識別子の形で、DOI / PMID として読めれば蔵書の照合（ネットワークなし）= その 1 件か 0 件。読めなければ語として ②
+/// ② 年が無ければ語の検索（空なら新しい順）③ 年があれば「年を外した語 + その年」の結果を先に、limit に満たなければ
+/// 「元の語ぜんぶ」の結果を重複を除いて後ろに足す（題名に 2018 を含む別の年の論文を落とさない）
+pub fn cite_search(db: &Db, query: &str, limit: usize) -> Result<Vec<ItemRow>> {
+    let cq = cite_query(query);
+    if let Some(id) = &cq.id {
+        if let Ok(parsed) = crate::resolver::parse_input(id) {
+            let (pmid, doi) = match &parsed {
+                crate::resolver::AddInput::Pmid(p) => (Some(p.as_str()), None),
+                crate::resolver::AddInput::Doi(d) => (None, Some(d.as_str())),
+            };
+            return Ok(match find_by_ids(db, pmid, doi)? {
+                Some((_, key)) => get_by_key(db, &key)?.into_iter().collect(),
+                None => Vec::new(),
+            });
+        }
+    }
+    let terms_of = |t: &str| Some(t.to_string()).filter(|t| !t.trim().is_empty());
+    let base = ListFilter { limit, metadata_only: true, ..Default::default() };
+    // 識別子の形で読めなかった物（DOI でも PubMed でもない URL 等）は年を外さず全体を語にする（citeQuery と同じ）
+    let Some(year) = cq.year else {
+        let rows = list_items(db, &ListFilter { search: terms_of(query), ..base })?;
+        return Ok(rows.into_iter().map(|li| li.item).collect());
+    };
+    let mut out: Vec<ItemRow> =
+        list_items(db, &ListFilter { search: terms_of(&cq.terms), year: Some(year), ..base.clone() })?.into_iter().map(|li| li.item).collect();
+    if out.len() < limit {
+        for li in list_items(db, &ListFilter { search: terms_of(query), ..base })? {
+            if !out.iter().any(|it| it.id == li.item.id) {
+                out.push(li.item);
+            }
+        }
+        out.truncate(limit);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -735,6 +837,49 @@ mod tests {
         assert_eq!(list_items(&db, &ListFilter { trashed: true, author_family: Some("  ".into()), ..Default::default() }).unwrap().len(), 1);
     }
 
+    /// get_by_keys: 空は問い合わせない・500 件ずつ引く（501 件 = 2 回）・ゴミ箱と無い key は入らない・重複した key は 1 つ。
+    /// 行は get_by_key と同じ
+    #[test]
+    fn get_by_keys_reads_in_chunks() {
+        use std::cell::Cell;
+        thread_local!(static QUERIES: Cell<usize> = const { Cell::new(0) });
+        fn tick(_: &str, _: std::time::Duration) {
+            QUERIES.with(|c| c.set(c.get() + 1));
+        }
+        fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            QUERIES.with(|c| c.set(0));
+            let v = f();
+            (v, QUERIES.with(|c| c.get()))
+        }
+
+        let mut db = Db::open_in_memory().unwrap();
+        let keys: Vec<String> = (0..501).map(|i| format!("K{i:07}")).collect();
+        for (i, k) in keys.iter().enumerate() {
+            db.conn
+                .execute("INSERT INTO items (key, csl, starred) VALUES (?1, ?2, ?3)", rusqlite::params![k, format!("{{\"title\":\"T{i}\"}}"), (i % 2) as i64])
+                .unwrap();
+        }
+        crate::edit::trash(&db, &keys[7]).unwrap();
+        db.conn.profile(Some(tick));
+
+        let (m, q) = count(|| get_by_keys(&db, &[] as &[&str]).unwrap());
+        assert!(m.is_empty());
+        assert_eq!(q, 0, "空なら問い合わせない");
+
+        let (m, q) = count(|| get_by_keys(&db, &keys).unwrap());
+        assert_eq!(q, 2, "500 件ずつ");
+        assert_eq!(m.len(), 500, "ゴミ箱の item は返らない");
+        assert!(!m.contains_key(&keys[7]));
+        db.conn.profile(None);
+        for k in [&keys[0], &keys[499], &keys[500]] {
+            let (a, b) = (&m[k], get_by_key(&db, k).unwrap().unwrap());
+            assert_eq!((a.id, &a.key, &a.csl, a.starred, &a.date_added), (b.id, &b.key, &b.csl, b.starred, &b.date_added));
+        }
+
+        let m = get_by_keys(&db, &[keys[3].as_str(), "NOSUCH01", keys[3].as_str(), keys[7].as_str()]).unwrap();
+        assert_eq!(m.keys().collect::<Vec<_>>(), [&keys[3]], "重複は 1 つ・無い key とゴミ箱は入らない");
+    }
+
     /// 詳細のラベルと行のバッジは同じ順（名前順・大小無視）。作成の経路（Manage labels の create_tag・
     /// MCP / CLI の add_tag）で並びが変わらない
     #[test]
@@ -753,5 +898,226 @@ mod tests {
         let detail = names(&item_detail(&db, "ITEM0001").unwrap().unwrap().tags);
         assert_eq!(detail, ["alpha", "Beta", "omega", "zeta"]);
         assert_eq!(names(&list_items(&db, &ListFilter::default()).unwrap()[0].tags), detail);
+    }
+
+    // ---------- 引用の検索（年・DOI・PMID）----------
+
+    /// 試験の蔵書に 1 件入れる（識別子の照合は add_item が入れる索引で引く = 本物の道）。返り値は key
+    fn cite_add(db: &mut Db, title: &str, family: &str, year: i64, doi: Option<&str>, pmid: Option<&str>) -> String {
+        let mut csl = serde_json::json!({
+            "type": "article-journal",
+            "title": title,
+            "author": [{"family": family, "given": "A"}],
+            "container-title": "Test Journal",
+            "issued": {"date-parts": [[year]]},
+        });
+        if let Some(d) = doi {
+            csl["DOI"] = d.into();
+        }
+        if let Some(p) = pmid {
+            csl["PMID"] = p.into();
+        }
+        crate::ingest::add_item(db, &crate::resolver::Resolved { csl, retracted: None, source: "test", warnings: vec![] }).unwrap().key
+    }
+
+    fn keys(rows: &[ItemRow]) -> Vec<String> {
+        rows.iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// Note の文献の引用の仕分け（app/src/lib/wiki/cite.svelte.ts の citeQuery と write.test.mjs の入力）と同じ結果になる表
+    #[test]
+    fn cite_query_matches_note_cite_query() {
+        let id = |s: &str| CiteQuery { id: Some(s.to_string()), terms: s.to_string(), year: None };
+        let terms = |t: &str, y: Option<i64>| CiteQuery { id: None, terms: t.to_string(), year: y };
+        let cases: Vec<(&str, CiteQuery)> = vec![
+            // write.test.mjs と同じ入力
+            (" liver 2020 cirrhosis 2021 ", terms("liver cirrhosis 2021", Some(2020))),
+            ("胆道 1999", terms("胆道", Some(1999))),
+            ("12345", id("12345")),
+            ("2020", terms("", Some(2020))),
+            ("10.1000/x", id("10.1000/x")),
+            ("doi: 10.1000/x", id("doi: 10.1000/x")),
+            ("https://doi.org/10.1000/abc", id("https://doi.org/10.1000/abc")),
+            ("10.9999/none", id("10.9999/none")),
+            ("https://example.com/x", id("https://example.com/x")),
+            ("   ", terms("", None)),
+            // 同じ正規表現の境目
+            ("pmid:2023", id("pmid:2023")),
+            ("PMID: 36804602", id("PMID: 36804602")),
+            ("DOI:10.1053/j.gastro.2023.02.012", id("DOI:10.1053/j.gastro.2023.02.012")),
+            ("123456789", id("123456789")),
+            ("1234567890", terms("1234567890", None)),
+            ("1234", terms("1234", None)),
+            ("1799 liver", terms("1799 liver", None)),
+            ("2100 liver", terms("2100 liver", None)),
+            ("1800 liver", terms("liver", Some(1800))),
+            ("liver 2099", terms("liver", Some(2099))),
+            ("10.123/x", terms("10.123/x", None)),
+            ("Stoffel 2023", terms("Stoffel", Some(2023))),
+            ("doi:10.1/x y", terms("doi:10.1/x y", None)),
+            // 全角の数字は年でも PMID でもない（JS の \d は ASCII だけ）
+            // 前後の空白は落としてから見る
+            (" 12345 ", id("12345")),
+            ("\t10.1000/x\n", id("10.1000/x")),
+            ("２０２３", terms("２０２３", None)),
+            ("１２３４５", terms("１２３４５", None)),
+        ];
+        for (q, want) in cases {
+            assert_eq!(cite_query(q), want, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn cite_search_by_year_doi_pmid() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = cite_add(&mut db, "Pancreatic cancer: changing epidemiology", "Stoffel", 2023, Some("10.1053/j.gastro.2023.02.012"), Some("36804602"));
+        let b = cite_add(&mut db, "Pancreatic cancer genetics", "Stoffel", 2018, None, None);
+        let p5 = cite_add(&mut db, "Five digit pmid", "Fivey", 1999, None, Some("12345"));
+        let p9 = cite_add(&mut db, "Nine digit pmid", "Niner", 1999, None, Some("123456789"));
+        let p4 = cite_add(&mut db, "Four digit pmid", "Foury", 1999, None, Some("2023"));
+        let q = |s: &str| keys(&cite_search(&db, s, 20).unwrap());
+
+        // 年 = 語から外して絞る（年の無い語の検索なら b も出る）
+        assert_eq!(q("Stoffel 2023"), [a.as_str()]);
+        assert_eq!(q("Stoffel 2018"), [b.as_str()]);
+        assert_eq!(q("Stoffel").len(), 2);
+        // 4 桁の数字だけ = 年（PMID 2023 の item は 1999 年なので出ない）
+        assert_eq!(q("2023"), [a.as_str()], "2023 は年（PMID と読まない）");
+        // 識別子 = 照合の 1 件
+        assert_eq!(q("10.1053/j.gastro.2023.02.012"), [a.as_str()]);
+        assert_eq!(q("doi: 10.1053/j.gastro.2023.02.012"), [a.as_str()], "doi: の後の空白");
+        assert_eq!(q("DOI:10.1053/J.GASTRO.2023.02.012"), [a.as_str()], "DOI の大小");
+        assert_eq!(q("https://doi.org/10.1053/j.gastro.2023.02.012"), [a.as_str()]);
+        assert_eq!(q("36804602"), [a.as_str()]);
+        assert_eq!(q("https://pubmed.ncbi.nlm.nih.gov/36804602/"), [a.as_str()]);
+        assert_eq!(q("12345"), [p5.as_str()], "PMID 5 桁");
+        assert_eq!(q("123456789"), [p9.as_str()], "PMID 9 桁");
+        assert_eq!(q("pmid:2023"), [p4.as_str()], "pmid: を付ければ 4 桁も PMID");
+        assert_eq!(q("pmid: 12345"), [p5.as_str()]);
+        // 蔵書に無い識別子は 0 件（語の検索に倒さない）
+        assert!(q("10.9999/none").is_empty());
+        assert!(q("99999999").is_empty());
+        // 識別子の形でも読めない URL = 語として（年は外さない）
+        assert!(q("https://example.com/x").is_empty());
+        // 空の語 = 新しい順（今までどおり）
+        assert_eq!(q("   ").len(), 5);
+        assert_eq!(q("")[0], p4, "追加の新しい順");
+        // ゴミ箱は出ない（語・年・識別子のどれでも）
+        crate::edit::trash(&db, &a).unwrap();
+        assert!(q("Stoffel 2023").is_empty());
+        assert!(q("2023").is_empty());
+        assert!(q("10.1053/j.gastro.2023.02.012").is_empty());
+        assert!(q("36804602").is_empty());
+        assert_eq!(q("Stoffel"), [b.as_str()]);
+        assert_eq!(q("").len(), 4);
+    }
+
+    /// 年で絞った結果が先・題名にその年の数字を含む別の年の論文が後ろ・重複なし・limit で切れる
+    #[test]
+    fn cite_search_year_first_then_whole_terms_without_duplicates() {
+        let mut db = Db::open_in_memory().unwrap();
+        let old = cite_add(&mut db, "Liver imaging trends since 2018", "Alpha", 2021, None, None);
+        let hit = cite_add(&mut db, "Liver imaging 2018 consensus", "Beta", 2018, None, None);
+        let plain = cite_add(&mut db, "Liver imaging basics", "Gamma", 2018, None, None);
+        let _other = cite_add(&mut db, "Kidney imaging", "Delta", 2018, None, None);
+        let r = keys(&cite_search(&db, "liver 2018", 20).unwrap());
+        // 年で絞った物（hit・plain）が先・元の語ぜんぶ（liver AND 2018）で引ける別の年の old が後ろ・hit は 1 回だけ
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert_eq!(r[2], old, "{r:?}");
+        let mut first: Vec<String> = r[..2].to_vec();
+        first.sort();
+        let mut want = vec![hit.clone(), plain.clone()];
+        want.sort();
+        assert_eq!(first, want, "{r:?}");
+        // limit で切れる（年で絞った物が limit に届けば後ろは足さない・届かなければ足した後で切る）
+        assert_eq!(cite_search(&db, "liver 2018", 1).unwrap().len(), 1);
+        assert_ne!(keys(&cite_search(&db, "liver 2018", 2).unwrap()).last(), Some(&old));
+        assert_eq!(keys(&cite_search(&db, "liver 2018", 3).unwrap())[2], old);
+        for i in 0..5 {
+            cite_add(&mut db, &format!("Spleen study {i}"), "Epsilon", 2010, None, None);
+        }
+        assert_eq!(cite_search(&db, "spleen 2010", 3).unwrap().len(), 3);
+        assert_eq!(cite_search(&db, "2010", 2).unwrap().len(), 2);
+        assert_eq!(cite_search(&db, "spleen", 4).unwrap().len(), 4);
+    }
+
+    /// 年で絞った物が limit に満たないとき、足した後で limit に切る・語が年だけでも後ろを足す・
+    /// 読めた識別子が蔵書に無ければ語に倒さず 0 件・前後の空白つきの識別子・本文（PDF）だけの hit は出さない
+    #[test]
+    fn cite_search_edges() {
+        let mut db = Db::open_in_memory().unwrap();
+        let y = cite_add(&mut db, "Liver imaging basics", "Alpha", 2018, None, None);
+        let mut later = Vec::new();
+        for (i, yr) in [2020, 2021, 2022].into_iter().enumerate() {
+            later.push(cite_add(&mut db, &format!("Liver trends {i} since 2018"), "Beta", yr, None, None));
+        }
+        // 足した後で切る: 年で絞ると 1 件・元の語ぜんぶで 3 件 → limit 2 はちょうど 2 件で先頭が年で絞った物
+        let r = keys(&cite_search(&db, "liver 2018", 2).unwrap());
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(r[0], y);
+        assert!(later.contains(&r[1]), "{r:?}");
+        // 語が年だけ: 2018 年の物が先・題名に 2018 を含む別の年の論文が後ろ
+        let r = keys(&cite_search(&db, "2018", 20).unwrap());
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert_eq!(r[0], y);
+        let mut tail = r[1..].to_vec();
+        tail.sort();
+        let mut want = later.clone();
+        want.sort();
+        assert_eq!(tail, want);
+
+        // 読めた識別子が蔵書に無い = 0 件（題名に同じ文字列がある item を語の検索で拾わない）
+        let pmid_title = cite_add(&mut db, "Cohort 12345 follow-up", "Gamma", 2015, None, Some("777777"));
+        let doi_title = cite_add(&mut db, "Erratum for 10.5555/zz.notinlib", "Delta", 2015, None, None);
+        assert_eq!(keys(&cite_search(&db, "cohort 12345", 20).unwrap()), [pmid_title.as_str()], "語なら題名で引ける（対照）");
+        assert_eq!(keys(&cite_search(&db, "erratum 10.5555/zz.notinlib", 20).unwrap()), [doi_title.as_str()], "語なら題名で引ける（対照）");
+        assert!(cite_search(&db, "12345", 20).unwrap().is_empty(), "蔵書に無い PMID");
+        assert!(cite_search(&db, "10.5555/zz.notinlib", 20).unwrap().is_empty(), "蔵書に無い DOI");
+
+        // 前後の空白つきの識別子
+        let p = cite_add(&mut db, "Trim pmid", "Eps", 2014, None, Some("54321"));
+        let d = cite_add(&mut db, "Trim doi", "Zeta", 2014, Some("10.1000/trim.x"), None);
+        assert_eq!(keys(&cite_search(&db, " 54321 ", 20).unwrap()), [p.as_str()]);
+        assert_eq!(keys(&cite_search(&db, "\t10.1000/trim.x\n", 20).unwrap()), [d.as_str()]);
+
+        // 本文（PDF）だけにある語は出さない（書誌だけで引く）。list_items なら本文 hit として出る = 対照
+        let m = cite_add(&mut db, "Plain title", "Eta", 2016, None, None);
+        let mid: i64 = db.conn.query_row("SELECT id FROM items WHERE key = ?1", [&m], |r| r.get(0)).unwrap();
+        db.conn
+            .execute("INSERT INTO attachments (key, item_id, kind, mode, path) VALUES ('ATZEBRA1', ?1, 'pdf', 'linked', '/nonexistent-openref/z.pdf')", [mid])
+            .unwrap();
+        let att: i64 = db.conn.query_row("SELECT id FROM attachments WHERE key = 'ATZEBRA1'", [], |r| r.get(0)).unwrap();
+        crate::fulltext::store_text(&db.conn, att, "zebrafish xenograft model", None, "ok", None).unwrap();
+        let all = list_items(&db, &ListFilter { search: Some("zebrafish".into()), ..Default::default() }).unwrap();
+        assert_eq!(all.iter().map(|li| li.item.key.as_str()).collect::<Vec<_>>(), [m.as_str()], "対照: 本文 hit");
+        assert!(cite_search(&db, "zebrafish", 20).unwrap().is_empty());
+        assert!(cite_search(&db, "zebrafish 2016", 20).unwrap().is_empty());
+    }
+
+    /// ListFilter.year は検索あり / なしの両方で効く（出版年の無い item は出ない）
+    #[test]
+    fn list_filter_year_with_and_without_search() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = cite_add(&mut db, "Liver one", "A", 2018, None, None);
+        let _b = cite_add(&mut db, "Liver two", "B", 2019, None, None);
+        let c = cite_add(&mut db, "Kidney three", "C", 2018, None, None);
+        db.conn.execute_batch("INSERT INTO items (key, csl) VALUES ('NODATE01', '{\"title\":\"Undated\"}')").unwrap();
+        let f = |search: Option<&str>, year: Option<i64>| {
+            let mut k: Vec<String> = list_items(&db, &ListFilter { search: search.map(String::from), year, ..Default::default() })
+                .unwrap()
+                .into_iter()
+                .map(|li| li.item.key)
+                .collect();
+            k.sort();
+            k
+        };
+        let mut want = vec![a.clone(), c.clone()];
+        want.sort();
+        assert_eq!(f(None, Some(2018)), want, "検索なし");
+        assert_eq!(f(Some("liver"), Some(2018)), [a.as_str()], "検索あり");
+        assert_eq!(f(Some("liver"), None).len(), 2, "年なしは今までどおり");
+        assert_eq!(f(None, None).len(), 4, "年なし = 出版年の無い item も出る");
+        assert!(!f(None, Some(2018)).contains(&"NODATE01".to_string()));
+        assert!(f(None, Some(2030)).is_empty());
     }
 }

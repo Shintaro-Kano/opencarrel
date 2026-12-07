@@ -8,7 +8,7 @@ import { listen } from "@tauri-apps/api/event";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { t } from "../i18n.svelte";
 import { api } from "../api";
-import { activateTab, app, covered, frontViewer, frontWiki, openTab, reveal, setLeaveGuard, setModalGuard, setRootGuard, toast, toggleDetail, toggleViewerSide, type TabWiki } from "../state.svelte";
+import { activateTab, app, covered, frontViewer, frontWiki, openTab, reveal, setLeaveGuard, addModalGuard, setRootGuard, toast, toggleDetail, toggleViewerSide, type TabWiki } from "../state.svelte";
 import { absOf, refViewable, relInRoot, viewKindOf } from "./render/asset.ts";
 import { findHeading } from "./render/sanitize.ts";
 import type {
@@ -31,7 +31,6 @@ import type {
 import { dirty, discardEdit, dropPaths, ed, leave, setNotice, setOnSaved, stopEdit, strandEdit } from "./edit.svelte";
 import { errText } from "../err";
 import { cite } from "./cite.svelte"; // 文献の引用の窓（WikiCite）= モーダル
-import { chat } from "../chat/chat.svelte"; // chat.svelte も wk を読む（循環）= guard の中でだけ読む（module の評価では触らない）
 
 // 読み取り専用の大きな配列（木の 1 万件・検索の結果・箱・tag）は $state.raw = 丸ごと置き換えるだけ（push / splice しない = grep で確認）。
 // wk の深い proxy に入れると読むたびに要素まで proxy に包まれる（1 万件の木の組み直しごと）ので、wk には getter / setter で見せる
@@ -202,8 +201,9 @@ setLeaveGuard(() => {
 });
 // Wiki のモーダルが開いている間はタブの操作（⌘1〜9・⌘⇧]・⌘T・⌘W・クリック）と ⌘⌥I を受け付けない（state の tabOpsAllowed / modalOpen）。
 // WikiDialogs は WikiPage の中に居る = タブを外れると消え、戻ると古いダイアログが出る。conflict（WikiConflict）・チャットの説明（ChatConsent）・
-// 救出（WikiRescue）・文献の引用の窓（WikiCite）も同じ扱い。メニュー（wk.menu）はモーダルではない（外側の押下で閉じる）
-setModalGuard(() => !!wk.dialog || ed.dialog || chat.consent || ed.stranded.length > 0 || cite.open);
+// 救出（WikiRescue）・文献の引用の窓（WikiCite）も同じ扱い。メニュー（wk.menu）はモーダルではない（外側の押下で閉じる）。
+// チャットの説明（ChatConsent）は chat.svelte が自分で登録する（wiki.svelte は chat.svelte を import しない = chat → wiki の向きだけ）
+addModalGuard(() => !!wk.dialog || !!ed.dialog || ed.stranded.length > 0 || cite.open);
 // Note のタブを前面にした = そのタブの root の写しへ。root の分からないタブ（状態が届く前に開いた）は画面の root を採る
 setRootGuard((w) => {
   const shown = shownRoot();
@@ -496,9 +496,15 @@ export async function forgetWorkspace(root: string) {
 const forgetting = new Set<string>();
 
 
+/** root を使っている物の問い合わせ（チャットの子 = chat.svelte がモジュールの評価の時に登録する） */
+const rootUsers: ((root: string) => boolean)[] = [];
+export function addRootUser(f: (root: string) => boolean) {
+  rootUsers.push(f);
+}
+
 /** どれかのタブ（か画面・チャットの子）が使っている root（[外す] を出さない。子の root を外すと子の wiki_* が unknown_root になる） */
 export function rootInUse(root: string): boolean {
-  return root === shownRoot() || app.tabs.some((x) => x.wiki?.root === root) || chat.status?.root === root;
+  return root === shownRoot() || app.tabs.some((x) => x.wiki?.root === root) || rootUsers.some((f) => f(root));
 }
 
 /** メニューとホームに並べる最近のワークスペース（wiki_status.workspaces の順 = 新しい順）。重複は先の 1 件だけ（keyed each の鍵）。

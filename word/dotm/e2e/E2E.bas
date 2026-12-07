@@ -14,6 +14,9 @@ Private gReal As Boolean
 Private Const K1 As String = "PXFE4QBW"
 Private Const K2 As String = "J4SS6G6R"
 Private Const K3 As String = "4G45U6RX"
+' 整形の計測の文書の大きさ（run.sh の待ち 180 秒に収まらなければここを減らす）
+Private Const PERF_CITES As Long = 100
+Private Const PERF_ITEMS As Long = 50
 
 Private Function TmpDir() As String
     Dim p As String
@@ -171,10 +174,10 @@ Private Sub TPrimitives()
     Check "placeholder tag", Left$(cc.Tag, 16) = "refract-pending-", cc.Tag
     Check "placeholder text", cc.Range.Text = "[" & ChrW(&H2026) & "]", cc.Range.Text
     Check "cursor after placeholder", Selection.Start = cc.Range.End + 1, Selection.Start & " vs " & cc.Range.End
-    kind = ORDoc.ContextKind(d)
+    ORDoc.Context kind, at
     Check "context after placeholder = body", kind = "body", kind
     CursorInside cc
-    kind = ORDoc.ContextKind(d)
+    ORDoc.Context kind, at
     Check "context inside placeholder = pending-reusable", kind = "pending-reusable", kind
     ORDoc.RemovePlaceholder d, cc.Tag
     Check "placeholder removed", d.ContentControls.Count = 0 And d.Range.Text = "Hello world." & vbCr, d.Range.Text
@@ -668,6 +671,96 @@ EH:
     ORIpc.OR_TestSetTmp ""
 End Sub
 
+' ---------- 整形の計測（合否にしない。引用 PERF_CITES 箇所・文献 PERF_ITEMS 本の文書で ORDoc.RenderAll の所要を測る） ----------
+' 文献の key は蔵書に無い物（E2EP0001 …）= connectd は payload の書誌（snapshot）で整形する = 蔵書に依らず同じ仕事量
+Private Function MsSince(ByVal t0 As Double) As Long
+    Dim t As Double
+    t = Timer - t0
+    ' Timer は深夜 0 時に 0 へ戻る
+    If t < 0 Then t = t + 86400
+    MsSince = CLng(t * 1000)
+End Function
+
+Private Function PerfItem(ByVal k As Long) As String
+    PerfItem = "{""key"":""E2EP" & Right$("0000" & k, 4) & """,""csl"":{""type"":""article-journal"",""title"":""Measured rendering of sample article " & k & " in a long document""," & _
+        """author"":[{""family"":""Author" & k & """,""given"":""Alice B""},{""family"":""Second"",""given"":""Carol""}]," & _
+        """container-title"":""Journal of E2E Performance"",""volume"":""" & (10 + k) & """,""issue"":""2"",""page"":""" & (100 + k) & "-" & (110 + k) & """," & _
+        """issued"":{""date-parts"":[[" & (1990 + k) & "]]},""DOI"":""10.0000/e2e.perf." & k & """}}"
+End Function
+
+' 引用 i の payload: 文献 k（1 から PERF_ITEMS を順に繰り返す）。5 つ目ごとに次の文献も入れる（[n,m] の形）
+Private Function PerfPayload(ByVal i As Long) As String
+    Dim k As Long, k2 As Long, s As String
+    k = i - Int((i - 1) / PERF_ITEMS) * PERF_ITEMS
+    s = PerfItem(k)
+    If i = Int(i / 5) * 5 Then
+        k2 = k + 1
+        If k2 > PERF_ITEMS Then k2 = 1
+        s = s & "," & PerfItem(k2)
+    End If
+    PerfPayload = "{""items"":[" & s & "]}"
+End Function
+
+Private Sub TPerf()
+    Dim d As Document, cc As ContentControl, prev As ContentControl, r As Range, i As Long, n As Long, n2 As Long
+    Dim t0 As Double, buildMs As Long, ms1 As Long, ms2 As Long
+    On Error GoTo EH
+    Note "  perf: building " & PERF_CITES & " citations / " & PERF_ITEMS & " items"
+    Flush
+    t0 = Timer
+    ' 本物のコマンドが作る物と同じ形: 引用 = RichText の CC（tag refract-cite-<NewId>・title）+ 同名の Document Variable の payload・
+    ' 文書の style / DOI を固定（CommitCitation と同じ VarSet）。文献リストと見出しは最初の RenderAll が作る
+    Set d = NewDoc("Performance document. ")
+    ORDoc.VarSet d, ORDoc.OR_S_STYLE, "vancouver"
+    ORDoc.VarSet d, ORDoc.OR_S_DOI, ORIpc.JBool(False)
+    For i = 1 To PERF_CITES
+        If prev Is Nothing Then
+            Set r = d.Range(d.Range.End - 1, d.Range.End - 1)
+        Else
+            Set r = d.Range(prev.Range.End + 1, prev.Range.End + 1)
+        End If
+        r.InsertAfter "Sentence " & i & " "
+        r.Collapse wdCollapseEnd
+        Set cc = d.ContentControls.Add(wdContentControlRichText, r)
+        If Not cc.ParentContentControl Is Nothing Then
+            Note "PERF skipped: citation " & i & " was created inside another content control"
+            GoTo Done
+        End If
+        cc.Tag = ORDoc.OR_CITE & ORDoc.NewId(d)
+        cc.Title = "OpenRef citation"
+        cc.Range.Text = ORDoc.Placeholder()
+        ORDoc.PayloadSet d, cc.Tag, PerfPayload(i)
+        Set prev = cc
+    Next
+    buildMs = MsSince(t0)
+    If Cites(d).Count <> PERF_CITES Then
+        Note "PERF skipped: built " & Cites(d).Count & " citations (expected " & PERF_CITES & ")"
+        GoTo Done
+    End If
+    Note "  perf: built in " & buildMs & " ms"
+    Flush
+    ' 1 回目 = 仮置きの文字を整形し、文献リストと見出しを作る。2 回目 = 整形済みの文書の Update と同じ
+    t0 = Timer
+    n = ORDoc.RenderAll(d)
+    ms1 = MsSince(t0)
+    Note "  perf: first render " & ms1 & " ms (cites=" & n & ")"
+    Flush
+    t0 = Timer
+    n2 = ORDoc.RenderAll(d)
+    ms2 = MsSince(t0)
+    Note "PERF render_all first_ms=" & ms1 & " again_ms=" & ms2 & " cites=" & n & "/" & n2 & " items=" & PERF_ITEMS & " build_ms=" & buildMs & IIf(gReal, " real", " mock")
+Done:
+    Flush
+    CloseDoc d
+    Exit Sub
+EH:
+    Note "PERF skipped (error): " & Err.Number & " " & Err.Description & " / " & ORIpc.gErrDetail
+    On Error Resume Next
+    Application.ScreenUpdating = True
+    Flush
+    CloseDoc d
+End Sub
+
 Public Sub RunAll()
     Dim conf As String, fh As Integer, baseUrl As String, mode As String
     On Error GoTo EH
@@ -711,6 +804,7 @@ Public Sub RunAll()
     TTrackChanges
     TMisc
     If Trim$(mode) = "realdialog" Then TRealDialog
+    TPerf
     ORCmd.OR_TestEnd
     Note "DONE pass=" & gPass & " fail=" & gFail
     Flush

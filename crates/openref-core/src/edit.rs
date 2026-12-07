@@ -334,7 +334,7 @@ pub fn add_tag(db: &Db, key: &str, tag: &str) -> Result<()> {
 }
 
 /// 名前は add_tag と同じく前後の空白を落とし、空なら同じ BadInput。
-/// 呼び手は登録表（commands.rs の remove_tag / set_tags）だけで、そちらも trim して渡す（GUI は detach_tag = id・CLI は呼ばない）
+/// 呼び手は登録表（commands.rs の remove_tag）だけで、そちらも trim して渡す（GUI は detach_tag = id・CLI は呼ばない）
 pub fn remove_tag(db: &Db, key: &str, tag: &str) -> Result<()> {
     let tag = tag.trim();
     if tag.is_empty() {
@@ -345,6 +345,30 @@ pub fn remove_tag(db: &Db, key: &str, tag: &str) -> Result<()> {
         Some((tag_id, _)) => crate::tags::detach_tag(db, key, tag_id),
         None => Ok(()),
     }
+}
+
+/// ラベルをまとめて付ける / 外す（登録表の set_tags）。全部か無か: 名前に空が 1 つでもあれば何も書かずに BadInput・
+/// 無い key は NotFound（ラベルも作らない）。add の順に付けてから remove の順に外す = 両方にある名前は外れる（ラベルは残る）。
+/// write_tx は入れ子にできないので add_tag / remove_tag / tags::attach_tag は呼ばず、同じ書込を 1 つの IMMEDIATE の中で行う
+pub fn set_tags(db: &Db, key: &str, add: &[String], remove: &[String]) -> Result<()> {
+    let add: Vec<&str> = add.iter().map(|t| t.trim()).collect();
+    let remove: Vec<&str> = remove.iter().map(|t| t.trim()).collect();
+    if add.iter().chain(&remove).any(|t| t.is_empty()) {
+        return Err(CoreError::BadInput("空のタグ".into()));
+    }
+    let tx = db.write_tx()?;
+    let item_id = item_id(db, key)?;
+    for t in add {
+        let tag_id = crate::tags::ensure_tag_conn(&tx, t, None)?;
+        tx.execute("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)", rusqlite::params![item_id, tag_id])?;
+    }
+    for t in remove {
+        if let Some((tag_id, _)) = crate::tags::tag_by_name(&tx, t)? {
+            tx.execute("DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2", rusqlite::params![item_id, tag_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn add_to_collection(db: &Db, key: &str, collection_id: i64) -> Result<()> {
@@ -452,11 +476,14 @@ pub fn attach_auto(db: &Db, key: &str, src: &Path) -> Result<Attached> {
     attach_auto_bytes(db, key, &fname, &bytes)
 }
 
+/// `filename` は managed へ書くときの名前。区切りを含んでも最後の成分だけを使う（storage/<添付 key>/ の外へは書かない）。
+/// md5 つきの入口（[`attach_auto_with_md5`]・[`attach_auto_extracted`]）も同じ
 pub fn attach_auto_bytes(db: &Db, key: &str, filename: &str, bytes: &[u8]) -> Result<Attached> {
     attach_auto_with_md5(db, key, filename, bytes, &crate::pdffetch::md5_hex(bytes))
 }
 
 /// md5 を計算済みの呼び手（取込の重複判定・捕獲）用: 同じバイト列の md5 を取り直さない。`md5` = `bytes` の 16 進 md5。
+/// `filename` は最後の成分だけを使う（[`attach_auto_bytes`] と同じ）。
 /// 本文の抽出もこの中（= 呼び手のロックの中）で行う。ロックの外で抽出済みなら [`attach_auto_extracted`]
 pub fn attach_auto_with_md5(db: &Db, key: &str, filename: &str, bytes: &[u8], md5: &str) -> Result<Attached> {
     attach_auto_extracted(db, key, filename, bytes, md5, None)
@@ -464,7 +491,8 @@ pub fn attach_auto_with_md5(db: &Db, key: &str, filename: &str, bytes: &[u8], md
 
 /// `attach_auto_with_md5` に、ロックの外で済ませた本文の抽出（`fulltext::extract_for_index`）を渡す版。
 /// 本文の行は添付の行の INSERT と同じロックの中で書く = 本文の無い添付が他の経路から見える隙・別の結果が先に入る隙は無い。
-/// `text` が None・抽出元の md5 が違う（呼び手の取り違え）ときは、今までどおりここで抽出する
+/// `text` が None・抽出元の md5 が違う（呼び手の取り違え）ときは、今までどおりここで抽出する。
+/// `filename` は最後の成分だけを使う（[`attach_auto_bytes`] と同じ）
 pub fn attach_auto_extracted(
     db: &Db,
     key: &str,
@@ -538,7 +566,21 @@ pub fn attach_auto_extracted(
     Ok(Attached { id, md5: md5.to_string(), placement })
 }
 
-/// managed 添付の本体: storage/<添付key>/<filename> へ書き、行を入れ、手元のバイト列から本文を索引する。
+/// managed の添付のファイル名を 1 つの成分にする: 前後の空白を落とし、最後の成分だけを取り、制御文字を除く。
+/// 残りが空・`.`・`..` なら `file.pdf`。`\` を含むほかの字は変えない（1 成分で制御文字の無い名前は今までどおり）
+fn managed_file_name(filename: &str) -> String {
+    let last = Path::new(filename.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>())
+        .unwrap_or_default();
+    if last.trim().is_empty() || last == "." || last == ".." {
+        "file.pdf".to_string()
+    } else {
+        last
+    }
+}
+
+/// managed 添付の本体: storage/<添付key>/<filename の最後の成分> へ書き、行を入れ、手元のバイト列から本文を索引する。
 /// 戻り値 = (添付行 id, 書込先)
 fn write_managed(
     db: &Db,
@@ -554,9 +596,13 @@ fn write_managed(
         .ok_or_else(|| CoreError::BadInput("in-memory DB は managed 添付不可".into()))?;
     let att_key = keys::new_key();
     let dir = root.join(&att_key);
+    let name = managed_file_name(filename);
+    let dest = dir.join(&name);
+    // 書く先は必ず storage/<添付 key>/ の直下（名前の規則が崩れても外へは書かない）
+    if dest.parent() != Some(dir.as_path()) || dest.file_name() != Some(std::ffi::OsStr::new(&name)) {
+        return Err(CoreError::BadInput(format!("添付のファイル名が不正です: {filename}")));
+    }
     std::fs::create_dir_all(&dir)?;
-    let safe = if filename.trim().is_empty() { "file.pdf" } else { filename.trim() };
-    let dest = dir.join(safe);
     std::fs::write(&dest, bytes)?;
     let att_id = insert_attachment(db, key, &att_key, "managed", &dest, md5)?;
     index_new_attachment(db, att_id, bytes, &dest, md5, text);
@@ -637,6 +683,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_file_name_is_one_component() {
+        for (input, want) in [
+            ("../evil.pdf", "evil.pdf"),
+            ("../../evil.pdf", "evil.pdf"),
+            ("/etc/passwd", "passwd"),
+            ("a/b.pdf", "b.pdf"),
+            ("..", "file.pdf"),
+            (".", "file.pdf"),
+            ("", "file.pdf"),
+            ("   ", "file.pdf"),
+            ("a/..", "file.pdf"),
+            ("/", "file.pdf"),
+            ("  paper.pdf  ", "paper.pdf"),
+            ("pa\u{0}per\nx\u{7f}.pdf", "paperx.pdf"),
+            ("\u{1}..", "file.pdf"),
+            ("Smith 2020 - Liver MRI.pdf", "Smith 2020 - Liver MRI.pdf"),
+            ("a\\b.pdf", "a\\b.pdf"),
+            ("胆道 の 画像.pdf", "胆道 の 画像.pdf"),
+        ] {
+            assert_eq!(managed_file_name(input), want, "{input:?}");
+        }
+    }
 
     /// ラベル名の空白: add_tag / remove_tag とも前後を落とし、空なら両方 BadInput（remove_tag が黙って no-op だった非対称を揃えた）
     #[test]

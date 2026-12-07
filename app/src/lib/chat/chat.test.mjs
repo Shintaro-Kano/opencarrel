@@ -1027,7 +1027,7 @@ const enter = (o = {}) => ta().dispatchEvent(new KeyboardEvent("keydown", { key:
   tests++;
 }
 
-// viewing.svelte.ts はチャットもホストの部品も import しない・module の評価時に wk / app に触らない（chat → viewing → wiki.svelte → chat の環）
+// viewing.svelte.ts はチャットもホストの部品も import しない・module の評価時に wk / app に触らない（chat → viewing → wiki.svelte の一方向。wiki.svelte は chat を import しない = 下の import の環の試験が守る）
 {
   const src = readFileSync(new URL("../viewing.svelte.ts", import.meta.url), "utf8");
   const imports = [...src.matchAll(/^import [^;]* from "([^"]+)";/gm)].map((m) => m[1]);
@@ -1035,6 +1035,105 @@ const enter = (o = {}) => ta().dispatchEvent(new KeyboardEvent("keydown", { key:
   // top-level（字下げなし）の文で wk / app に触れる行が無い（宣言・コメント・関数の見出しだけ）
   const top = src.split("\n").filter((l) => /^[^\s/}]/.test(l) && !l.startsWith("import ") && !l.startsWith("export function ") && !l.startsWith("function ") && !l.startsWith("export type "));
   assert.deepEqual(top.filter((l) => /\b(wk|app)\b/.test(l)), [], "viewing が module の評価時に wk / app に触れる");
+  tests++;
+}
+
+// 実行時の import の環: app/src の .ts / .svelte（試験・.d.ts を除く。.svelte は <script> の中）の import を TypeScript の構文木で拾い、強連結成分を取る。
+// 2 ファイル以上の成分は state.svelte.ts ⇄ prefs.svelte.ts の 1 つだけ（どちらもモジュールの評価の時に相手に触らない）。
+// 辺 = 静的（`import … from`・`import "…"`・`export … from`）と動的（`import("…")`・置換なしのテンプレート文字列も）。`import type` / `export type` の文だけを
+// 除く（verbatimModuleSyntax = `import { type x }` は実行時に残る）・`typeof import("…")` は型 = 入らない・コメントの中は構文木に無い = 入らない。
+// 相対パスで app/src の中の物だけ。環は静的 + 動的で見る。もう 1 つ: guard を登録するモジュール（addModalGuard / addRootUser の名前を関数の定義の外で参照するファイル）は
+// main.ts から静的な辺だけで届く = mount より前に評価が済む（登録の配列は reactive でない = 後から足した guard は先に評価された式が追わない）
+{
+  const { readdirSync } = await import("node:fs");
+  const { dirname, join, relative } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const ts = (await import("typescript")).default;
+  const srcDir = fileURLToPath(new URL("../../", import.meta.url));
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.(ts|svelte)$/.test(e.name) && !e.name.endsWith(".d.ts") && !/\.test\./.test(e.name)) files.push(p);
+    }
+  };
+  walk(srcDir);
+  const known = new Set(files);
+  const resolve = (from, spec) => {
+    if (!spec.startsWith(".")) return null;
+    const base = join(dirname(from), spec);
+    return [base, `${base}.ts`, `${base}.svelte`, join(base, "index.ts")].find((p) => known.has(p)) ?? null;
+  };
+  const staticEdges = new Map(), dynamicEdges = new Map(), edges = new Map();
+  const registrars = [];
+  for (const f of files) {
+    let code = readFileSync(f, "utf8");
+    if (f.endsWith(".svelte")) code = [...code.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    const sf = ts.createSourceFile(f, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+    const st = new Set(), dy = new Set();
+    let registers = false;
+    const add = (set, spec) => {
+      const r = resolve(f, spec);
+      if (r) set.add(r);
+    };
+    const visit = (n) => {
+      if (ts.isImportDeclaration(n) && !n.importClause?.isTypeOnly) add(st, n.moduleSpecifier.text);
+      else if (ts.isExportDeclaration(n) && !n.isTypeOnly && n.moduleSpecifier) add(st, n.moduleSpecifier.text);
+      else if (ts.isCallExpression(n)) {
+        const [a] = n.arguments;
+        if (n.expression.kind === ts.SyntaxKind.ImportKeyword && a && (ts.isStringLiteral(a) || ts.isNoSubstitutionTemplateLiteral(a))) add(dy, a.text);
+      } else if (ts.isIdentifier(n) && (n.text === "addModalGuard" || n.text === "addRootUser")) registers = true;
+      // 関数の定義の名前は登録ではない = そこだけ飛ばす（import の指定子・別名・プロパティ参照・値としての受け渡しは数える）
+      ts.forEachChild(n, (c) => (ts.isFunctionDeclaration(n) && c === n.name ? undefined : visit(c)));
+    };
+    visit(sf);
+    staticEdges.set(f, [...st]);
+    dynamicEdges.set(f, [...dy]);
+    edges.set(f, [...new Set([...st, ...dy])]);
+    if (registers) registrars.push(f);
+  }
+  // Tarjan の強連結成分
+  const index = new Map(), low = new Map(), onStack = new Set(), stack = [], comps = [];
+  let next = 0;
+  const visit = (v) => {
+    index.set(v, next);
+    low.set(v, next++);
+    stack.push(v);
+    onStack.add(v);
+    for (const w of edges.get(v)) {
+      if (!index.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (onStack.has(w)) low.set(v, Math.min(low.get(v), index.get(w)));
+    }
+    if (low.get(v) === index.get(v)) {
+      const c = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack.delete(w);
+        c.push(relative(srcDir, w));
+      } while (w !== v);
+      comps.push(c.sort());
+    }
+  };
+  for (const f of files) if (!index.has(f)) visit(f);
+  assert.ok(files.length > 100 && [...edges.values()].flat().length > 200, `import の表が読めていない: ${files.length} ファイル`);
+  const cycles = comps.filter((c) => c.length > 1).map((c) => c.join(" ⇄ "));
+  assert.deepEqual(cycles, ["lib/prefs.svelte.ts ⇄ lib/state.svelte.ts"], `実行時の import の環が想定外: ${JSON.stringify(cycles)}`);
+  // guard を登録するモジュールは main.ts から静的な辺だけで届く（名前の参照で拾う = 別名の import・値としての受け渡しも入る・関数の定義の名前は数えない・
+  // 登録するファイルが増えても対象になる）
+  const names = registrars.map((f) => relative(srcDir, f)).sort();
+  assert.ok(registrars.length >= 2, `guard を登録するファイル（addModalGuard / addRootUser の参照）を拾えていない: ${JSON.stringify(names)}`);
+  const reached = new Set([join(srcDir, "main.ts")]);
+  for (const todo = [...reached]; todo.length; ) for (const w of staticEdges.get(todo.pop())) if (!reached.has(w)) reached.add(w), todo.push(w);
+  const late = names.filter((n) => !reached.has(join(srcDir, n)));
+  assert.deepEqual(
+    late,
+    [],
+    `guard を登録する ${JSON.stringify(late)} が main.ts から静的な import で届かない = mount の後に評価されると、先に評価された式（$derived(modalOpen()) など）が guard を追わない。main.ts から静的に届く所で import する`
+  );
   tests++;
 }
 

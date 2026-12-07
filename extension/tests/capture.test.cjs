@@ -13,14 +13,60 @@ const pmcLink = 'https://pmc.ncbi.nlm.nih.gov/articles/pmid/21620466/';
 const pmcRoute = `{url:'${pmcLink}',pmid:'21620466'}`;
 const htmlError = msg => Object.assign(new Error(msg || 'PDF ではない応答'), { html: true });
 const same = (a, b) => assert.equal(JSON.stringify(a), JSON.stringify(b)); // vm の別 realm の配列を比べる
+const bin = t => new Uint8Array([...t].map(c => c.charCodeAt(0))); // 文字列（latin1）→ バイト列
+const txt = b => Buffer.from(b).toString('latin1'); // バイト列 → 文字列
+// content.js の答え（{ok: true, b64}）を拡張 fetch の答え（{ok: true, bytes}）へ（タブ内とで同じ答えを返す試験の差し替え用）
+const asBg = r => { if (!r || !r.ok || typeof r.b64 !== 'string') return r; const o = Object.assign({}, r, { bytes: bin(atob(r.b64)) }); delete o.b64; return o; };
+// holdPorts の Port へ content.js と同じ受け渡しで PDF を返す（begin → chunk → result。工程の next は待たずに続けて送る）
+const emitPdf = (port, t, extra = {}) => { port.emit({ type: 'begin', size: t.length }); port.emit({ type: 'chunk', data: btoa(t) }); port.emit(Object.assign({ type: 'result', ok: true }, extra)); };
 const C7_PERMISSIONS = ['webRequest', 'declarativeNetRequestWithHostAccess']; // 応答ヘッダで PDF の到着を知るために足した権限
-/* popup の executeScript({files: ["pdfbytes.js", "content.js"]}) と同じ順に同じ global へ読む */
+/* popup の executeScript({files: ["pdfbytes.js", "content.js"]}) と同じ順に同じ global へ読む。
+   chrome.runtime.onConnect（PDF の取得の Port）が無い文脈には代役を足し、受け手を context.__onConnect に残す（askPort が使う） */
 function runContent(context) {
+  const rt = context.chrome && context.chrome.runtime;
+  if (rt && !rt.onConnect) rt.onConnect = { addListener: f => { context.__onConnect = f; } };
+  if (!context.AbortController) context.AbortController = AbortController;
   vm.createContext(context);
   vm.runInContext(code('pdfbytes.js'), context);
   vm.runInContext(code('content.js'), context);
   return context;
 }
+/* content.js の PDF の取得の Port（保存の工程が chrome.tabs.connect で開く物）の代役。openPort(context) = 開いた Port:
+   ask(msg) = 要求を送り、結果（{type: "result"} の type を除いた物）で解決する Promise・progress = 届いた進み具合の [received, total] の列・
+   cut() = 工程の側から切る（content.js の onDisconnect = 取得を止める）・posted = content.js が送った物すべて（chunk の data は長さだけ残す）。
+   取れた PDF の受け渡し（begin → next → chunk → … → result）は工程の役で引き取る: begin と chunk を受けるたびに next を返し
+   （opts.manual なら返さない = 試験が next() で返す）、chunk を解いてつなぎ、成功の結果に bytes（Uint8Array）と begin（言われた大きさ）を付ける。
+   opts.throwOn(m) が真を返した送信は投げる（Port の送信の失敗）・disconnects = content.js が Port を切った回数 */
+function openPort(context, name = 'openref-fetch', opts = {}) {
+  const onMsg = [], onDisc = [];
+  let done;
+  const result = new Promise(r => { done = r; });
+  const parts = [];
+  let size = null;
+  const port = { name, progress: [], posted: [], cutAt: null, disconnects: 0, chunks: [],
+    onMessage: { addListener: f => onMsg.push(f) }, onDisconnect: { addListener: f => onDisc.push(f) },
+    postMessage(m) {
+      if (opts.throwOn && opts.throwOn(m)) throw new Error('Attempting to use a disconnected port object');
+      port.posted.push(m.type === 'chunk' ? { type: 'chunk', length: String(m.data).length } : clone(m));
+      if (m.type === 'progress') port.progress.push([m.received, m.total]);
+      if (m.type === 'begin') size = m.size;
+      if (m.type === 'chunk') { const b = Buffer.from(m.data, 'base64'); parts.push(b); port.chunks.push(b.length); }
+      if (m.type === 'begin' || m.type === 'chunk') { if (!opts.manual) Promise.resolve().then(() => port.next()); }
+      if (m.type === 'result') {
+        const r = Object.assign({}, m); delete r.type;
+        if (r.ok) Object.assign(r, { bytes: new Uint8Array(Buffer.concat(parts)), begin: size });
+        done(r);
+      }
+    },
+    disconnect() { port.disconnects++; },
+    ask(msg) { for (const f of onMsg.slice()) f(msg, port); return result; },
+    next() { for (const f of onMsg.slice()) f({ type: 'next' }, port); },
+    cut() { for (const f of onDisc.slice()) f(port); },
+  };
+  context.__onConnect(port);
+  return port;
+}
+const askPort = (context, msg) => openPort(context).ask(msg);
 
 function analyze(url, links, fullTextLinks = links) {
   let listener;
@@ -64,7 +110,7 @@ function popup() {
     for (const e of timeline) if (e[0] <= now) s = e;
     return { url: s[1], status: s[2] };
   };
-  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder,
+  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, bin, txt, asBg,
     Date: { now: () => now },
     setTimeout: (f, ms) => { if (ms >= 5000) return 0; now += ms || 1; fire(); f(); return 0; },
     clearTimeout() {},
@@ -114,6 +160,62 @@ function fakeSession(initial = {}) {
    setInterval（延命）も発火させず intervals に残す。タブ 1 = 利用者のタブ（userUrl = 保存を押したページのまま）・タブ 7 = 背景タブ。
    J = 工程のオブジェクト（makeJob。旧 popup の大域 tab = {id: 1}・contentScriptOk = true に当たる）。記録は J の走行中の 1 件で始める。
    background.js の 2 つは差し替え: hiddenTab の呼び出しは registrations に、api は posts に残す */
+/* chrome.tabs.connect の代役（job.js の portFetch が開く PDF の取得の Port）。getCtx() = 工程の context・ports = 開いた Port の記録。
+   答えの出どころは従来の差し替え点のまま: documentId つき = chrome.tabs.sendMessage(tabId, msg, {documentId}, cb)（文書の有無と送り先の記録は
+   そちら）・それ以外 = その context の sendToTab(msg, tabId)（試験ごとの答え）。答えは {type: "result"} で返し、届かなければ切る（lastError つき）。
+   emit(m) = 試験が進み具合などを送る・drop(文) = タブの側から切れる・disconnected = 工程の側が切った（content.js の取得が止まる）。
+   成功の答え（{ok: true, b64, cached?} = content.js が持つ PDF を base64 で書いた物）は content.js と同じ受け渡しで返す: begin（大きさ）→
+   工程の next ごとに chunk（その base64 を 1 通）→ result（ok・cached）。解けない base64 の大きさは文字数から見積もる（工程の側で解けずに落ちる）。
+   context.holdPorts を真にすると答えを自動では返さない（試験が emit で送る）・context.throwOnPost(m) が真を返した送信は投げる（Port の送信の失敗） */
+const b64Size = b64 => { try { return atob(b64).length; } catch (e) { return Math.max(1, Math.floor(String(b64).length * 3 / 4)); } };
+function fakeConnect(getCtx, ports) {
+  return (tabId, info) => {
+    const onMsg = [], onDisc = [];
+    const queue = []; // 工程の next ごとに送る物
+    const port = { tabId, info: clone(info), posted: [], disconnected: false, dropped: false, hold: !!getCtx().holdPorts,
+      onMessage: { addListener: f => onMsg.push(f) }, onDisconnect: { addListener: f => onDisc.push(f) },
+      disconnect() { port.disconnected = true; },
+      emit(m) { if (!port.disconnected && !port.dropped) for (const f of onMsg.slice()) f(m); },
+      drop(message) {
+        if (port.disconnected || port.dropped) return;
+        port.dropped = true;
+        const rt = getCtx().chrome.runtime;
+        rt.lastError = message ? { message } : undefined;
+        for (const f of onDisc.slice()) f(port);
+        rt.lastError = undefined;
+      },
+      postMessage(m) {
+        const ctx0 = getCtx();
+        if (ctx0.throwOnPost && ctx0.throwOnPost(m)) throw new Error('Attempting to use a disconnected port object');
+        port.posted.push(clone(m));
+        if (port.hold) return; // 試験が答えを手で送る
+        if (m.type === 'next') { if (queue.length) { const x = queue.shift(); Promise.resolve().then(() => port.emit(x)); } return; }
+        const ctx = getCtx();
+        const t = ctx.chrome.tabs;
+        const answer = info && info.documentId
+          ? new Promise(resolve => {
+            if (typeof t.sendMessage !== 'function') return resolve({ lost: 'Could not establish connection. Receiving end does not exist.' });
+            t.sendMessage(tabId, m, { documentId: info.documentId }, r => {
+              const le = ctx.chrome.runtime.lastError;
+              resolve(le ? { lost: le.message } : { r });
+            });
+          })
+          : Promise.resolve().then(() => ctx.sendToTab(m, tabId)).then(r => ({ r }), e => ({ lost: String((e && e.message) || e) }));
+        answer.then(a => {
+          if (a.lost !== undefined) return port.drop(a.lost);
+          const r = clone(a.r || { ok: false, error: 'no response' });
+          if (r.ok && typeof r.b64 === 'string') {
+            queue.push({ type: 'chunk', data: r.b64 }, Object.assign({ type: 'result', ok: true }, r.cached ? { cached: true } : {}));
+            return port.emit({ type: 'begin', size: b64Size(r.b64) });
+          }
+          port.emit(Object.assign({}, r, { type: 'result' }));
+        });
+      },
+    };
+    if (ports) ports.push(port);
+    return port;
+  };
+}
 function worker({ tabUrl = article, session = null } = {}) {
   const removed = [], registrations = [], posts = [], listeners = [], longTimers = [], intervals = [], badges = [], alarms = [], created = [];
   // 応答ヘッダの見張り: webRequest.onHeadersReceived の listener（{f, filter, extra}）・DNR のセッション規則（id → 規則）と呼び出し・tabs.update
@@ -130,17 +232,20 @@ function worker({ tabUrl = article, session = null } = {}) {
         for (const l of wrListeners.slice()) l.f(Object.assign({ tabId: 7, type: 'main_frame', frameId: 0, statusCode: 200, url }, wr));
         continue;
       }
+      // '+url' = URL だけが変わった知らせ（changeInfo に status が無い・タブは読込中のまま）
+      if (status === '+url') { for (const l of listeners.slice()) l(7, { url }, { url, status: 'loading' }); continue; }
       for (const l of listeners.slice()) l(7, { status }, { url, status });
     }
   };
   const state = () => {
     let s = timeline[0];
     for (const e of timeline) if (e[0] <= now && !e[3]) s = e;
-    return { url: s[1], status: s[2] };
+    return { url: s[1], status: s[2] === '+url' ? 'loading' : s[2] };
   };
   const ses = session || fakeSession({ openref_job: { id: 'J1', tabId: 1, tabUrl, startedAt: 0, state: 'running', line: '', cls: '' } });
   const sent = []; // chrome.tabs.sendMessage（documentId で文書に固定した送信）の [tabId, msg.type, options]
-  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, AbortController,
+  const ports = []; // chrome.tabs.connect（PDF の取得の Port）で開いた物
+  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, bin, txt, asBg, AbortController,
     Date: { now: () => now },
     navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36' },
     // 5 秒以上のタイマーは id（longTimers の位置 + 1）を返し、clearTimeout で cleared の印を付ける
@@ -157,6 +262,7 @@ function worker({ tabUrl = article, session = null } = {}) {
         remove: async id => { removed.push(id); order.push('remove:' + id); },
         onUpdated: { addListener: l => listeners.push(l), removeListener: l => listeners.splice(listeners.indexOf(l), 1) },
         onRemoved: { addListener() {}, removeListener() {} },
+        connect: fakeConnect(() => context, ports),
         // 既定 = 文書がある（ページ内 fetch が PDF を返す）。docGone を真にすると文書が無い（lastError）
         sendMessage: (tabId, msg, opts, cb) => {
           if (typeof opts === 'function') { cb = opts; opts = undefined; }
@@ -199,7 +305,7 @@ function worker({ tabUrl = article, session = null } = {}) {
   return {
     context, removed, registrations, posts, listeners, longTimers, intervals, badges, alarms, created, session: ses, userTab,
     wrListeners, dnrCalls, updated, rules, order, wrAdded: () => wrAdded,
-    closedAll: () => closedAll, sent,
+    closedAll: () => closedAll, sent, ports,
     now: () => now,
     advance: ms => { now += ms; },
     pings: () => pings,
@@ -214,9 +320,9 @@ test('HTML relay: the PDF tab moves on, the landing is fetched from the article 
   const h = worker();
   h.timeline([[0, pdf, 'complete'], [1500, landing, 'loading'], [2000, landing, 'complete']]);
   const fetched = [];
-  h.fetcher(async (id, url) => { fetched.push(url); if (url !== landing) throw htmlError(); return { b64: btoa('%PDF-test'), how: 'タブ内' }; });
+  h.fetcher(async (id, url) => { fetched.push(url); if (url !== landing) throw htmlError(); return { bytes: bin('%PDF-test'), how: 'タブ内' }; });
   const result = await nav(h);
-  assert.equal(atob(result.b64), '%PDF-test');
+  assert.equal(txt(result.bytes), '%PDF-test');
   assert.match(result.how, /PDF タブ経由/);
   assert.equal(result.moved, true); // www.sciencedirect.com → pdf.sciencedirectassets.com
   same(fetched, [pdf, landing]);
@@ -232,10 +338,10 @@ test('PMC proof-of-work: the same URL reloads after the cookie is set, then the 
     assert.equal(url, pmcPdf);
     calls++;
     if (h.now() < 2600) throw htmlError('PDF ではない応答（1817 bytes・HTML の可能性）');
-    return { b64: btoa('%PDF-test'), how: 'タブ内' };
+    return { bytes: bin('%PDF-test'), how: 'タブ内' };
   });
   const result = await nav(h, pmcPdf);
-  assert.equal(atob(result.b64), '%PDF-test');
+  assert.equal(txt(result.bytes), '%PDF-test');
   assert.equal(result.moved, false);
   assert.equal(calls, 2); // 中継ページの complete で 1 回・reload 後の complete で 1 回（毎秒は叩かない）
   same(h.removed, [7]);
@@ -272,7 +378,7 @@ test('a non-web page in the PDF tab (error page / about:blank) is not fetched', 
   const h = worker();
   h.timeline([[0, 'chrome-error://chromewebdata/', 'complete'], [1500, landing, 'loading'], [2000, landing, 'complete']]);
   const fetched = [];
-  h.fetcher(async (id, url) => { fetched.push(url); return { b64: btoa('%PDF-test'), how: 'タブ内' }; });
+  h.fetcher(async (id, url) => { fetched.push(url); return { bytes: bin('%PDF-test'), how: 'タブ内' }; });
   await nav(h);
   same(fetched, [landing]);
 });
@@ -283,7 +389,7 @@ test('the PDF tab is fetched only after it finishes loading', async () => {
     assert.ok(h.now() >= 1600);
     assert.equal(id, 1);
     assert.equal(injected, true);
-    return { b64: btoa('%PDF-test'), how: 'タブ内' };
+    return { bytes: bin('%PDF-test'), how: 'タブ内' };
   });
   await nav(h);
 });
@@ -312,7 +418,7 @@ test('background fetch reports a non-PDF response with the html flag', async () 
   let listener;
   const noop = { addListener() {} };
   const ctx = vm.createContext({
-    URL, Uint8Array, TextDecoder, btoa,
+    URL, Uint8Array, TextDecoder, btoa, AbortController, setTimeout, clearTimeout,
     importScripts: (...names) => names.forEach(n => vm.runInContext(code(n), ctx)),
     chrome: {
       runtime: { onMessage: { addListener: f => listener = f }, onConnect: noop, getContexts: async () => [] },
@@ -334,7 +440,7 @@ function articleSave(h, pdfSource, { html = true, sites = true, moved = false } 
     J.page = { pdfUrl: ${JSON.stringify(pdf)}, pdfSource: ${JSON.stringify(pdfSource)} };
     J.allSites = ${sites};
     fetchPdfBytes = async () => ({ bytes: null, error: 'HTML response', html: ${html} });
-    fetchPdfViaNavigation = async () => { navCalls++; return { b64: btoa('%PDF-test'), how: 'PDF タブ経由・タブ内', moved: ${moved} }; };
+    fetchPdfViaNavigation = async () => { navCalls++; return { bytes: bin('%PDF-test'), how: 'PDF タブ経由・タブ内', moved: ${moved} }; };
     api = async (url) => {
       fakeApi(url);
       if (url === '/capture/fetch-oa') return { source: 'pmc-aws' };
@@ -374,7 +480,7 @@ test('DOI mismatch is surfaced and does not fall through to OA', async () => {
     J.page = { pdfUrl: ${JSON.stringify(pdf)}, pdfSource: 'sciencedirect' };
     J.allSites = true;
     fetchPdfBytes = async () => ({ bytes: null, error: 'HTML response', html: true });
-    fetchPdfViaNavigation = async () => ({ b64: btoa('%PDF-test'), how: 'PDF タブ経由', moved: true });
+    fetchPdfViaNavigation = async () => ({ bytes: bin('%PDF-test'), how: 'PDF タブ経由', moved: true });
     api = async (url) => {
       if (!url.startsWith('/capture/attachment?')) throw new Error('unexpected OA route');
       const error = new Error('別論文'); error.status = 409; throw error;
@@ -393,7 +499,7 @@ test('ScienceDirect attachment keeps strict link DOI verification', async () => 
 function contentFetch(url, responses, origin = article) {
   let listener;
   const calls = [];
-  runContent({
+  const ctx = runContent({
     window: {}, URL, location: new URL(origin), Uint8Array, btoa, TextDecoder,
     DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
     chrome: { runtime: { onMessage: { addListener: f => listener = f } } },
@@ -404,17 +510,17 @@ function contentFetch(url, responses, origin = article) {
       return { ok: true, url: u, arrayBuffer: async () => new TextEncoder().encode(r).buffer };
     },
   });
-  return new Promise(resolve => listener({ type: 'openref-fetch-pdf', url }, {}, resolve)).then(result => ({ result, calls }));
+  return askPort(ctx, { type: 'openref-fetch-pdf', url }).then(result => ({ result, calls }));
 }
 test('same-origin PDF is fetched with cookies', async () => {
   const { result, calls } = await contentFetch(pdf, ['%PDF-test']);
   same(calls, ['include']);
-  assert.equal(atob(result.b64), '%PDF-test');
+  assert.equal(txt(result.bytes), '%PDF-test');
 });
 test('cross-origin PDF rejected by CORS for credentials is retried without cookies (signed URL with ACAO *)', async () => {
   const { result, calls } = await contentFetch(landing, [new TypeError('Failed to fetch'), '%PDF-test']);
   same(calls, ['include', 'omit']);
-  assert.equal(atob(result.b64), '%PDF-test');
+  assert.equal(txt(result.bytes), '%PDF-test');
 });
 test('same-origin network failure is not retried without cookies', async () => {
   const { result, calls } = await contentFetch(pdf, [new TypeError('Failed to fetch'), '%PDF-test']);
@@ -425,6 +531,88 @@ test('HTML instead of PDF is reported with the html flag', async () => {
   const { result } = await contentFetch(pdf, ['<html>Preparing to download ...</html>']);
   assert.equal(result.ok, false);
   assert.equal(result.html, true);
+  assert.equal(result.noResponse, false); // 応答を見た
+});
+/* fetch() 自体の reject（応答を 1 つも見ていない）に noResponse の印。文（TypeError）は工程の側で読まない */
+test('a same-origin fetch rejected before any response (CORS on a redirect to a signed URL) is marked noResponse', async () => {
+  const { result, calls } = await contentFetch(pdf, [new TypeError('Failed to fetch')]);
+  same(calls, ['include']);
+  same([result.ok, result.noResponse, result.html, result.httpStatus], [false, true, false, 0]);
+});
+test('a cross-origin fetch rejected with and without cookies is marked noResponse', async () => {
+  const { result, calls } = await contentFetch(landing, [new TypeError('Failed to fetch'), new TypeError('Failed to fetch')]);
+  same(calls, ['include', 'omit']);
+  same([result.ok, result.noResponse], [false, true]);
+});
+test('an HTTP error answer is not marked noResponse', async () => {
+  let listener;
+  const ctx = runContent({
+    window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder,
+    chrome: { runtime: { onMessage: { addListener: f => listener = f } } },
+    fetch: async (u) => ({ ok: false, status: 404, url: u, headers: { get: () => null } }),
+  });
+  const result = await askPort(ctx, { type: 'openref-fetch-pdf', url: pdf });
+  same([result.ok, result.httpStatus, result.noResponse], [false, 404, false]);
+});
+test('a fetch rejected by the abort (the job cut the port) is not marked noResponse, and is not retried', async () => {
+  for (const url of [pdf, landing]) { // 同一オリジン / 別オリジン（Cookie なしの取り直しもしない）
+    const thrown = [];
+    let port;
+    const calls = [];
+    const ctx = runContent({
+      window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder,
+      chrome: { runtime: { onMessage: { addListener() {} } } },
+      fetch: async (u, opts) => {
+        calls.push(opts.credentials);
+        port.cut(); // 工程が Port を切った = content.js が AbortController で止める
+        const e = new Error('The operation was aborted');
+        thrown.push(e);
+        throw e;
+      },
+    });
+    port = openPort(ctx);
+    port.ask({ type: 'openref-fetch-pdf', url });
+    await tick();
+    same(calls, ['include']);
+    assert.equal(thrown[0].noResponse, undefined);
+    same(port.posted.filter(m => m.type === 'result'), []); // 止めた後に答えは返さない
+  }
+});
+test('a reject of the cookie-less retry after an abort is not marked; the 1-hop follow after HTML is not marked either', async () => {
+  // Cookie なしの取り直しの最中に止められた
+  const thrown = [];
+  let port;
+  const ctx = runContent({
+    window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder,
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    fetch: async (u, opts) => {
+      if (opts.credentials === 'omit') port.cut();
+      const e = new TypeError('Failed to fetch');
+      thrown.push(e);
+      throw e;
+    },
+  });
+  port = openPort(ctx);
+  port.ask({ type: 'openref-fetch-pdf', url: landing });
+  await tick();
+  same([thrown.length, thrown[1].noResponse], [2, undefined]);
+  // HTML を受けた後の 1 回の追従（follow）の reject は、応答を見た後 = 印を付けない
+  const refresh = '<html><head><meta http-equiv="refresh" content="0; url=' + pdf + '?hop=1"></head></html>';
+  const followCalls = [];
+  const fctx = runContent({
+    window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder,
+    DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    fetch: async (u) => {
+      followCalls.push(u);
+      if (followCalls.length === 1) return { ok: true, url: u, headers: { get: () => null }, arrayBuffer: async () => new TextEncoder().encode(refresh).buffer };
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  vm.runInContext('OpenRefShared.metaRefreshUrlInDoc = () => ' + JSON.stringify(pdf + '?hop=1') + ';', fctx);
+  const r = await askPort(fctx, { type: 'openref-fetch-pdf', url: pdf, follow: true });
+  same(followCalls, [pdf, pdf + '?hop=1']);
+  same([r.ok, r.noResponse], [false, false]);
 });
 
 test('isho PDF viewer URL supplies DOI even when PDF has no identifiers', () => {
@@ -457,7 +645,8 @@ test('PMC links outside the full-text section are ignored', () => {
 });
 
 /* 背景タブ経路（viaDoiTab）。pages = 着地ページの解析結果の列（1 回の読込ごとに 1 つ・最後を使い続ける）。
-   reload(i) が真の読込では、解析の後に onUpdated で次の読込を起こす（JS の転送・ブラウザ確認の後の転送） */
+   reload(i) が真の読込では、解析の後に onUpdated で次の読込を起こす（JS の転送・ブラウザ確認の後の転送）。
+   landingUrl は関数でもよい（i 回目の読込の着地 URL） */
 function landingHarness(pages, { landingUrl = pmcPage, moves = () => false } = {}) {
   const h = worker();
   let load = 0;
@@ -474,15 +663,15 @@ function landingHarness(pages, { landingUrl = pmcPage, moves = () => false } = {
   vm.runInContext(`
     chrome.scripting = { executeScript: async () => {} };
     let current = 0;
-    waitForTabLoad = async () => { current = nextLoad(); return landingUrl; };
+    waitForTabLoad = async () => { current = nextLoad(); return typeof landingUrl === 'function' ? landingUrl(current) : landingUrl; };
     sendToTab = async (msg) => {
       if (msg.type === 'openref-refresh-url') return { ok: true, url: null };
       const r = pages[Math.min(current, pages.length - 1)];
       afterAnalyze(current);
       return r;
     };
-    fetchPdfViaTabThenBg = async () => ({ b64: btoa('%PDF-test'), how: 'タブ内' });
-    postPdf = async (job, key, b64, how, source) => how + ' [' + source + ']';
+    fetchPdfViaTabThenBg = async () => ({ bytes: bin('%PDF-test'), how: 'タブ内' });
+    postBytes = async (job, key, bytes, how, source) => how + ' [' + source + ']';
   `, h.context);
   return h;
 }
@@ -539,7 +728,7 @@ for (const [name, route, data, moved, posted] of [
   const h = landingHarness([page(data)], { landingUrl: route === 'null' ? article : pmcPage });
   vm.runInContext(`
     fetchPdfViaTabThenBg = async () => { const e = new Error('PDF ではない応答'); e.html = true; throw e; };
-    fetchPdfViaNavigation = async (job, url, ctx, injected) => { navigated.push([url, ctx, injected]); return { b64: btoa('%PDF-test'), how: 'PDF タブ経由・タブ内', moved: ${moved} }; };
+    fetchPdfViaNavigation = async (job, url, ctx, injected) => { navigated.push([url, ctx, injected]); return { bytes: bin('%PDF-test'), how: 'PDF タブ経由・タブ内', moved: ${moved} }; };
   `, h.context);
   const result = await via(h, route === 'null' ? "'10.1016/j.ctarc.2022.100563'" : undefined, route);
   assert.match(result, new RegExp('PDF タブ経由.*\\[' + posted + '\\]'));
@@ -550,7 +739,7 @@ test('a declared PDF failing with HTTP 403 does not open a PDF tab', async () =>
   const h = landingHarness([pmcReal]);
   vm.runInContext(`
     fetchPdfViaTabThenBg = async () => { throw new Error('HTTP 403'); };
-    fetchPdfViaNavigation = async () => { navigated.push('opened'); return { b64: '' }; };
+    fetchPdfViaNavigation = async () => { navigated.push('opened'); return { bytes: new Uint8Array(0) }; };
   `, h.context);
   await assert.rejects(via(h, 'null'), /403/);
   same(h.context.navigated, []);
@@ -661,20 +850,20 @@ const fakeFetch = (urls, body) => async u => {
 function contentFollow(url, body) {
   let listener;
   const urls = [];
-  runContent({
-    window: {}, URL, location: new URL(relayBase), Uint8Array, btoa, TextDecoder,
+  const ctx = runContent({
+    window: {}, URL, location: new URL(relayBase), Uint8Array, btoa, TextDecoder, document: { contentType: 'text/html' },
     DOMParser: class { parseFromString(html) { return fakeDoc(html); } },
     chrome: { runtime: { onMessage: { addListener: f => listener = f } } },
     fetch: fakeFetch(urls, body),
   });
-  return new Promise(resolve => listener({ type: 'openref-fetch-pdf', url, follow: true }, {}, resolve)).then(result => ({ result, urls }));
+  return askPort(ctx, { type: 'openref-fetch-pdf', url, follow: true }).then(result => ({ result, urls }));
 }
 function backgroundFollow(url, body) {
   let listener;
   const urls = [];
   const noop = { addListener() {} };
   const ctx = vm.createContext({
-    URL, Uint8Array, TextDecoder, btoa,
+    URL, Uint8Array, TextDecoder, btoa, AbortController, setTimeout, clearTimeout,
     importScripts: (...names) => names.forEach(n => vm.runInContext(code(n), ctx)),
     chrome: {
       runtime: { onMessage: { addListener: f => listener = f }, onConnect: noop, getContexts: async () => [] },
@@ -792,6 +981,12 @@ const C0 = [
   { name: 'AJR の記事ページ（Atypon）', url: 'https://www.ajronline.org/doi/10.2214/AJR.25.33012',
     meta: [['dc.Title', 'Ultrasound ...'], ['dc.Identifier', '10.2214/AJR.25.33012']], links: ['https://doi.org/10.1148/radiol.2020201234'],
     expect: { doi: '10.2214/AJR.25.33012', pmid: null, pdfSource: 'atypon' } },
+  { name: 'Wiley: JMRI の記事ページ（citation_pdf_url は閲覧用の /doi/pdf/）', url: 'https://onlinelibrary.wiley.com/doi/10.1002/jmri.29000',
+    meta: [['citation_title', 'MR imaging of ...'], ['citation_doi', '10.1002/jmri.29000'], ['citation_pdf_url', 'https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000']],
+    links: ['https://doi.org/10.1148/radiol.2020201234'], expect: { doi: '10.1002/jmri.29000', pmid: null, pdfSource: 'meta' } },
+  { name: 'Thieme: RöFo の抄録ページ（PDF の宣言なし）', url: 'https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-2345-6789',
+    meta: [['citation_title', 'CT of ...'], ['citation_doi', '10.1055/a-2345-6789']], links: [],
+    expect: { doi: '10.1055/a-2345-6789', pmid: null, pdfSource: 'thieme' } },
   { name: 'AJNR の記事ページ（citation_doi・citation_pmid）', url: 'https://www.ajnr.org/content/46/3/512',
     meta: [['citation_title', 'Diffusion ...'], ['citation_doi', '10.3174/ajnr.A8512'], ['citation_pmid', '39876543'],
       ['citation_pdf_url', 'https://www.ajnr.org/content/ajnr/46/3/512.full.pdf']],
@@ -941,6 +1136,57 @@ test('baseline summary', async () => {
   const gaps = C0.filter(f => f.gap);
   assert.equal(ok + gaps.length, C0.length);
   console.log(`capture baseline: 正しく識別 ${ok} / ${C0.length}（既知の欠け ${gaps.length}: ${gaps.map(f => f.name).join('・')}）`);
+});
+
+/* ===== Wiley・Thieme の PDF の所在（content.js の analyze → pdfbytes.js の規則）===== */
+function analyzePublisher(f, proxy) {
+  let listener;
+  runContent({ URL, window: {}, location: new URL(f.url), document: fixtureDoc(f),
+    chrome: { runtime: { onMessage: { addListener: l => listener = l } } } });
+  let res;
+  listener({ type: 'openref-analyze', proxy }, {}, x => res = x);
+  assert.equal(res.ok, true, res.error);
+  return { pdfUrl: res.data.pdfUrl, pdfSource: res.data.pdfSource };
+}
+const wileyArt = 'https://onlinelibrary.wiley.com/doi/10.1002/jmri.29000';
+const ezTpl = 'https://login.ezproxy.example.ac.jp/login?url=';
+const thAbs = 'https://www.thieme-connect.com/products/ejournals/abstract/10.1055/a-1111-2222';
+const thPdfEn = 'https://www.thieme-connect.com/products/ejournals/pdf/10.1055/a-1111-2222.pdf?articleLanguage=en';
+for (const [name, f, expect, proxy] of [
+  ['Wiley: the declared /doi/pdf/ becomes /doi/pdfdirect/', { url: wileyArt, meta: [['citation_pdf_url', 'https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000']] },
+    { pdfUrl: 'https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000', pdfSource: 'meta' }],
+  ['Wiley: without a declaration, the Atypon path is built as /doi/pdfdirect/', { url: wileyArt },
+    { pdfUrl: 'https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000?download=true', pdfSource: 'atypon' }],
+  ['Wiley: the reader page (/doi/epdf/) gives /doi/pdfdirect/', { url: 'https://onlinelibrary.wiley.com/doi/epdf/10.1002/jmri.29000' },
+    { pdfUrl: 'https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000?download=true', pdfSource: 'atypon' }],
+  ['Wiley behind the proxy keeps the proxied host', { url: 'https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/10.1002/jmri.29000',
+    meta: [['citation_pdf_url', 'https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/pdf/10.1002/jmri.29000']] },
+    { pdfUrl: 'https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/pdfdirect/10.1002/jmri.29000', pdfSource: 'meta' }, ezTpl],
+  ['Wiley: a PDF link picked from a list page is not rewritten (not declared)', { url: 'https://onlinelibrary.wiley.com/toc/15222586/2025/61/1',
+    links: ['https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000'] },
+    { pdfUrl: 'https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000', pdfSource: 'link' }],
+  ['Wiley: a tab that is itself the PDF stays itself (self is not rewritten)', { url: 'https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000', contentType: 'application/pdf' },
+    { pdfUrl: 'https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000', pdfSource: 'self' }],
+  ['another Atypon site keeps /doi/pdf/', { url: 'https://pubs.rsna.org/doi/10.1148/radiol.251234' },
+    { pdfUrl: 'https://pubs.rsna.org/doi/pdf/10.1148/radiol.251234?download=true', pdfSource: 'atypon' }],
+  ['Thieme: the abstract page gives /products/ejournals/pdf/<DOI>.pdf', { url: 'https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-2345-6789' },
+    { pdfUrl: 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf', pdfSource: 'thieme' }],
+  // doi.org → http の DOI の入口 → 論文ページ（thieme-connect.com）。開ける PDF は ?articleLanguage=en 付きのリンク
+  ['Thieme: the DOI entry page (on its way to the article) gives no PDF', { url: 'http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222' },
+    { pdfUrl: null, pdfSource: null }],
+  ['Thieme: a PDF link on the DOI entry page is only a picked link (not declared)', { url: 'http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222', links: [thPdfEn] },
+    { pdfUrl: thPdfEn, pdfSource: 'link' }],
+  ['Thieme: the article page uses its own PDF link as is (with the language)', { url: thAbs,
+    links: ['https://www.thieme-connect.com/products/ejournals/pdf/10.1055/s-0044-100001.pdf', thPdfEn] },
+    { pdfUrl: thPdfEn, pdfSource: 'thieme' }],
+  ['Thieme: a declaration on the page wins over the rule', { url: 'https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-2345-6789',
+    meta: [['citation_pdf_url', 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf?x=1']] },
+    { pdfUrl: 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf?x=1', pdfSource: 'meta' }],
+  // EZproxy のホスト名方式は本物の "-" を "--" にする（thieme-connect → thieme--connect）
+  ['Thieme behind the proxy keeps the proxied host', { url: 'https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789' },
+    { pdfUrl: 'https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf', pdfSource: 'thieme' }, ezTpl],
+]) test('publisher rule: ' + name, () => {
+  same(analyzePublisher(f, proxy || undefined), expect);
 });
 
 /* ===== citation_pdf_url の相対 URL はページを基準に絶対 URL へ。http(s) でない値は宣言として採らない ===== */
@@ -1098,8 +1344,11 @@ function swEnv({ allSites = true, routes = {}, landingUrl, fetchFn = null } = {}
   const calls = [], fetched = [], created = [], badges = [];
   const session = fakeSession();
   const userTabs = {}; // tab id → URL（popup が開いたタブ）
+  const ports = []; // chrome.tabs.connect（PDF の取得の Port）で開いた物
+  let sw = null;
   const shared = {
     tabs: {
+      connect: fakeConnect(() => sw, ports),
       query: async () => [{ id: 1, url: userTabs[1], title: '42_5.pdf' }],
       create: async (o) => { created.push(JSON.parse(JSON.stringify(o))); return { id: 7 }; },
       get: async (id) => (id in userTabs ? { id, status: 'complete', url: userTabs[id] } : { status: 'complete', url: landingUrl }),
@@ -1126,7 +1375,7 @@ function swEnv({ allSites = true, routes = {}, landingUrl, fetchFn = null } = {}
   };
   let swNow = 0, onMessage = null, alarmListener = null; // alarmListener = background.js の onAlarm（確認の窓の試験が期限を手で起こす）
   const swLong = [], swIntervals = [];
-  const sw = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, TextEncoder,
+  sw = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, bin, txt, asBg, TextEncoder, AbortController,
     Date: { now: () => swNow },
     setTimeout: (f, ms) => { if (ms < 5000) { swNow += ms || 1; f(); } else swLong.push({ ms, f }); return 0; },
     clearTimeout() {},
@@ -1142,7 +1391,7 @@ function swEnv({ allSites = true, routes = {}, landingUrl, fetchFn = null } = {}
   });
   vm.runInContext(code('background.js'), sw);
   sw.fakeApi = fakeApi;
-  vm.runInContext(`api = fakeApi; bgFetchPdf = async () => ({ ok: true, b64: btoa('%PDF-test') });
+  vm.runInContext(`api = fakeApi; bgFetchPdf = async () => ({ ok: true, bytes: bin('%PDF-test') });
     var lastRun = null; const realRunSave = runSave; runSave = (job) => (lastRun = realRunSave(job));`, sw);
   /* popup からのメッセージ（実物と同じく値は写して渡す・送り手は拡張のページ） */
   const env = {};
@@ -1157,7 +1406,7 @@ function swEnv({ allSites = true, routes = {}, landingUrl, fetchFn = null } = {}
     for (let p = sw.lastRun; p; p = sw.lastRun === p ? null : sw.lastRun) await p;
     await new Promise((r) => setImmediate(r));
   };
-  return Object.assign(env, { calls, fetched, created, badges, session, userTabs, shared, sw, deliver, settle, swLong, swIntervals,
+  return Object.assign(env, { calls, fetched, created, badges, session, userTabs, shared, sw, deliver, settle, swLong, swIntervals, ports,
     alarm: (name) => alarmListener({ name }),
     record: () => clone(session.store.openref_job), fakeApi });
 }
@@ -1174,12 +1423,14 @@ function popupApp(tabUrl, pages, { longTimers = null, allSites = true, declined 
   // append = 状態行に文と要素を足す（結果の 1 行目の印の要素）。作った要素は doc.made に残す（class と文を試験が見る）
   const el = id => els[id] || (els[id] = { id, textContent: '', innerHTML: '', className: '', value: '', disabled: true, style: {}, handlers: {},
     addEventListener(type, f) { this.handlers[type] = f; }, appendChild() {}, focus() { doc.activeElement = this; },
-    append(...xs) { for (const x of xs) this.textContent += typeof x === 'string' ? x : x.textContent; } });
+    append(...xs) { for (const x of xs) this.textContent += typeof x === 'string' ? x : x.textContent; },
+    replaceChildren(...xs) { this.children = xs; this.textContent = xs.map(x => (typeof x === 'string' ? x : x.textContent)).join(''); } });
   doc.getElementById = el;
   doc.made = [];
   doc.createElement = tag => { const e = { tag, className: '', textContent: '' }; doc.made.push(e); return e; };
+  doc.createTextNode = t => ({ text: true, textContent: String(t) });
   let now = 0;
-  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder,
+  const context = vm.createContext({ URL, URLSearchParams, Uint8Array, atob, btoa, TextDecoder, bin, txt, asBg,
     Date: { now: () => now },
     // 5 秒以上のタイマー（withTimeout の打ち切り）は longTimers を渡したときだけ、ms を残して次の microtask で発火する
     setTimeout: (f, ms) => { if (ms < 5000) { now += ms || 1; f(); } else if (longTimers) { longTimers.push(ms); Promise.resolve().then(f); } return 0; },
@@ -1211,7 +1462,7 @@ async function openAndSave(tabUrl, pages, opts) {
   await Promise.race([vm.runInContext('init()', app.context),
     new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('init が終わらない（記事ページの取得に上限が無い）')), 2000); })]);
   clearTimeout(timer);
-  app.opened = { title: app.els.title.textContent, ids: app.els.ids.innerHTML, status: app.els.status.textContent };
+  app.opened = { title: app.els.title.textContent, ids: app.els.ids.textContent, status: app.els.status.textContent };
   assert.equal(app.els.save.disabled, false);
   await app.els.save.handlers.click();
   return app;
@@ -1264,7 +1515,7 @@ const inPopup = (expr) => vm.runInContext(expr, popup().context);
 const inJob = (expr) => vm.runInContext(expr, worker().context);
 const NEXT = inJob('NEXT_STEP');
 /* 結果の 1 行目の「PDF ✗（理由）」の理由（分類の短い言い方）。job.js から読まずに書く = 文を固定する */
-const WHY = { mismatch: '別の論文だった', login: 'ログインが要る', challenge: '確認ページのまま', stuck: '途中のページで止まった', no_pdf: 'PDF が見つからない', timeout: '時間切れ' };
+const WHY = { mismatch: '別の論文だった', login: 'ログインが要る', challenge: '確認ページのまま', stuck: '途中のページで止まった', no_pdf: 'PDF が見つからない', timeout: '時間切れ', too_large: '大きすぎる' };
 for (const [url, want] of [
   ['https://idp.uni.example.ac.jp/idp/profile/SAML2/Redirect/SSO', true], // ホストの段 idp
   ['https://login.openathens.net/saml/2', true],
@@ -1293,6 +1544,12 @@ for (const [name, res, want] of [
   ['HTML that ended on a login page', { ok: false, html: true, url: 'https://www.example.org/Shibboleth.sso/Login' }, 'login'],
   ['HTML on the article host', { ok: false, html: true, url: pdf }, null],
   ['an old response without the new fields', { ok: false, error: 'x', html: true }, null],
+  ['HTTP 403 with the challenge mark', { ok: false, httpStatus: 403, url: pdf, challenge: true }, 'challenge'],
+  ['HTML with the challenge mark', { ok: false, html: true, url: pdf, challenge: true }, 'challenge'],
+  ['the challenge mark on a login page (login first, as in classifyFailure)', { ok: false, html: true, url: 'https://idp.example.edu/idp/x', challenge: true }, 'login'],
+  ['HTTP 401 with the challenge mark', { ok: false, httpStatus: 401, url: pdf, challenge: true }, 'login'],
+  ['too large (beats a login URL, HTTP 401 and the challenge mark)', { ok: false, tooLarge: true, html: true, httpStatus: 401, url: 'https://idp.example.edu/idp/x', challenge: true }, 'too_large'],
+  ['too large alone', { ok: false, error: 'Error: PDF が大きすぎます（250 MB・上限 200 MB）', tooLarge: true, url: pdf }, 'too_large'],
 ]) test(`fetch failure kind: ${name}`, () => {
   assert.equal(vm.runInContext(`fetchKind(J, ${JSON.stringify(res)})`, worker().context), want);
 });
@@ -1330,6 +1587,10 @@ for (const [name, k, want] of [
   ['no_pdf while the page had a PDF', { page: null, server: 'no_pdf', doiTab: 'no_pdf' }, null],
   ['a 403 everywhere', { page: null, server: null, doiTab: null }, null],
   ['nothing', {}, null],
+  ['too_large', { page: 'too_large', server: 'no_pdf' }, 'too_large'],
+  ['mismatch beats too_large', { page: 'too_large', doiTab: 'mismatch' }, 'mismatch'],
+  ['too_large beats login, challenge and timeout', { page: 'login', pmc: 'challenge', server: 'timeout', doiTab: 'too_large' }, 'too_large'],
+  ['too_large beats stuck', { page: 'too_large', pmc: 'stuck' }, 'too_large'],
 ]) test(`failure class: ${name}`, () => {
   assert.equal(vm.runInContext(`classifyFailure(${JSON.stringify(k)})`, worker().context), want);
 });
@@ -1360,8 +1621,324 @@ test('DOI page route marks its failures: no declaration → no_pdf, login landin
   assert.equal((await via(stuck, 'null').then(() => null, e => e)).kind, 'challenge');
   const pmcLogin = landingHarness([blank], { landingUrl: 'https://login.openathens.net/saml/2' }); // PMC 本文がログイン画面に着いた
   assert.equal((await via(pmcLogin, 'null').then(() => null, e => e)).kind, 'login');
+  // 中継ページが待っても動かない = stuck（確認の窓で開ける）・転送が続いて着かない = 分類しない
   const relay = landingHarness([blank], { landingUrl: 'https://www.example-journal.org/article/123' });
-  assert.equal((await via(relay, "'10.1234/ej.2025.123'", 'null').then(() => null, e => e)).kind, null); // 中継ページのまま = 分類しない
+  assert.equal((await via(relay, "'10.1234/ej.2025.123'", 'null').then(() => null, e => e)).kind, 'stuck');
+  const moving = landingHarness([blank], { landingUrl: 'https://www.example-journal.org/article/123', moves: () => true });
+  const e3 = await via(moving, "'10.1234/ej.2025.123'", 'null').then(() => null, e => e);
+  assert.match(e3.message, /中継ページのまま/);
+  assert.equal(e3.kind, null);
+  assert.equal(moving.context.nextLoad(), 4); // 4 回の読込を見てから諦めた
+  // Elsevier の確認ページの URL のまま = challenge
+  const check = landingHarness([blank], { landingUrl: 'https://www.ejradiology.com/craft/capi/cfts/init?x=1' });
+  assert.equal((await via(check, "'10.1016/j.ejrad.2025.112345'", 'null').then(() => null, e => e)).kind, 'challenge');
+});
+/* DOI → http の Thieme の DOI の入口（識別子は読める・PDF の宣言なし）→ 論文ページ（.com）の PDF のリンク */
+const thEntry = 'http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222';
+function thiemeTab(moves, entry = { pdfUrl: thPdfEn, pdfSource: 'link' }) {
+  const h = landingHarness([page(Object.assign({ doi: '10.1055/a-1111-2222' }, entry)), page({ doi: '10.1055/a-1111-2222', pdfUrl: thPdfEn, pdfSource: 'thieme' })],
+    { landingUrl: i => (i === 0 ? thEntry : thAbs), moves });
+  h.context.fetchedUrls = [];
+  vm.runInContext(`const f0 = fetchPdfViaTabThenBg; fetchPdfViaTabThenBg = async (job, id, u, inj) => { fetchedUrls.push(u); return f0(job, id, u, inj); };`, h.context);
+  return h;
+}
+test('Thieme: the DOI entry page is waited through, and the article page\'s own PDF link is fetched', async () => {
+  const h = thiemeTab(i => i === 0);
+  const result = await via(h, "'10.1055/a-1111-2222'", 'null');
+  assert.match(result, /^DOI ページ経由・タブ内 fetch・www\.thieme-connect\.com \[thieme\]$/);
+  same(clone(h.context.fetchedUrls), [thPdfEn]); // 入口のページでは取りに行かない
+});
+test('Thieme: a DOI entry page that never moves on ends as stuck without fetching', async () => {
+  const h = thiemeTab(() => false);
+  const e = await via(h, "'10.1055/a-1111-2222'", 'null').then(() => null, x => x);
+  assert.match(e.message, /www\.thieme-connect\.de.*中継ページのまま/);
+  assert.equal(e.kind, 'stuck');
+  same(clone(h.context.fetchedUrls), []);
+});
+test('Thieme: behind the proxy, the proxied DOI entry page is also waited through', async () => {
+  const px = u => u.replace('www.thieme-connect.de', 'www-thieme--connect-de.ezproxy.example.ac.jp').replace('www.thieme-connect.com', 'www-thieme--connect-com.ezproxy.example.ac.jp');
+  const h = landingHarness([page({ doi: '10.1055/a-1111-2222' }), page({ doi: '10.1055/a-1111-2222', pdfUrl: px(thPdfEn), pdfSource: 'thieme' })],
+    { landingUrl: i => (i === 0 ? px(thEntry) : px(thAbs)), moves: i => i === 0 });
+  h.context.fetchedUrls = [];
+  vm.runInContext(`J.proxyTemplate = ${JSON.stringify(ezTpl)}; const f0 = fetchPdfViaTabThenBg; fetchPdfViaTabThenBg = async (job, id, u, inj) => { fetchedUrls.push(u); return f0(job, id, u, inj); };`, h.context);
+  await via(h, "'10.1055/a-1111-2222'", 'null');
+  same(clone(h.context.fetchedUrls), [px(thPdfEn)]);
+});
+test('Thieme: a DOI entry page that itself declares the PDF (citation_pdf_url) is not waited through', async () => {
+  const declared = 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-1111-2222.pdf';
+  const h = thiemeTab(() => false, { pdfUrl: declared, pdfSource: 'meta' });
+  assert.match(await via(h, "'10.1055/a-1111-2222'", 'null'), /www\.thieme-connect\.de \[meta\]$/);
+  same(clone(h.context.fetchedUrls), [declared]);
+});
+
+/* ===== Wiley・Thieme・Elsevier の規則（pdfbytes.js）= ezTpl（前置き）は上の publisher rule の節 ===== */
+for (const [u, proxy, want] of [
+  ['https://onlinelibrary.wiley.com/doi/pdf/10.1002/jmri.29000', null, 'https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000'],
+  ['https://onlinelibrary.wiley.com/doi/epdf/10.1002/jmri.29000', null, 'https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000'],
+  ['https://aapm.onlinelibrary.wiley.com/doi/pdf/10.1002/mp.17000?download=true', null, 'https://aapm.onlinelibrary.wiley.com/doi/pdfdirect/10.1002/mp.17000?download=true'],
+  ['https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/pdf/10.1002/jmri.29000', ezTpl, 'https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/pdfdirect/10.1002/jmri.29000'],
+  ['https://onlinelibrary-wiley-com.ezproxy.example.ac.jp/doi/pdf/10.1002/jmri.29000', null, null], // 前置きの設定が無ければ戻さない
+  ['https://onlinelibrary.wiley.com/doi/full/10.1002/jmri.29000', null, null],
+  ['https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/jmri.29000', null, null],
+  ['https://onlinelibrary.wiley.com/doi/pdf/notadoi', null, null],
+  ['https://pubs.rsna.org/doi/pdf/10.1148/radiol.251234', null, null],
+  ['https://evilonlinelibrary.wiley.com/doi/pdf/10.1002/x', null, null],
+  ['https://onlinelibrary.wiley.com.evil.example/doi/pdf/10.1002/x', null, null],
+  ['not a url', null, null],
+]) test(`wileyPdfUrl(${u}${proxy ? ' · proxy' : ''}) → ${want}`, () => {
+  assert.equal(shared().wileyPdfUrl(u, proxy), want);
+});
+for (const [u, proxy, want, links = []] of [
+  ['https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-2345-6789', null, 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf'],
+  ['https://www.thieme-connect.com/products/ejournals/html/10.1055/s-0043-123456/', null, 'https://www.thieme-connect.com/products/ejournals/pdf/10.1055/s-0043-123456.pdf'],
+  // ページ上のこの論文の PDF のリンクは言語の指定も含めてそのまま（先頭の 1 つ）
+  [thAbs, null, thPdfEn, ['https://www.thieme-connect.com/products/ejournals/issue/10.1055/s-00000000', thPdfEn, thPdfEn.replace('=en', '=de')]],
+  [thAbs, null, thPdfEn.replace('a-1111-2222', 'A-1111-2222'), [thPdfEn.replace('a-1111-2222', 'A-1111-2222')]], // DOI の大小は問わない
+  [thAbs, null, thAbs.replace('abstract', 'pdf') + '.pdf'], // リンクが無い = 組む
+  // 別の論文・Thieme でないホスト・http(s) でないリンクは使わない（組む）
+  [thAbs, null, thAbs.replace('abstract', 'pdf') + '.pdf', ['https://www.thieme-connect.com/products/ejournals/pdf/10.1055/a-9999-0000.pdf?articleLanguage=en',
+    'https://evil.example/products/ejournals/pdf/10.1055/a-1111-2222.pdf', 'javascript:void(0)//products/ejournals/pdf/10.1055/a-1111-2222.pdf',
+    'ftp://www.thieme-connect.com/products/ejournals/pdf/10.1055/a-1111-2222.pdf']],
+  // http で着いたページは https で組む（プロキシの中は前置きのオリジンのまま）
+  ['http://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-1111-2222', null, 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-1111-2222.pdf'],
+  ['https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789', ezTpl, 'https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf'],
+  ['https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789', ezTpl,
+    'https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf?articleLanguage=en',
+    ['https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf?articleLanguage=en']],
+  // プロキシの中のページは、プロキシの外のリンクを使わない（session を外れる）= 組む。プロキシの中のリンクがあればそれ
+  ['https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789', ezTpl,
+    'https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf',
+    ['https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf?articleLanguage=en']],
+  ['https://www-thieme--connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789', ezTpl,
+    'https://www-thieme--connect-com.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf?articleLanguage=en',
+    ['https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf', 'https://www-thieme--connect-com.ezproxy.example.ac.jp/products/ejournals/pdf/10.1055/a-2345-6789.pdf?articleLanguage=en']],
+  // ページと同じホストのリンクが先。無ければ別の Thieme のホストのリンク（.de のページから .com の PDF）
+  [thAbs, null, thPdfEn, [thPdfEn.replace('thieme-connect.com', 'thieme-connect.de'), thPdfEn]],
+  [thAbs.replace('thieme-connect.com', 'thieme-connect.de'), null, thPdfEn, [thPdfEn]],
+  ['https://www-thieme-connect-de.ezproxy.example.ac.jp/products/ejournals/abstract/10.1055/a-2345-6789', ezTpl, null], // "-" 1 つ = thieme.connect.de（別のホスト）
+  // DOI の入口（転送の途中）では組まない = isThiemeEntryUrl
+  ['https://www.thieme-connect.de/DOI/DOI?10.1055/s-0043-123456', null, null],
+  ['http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222', null, null, [thPdfEn]],
+  ['https://www.thieme-connect.de/products/ejournals/issue/10.1055/s-00000000', null, null],
+  ['https://www.thieme-connect.de/products/ejournals/abstract/10.1055/s%20x', null, null], // 空白を含む DOI は採らない
+  ['https://www.thieme.de/products/ejournals/abstract/10.1055/a-2345-6789', null, null],
+  ['https://www.thieme-connect.de.evil.example/products/ejournals/abstract/10.1055/a-1', null, null],
+]) test(`thiemePdfUrl(${u}${proxy ? ' · proxy' : ''}${links.length ? ' · ' + links.length + ' links' : ''}) → ${want}`, () => {
+  assert.equal(shared().thiemePdfUrl(u, proxy, links), want);
+});
+test('thiemePdfUrl reads the links only on a Thieme article page (the list is given as a function)', () => {
+  let asked = 0;
+  const links = () => { asked++; return [thPdfEn]; };
+  assert.equal(shared().thiemePdfUrl('https://www.example.org/products/ejournals/abstract/10.1055/a-1111-2222', null, links), null);
+  assert.equal(shared().thiemePdfUrl('http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222', null, links), null);
+  assert.equal(asked, 0);
+  assert.equal(shared().thiemePdfUrl(thAbs, null, links), thPdfEn);
+  assert.equal(asked, 1);
+});
+for (const [u, proxy, want] of [
+  ['http://www.thieme-connect.de/DOI/DOI?10.1055/a-1111-2222', null, true],
+  ['https://www.thieme-connect.com/DOI/DOI?10.1055/a-1111-2222', null, true],
+  ['https://www-thieme--connect-de.ezproxy.example.ac.jp/DOI/DOI?10.1055/a-1', ezTpl, true],
+  ['https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-1111-2222', null, false],
+  ['https://www.example.org/DOI/DOI?10.1055/a-1111-2222', null, false],
+  ['not a url', null, false],
+]) test(`isThiemeEntryUrl(${u}${proxy ? ' · proxy' : ''}) → ${want}`, () => {
+  assert.equal(shared().isThiemeEntryUrl(u, proxy), want);
+});
+for (const [u, want] of [
+  ['http://www.ejradiology.com/retrieve/pii/S0720048X25001234', 'S0720048X25001234'],
+  ['https://linkinghub.elsevier.com/retrieve/pii/S0720048X25001234', 'S0720048X25001234'],
+  ['https://www.ejradiology.com/article/S0720-048X(25)00123-4/fulltext', 'S0720048X25001234'],
+  ['https://www.ejradiology.com/article/S0720-048X%2825%2900123-4/fulltext', 'S0720048X25001234'],
+  ['https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(20)30183-5/fulltext', 'S0140673620301835'],
+  ['https://www.ejradiology.com/action/showPdf?pii=S0720-048X(25)00123-4', 'S0720048X25001234'],
+  ['https://www.sciencedirect.com/science/article/pii/s0720048x2500123x', 'S0720048X2500123X'],
+  ['https://pdf.sciencedirectassets.com/271089/1-s2.0-S0720048X25001234/main.pdf', 'S0720048X25001234'],
+  ['https://www.ejradiology.com/article/123/fulltext', null],
+  ['https://www.ejradiology.com/retrieve/pii/S0720048X2500123', null], // 1 字足りない
+  ['https://www.ejradiology.com/retrieve/pii/S0720048X25001234X', null], // 1 字多い
+  ['https://login.ezproxy.example.ac.jp/login?url=https://www.ejradiology.com/retrieve/pii/S0720048X25001234', null], // クエリの中の URL は見ない
+  ['https://www.ejradiology.com/article/S0720-048X%2825%2900123-4%/fulltext', null], // 壊れた %
+  ['not a url', null],
+]) test(`elsevierPii(${u}) → ${want}`, () => {
+  assert.equal(shared().elsevierPii(u), want);
+});
+for (const [u, want] of [
+  ['https://www.sciencedirect.com/craft/capi/cfts/init?x=1', true],
+  ['https://www.ejradiology.com/craft/capi/cfts/init/', true],
+  ['https://pdf.sciencedirectassets.com/271089/crasolve?token=1', true],
+  ['https://www.example.org/login?next=/craft/capi/cfts/init', false],
+  ['https://www.example.org/craft/capi/cfts/initial', false],
+  ['https://www.sciencedirect.com/science/article/pii/S0720048X25001234', false],
+  ['not a url', false],
+]) test(`isChallengeUrl(${u}) → ${want}`, () => {
+  assert.equal(shared().isChallengeUrl(u), want);
+});
+test('a Thieme PDF built from the page URL is declared, but is not ingested on a page without identifiers', () => {
+  const S = shared();
+  const p = { pdfUrl: 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-1.pdf', pdfSource: 'thieme' };
+  assert.equal(S.declaredPdf(p), true);
+  assert.equal(S.shouldIngestPdf(Object.assign({ url: 'https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-1' }, p), true), false);
+});
+test('fetch failure kind: a fetch that ended on the Elsevier check page → challenge', () => {
+  assert.equal(vm.runInContext(`fetchKind(J, ${JSON.stringify({ ok: false, html: true, url: 'https://www.sciencedirect.com/craft/capi/cfts/init?x=1' })})`, worker().context), 'challenge');
+});
+test('a PDF tab that stays on the Elsevier check page is challenge, not stuck', async () => {
+  const h = worker();
+  h.timeline([[0, 'https://pdf.sciencedirectassets.com/271089/crasolve?token=1', 'complete']]);
+  h.fetcher(async () => { throw htmlError(); });
+  assert.equal((await nav(h).then(() => null, e => e)).kind, 'challenge');
+});
+
+/* ===== Elsevier: DOI ページ経由が雑誌サイトで止まったら ScienceDirect を開き直す（viaDoiPage）===== */
+const ejrDoi = '10.1016/j.ejrad.2025.112345';
+const ejrRetrieve = 'http://www.ejradiology.com/retrieve/pii/S0720048X25001234';
+const ejrSd = 'https://www.sciencedirect.com/science/article/pii/S0720048X25001234';
+test('Elsevier: a journal site that stays on a relay page → the same background route reopens ScienceDirect and attaches', async () => {
+  const h = landingHarness([blank, page({ doi: ejrDoi, pdfUrl: ejrSd + '/pdfft?md5=x&pid=1-s2.0-S0720048X25001234-main.pdf', pdfSource: 'sciencedirect' })],
+    { landingUrl: i => (i === 0 ? ejrRetrieve : ejrSd) });
+  h.timeline([[0, ejrRetrieve, 'complete']]);
+  const result = await vm.runInContext(`viaDoiPage(J, 'KEY', ${JSON.stringify(ejrDoi)})`, h.context);
+  assert.match(result, /^ScienceDirect 経由・タブ内 fetch・www\.sciencedirect\.com \[sciencedirect\]$/);
+  assert.ok(h.created.concat(h.updated.map(x => x[1])).includes(ejrSd), 'opened ' + JSON.stringify([h.created, h.updated]));
+  same(h.removed, [7, 7]); // 2 つの背景タブとも閉じた
+});
+test('Elsevier: a journal page that never finishes loading still gives its PII (the tab URL is read before closing)', async () => {
+  const h = landingHarness([page({ doi: ejrDoi, pdfUrl: ejrSd + '/pdfft?md5=x&pid=1-s2.0-S0720048X25001234-main.pdf', pdfSource: 'sciencedirect' })],
+    { landingUrl: i => { if (i === 0) throw Object.assign(new Error('読み込みが終わりません'), { kind: 'timeout' }); return ejrSd; } });
+  h.timeline([[0, ejrRetrieve, 'loading']]);
+  const result = await vm.runInContext(`viaDoiPage(J, 'KEY', ${JSON.stringify(ejrDoi)})`, h.context);
+  assert.match(result, /^ScienceDirect 経由/);
+  same(h.removed, [7, 7]);
+});
+test('Elsevier: both background routes fail → one line with both reasons and the heavier kind', async () => {
+  const h = landingHarness([blank, page({ doi: ejrDoi })], { landingUrl: i => (i === 0 ? ejrRetrieve : ejrSd) });
+  h.timeline([[0, ejrRetrieve, 'complete']]);
+  const e = await vm.runInContext(`viaDoiPage(J, 'KEY', ${JSON.stringify(ejrDoi)})`, h.context).then(() => null, x => x);
+  assert.match(e.message, /着地ページ（www\.ejradiology\.com）に PDF の宣言.*（中継ページのまま） \/ ScienceDirect 経由: 着地ページ（www\.sciencedirect\.com）に PDF の宣言/);
+  assert.equal(e.kind, 'stuck'); // 雑誌サイトの stuck が ScienceDirect の no_pdf より重い
+});
+/* viaDoiTab を差し替えて、開き直す条件だけを見る。visited = 1 回目の背景タブが着いた URL・err = 1 回目の失敗 */
+async function elsevierRetry({ doi = ejrDoi, visited = [ejrRetrieve], err = Object.assign(new Error('着地ページで止まった'), { kind: 'stuck' }), second = null, proxy = null, cancel = false } = {}) {
+  const h = worker();
+  h.context.calls = [];
+  h.context.firstVisited = visited;
+  h.context.firstErr = err;
+  h.context.secondAnswer = second;
+  vm.runInContext(`
+    J.proxyTemplate = ${JSON.stringify(proxy)};
+    viaDoiTab = async (job, key, d, pmc, opts) => {
+      calls.push(opts.startUrl || null);
+      if (!opts.startUrl) { opts.visited.push(...firstVisited); ${cancel ? 'job.cancelled = true;' : ''} throw firstErr; }
+      if (secondAnswer) throw secondAnswer; // vm の外の Error は instanceof Error にならない
+      return 'PDF 添付 ✓（ScienceDirect 経由・x）';
+    };`, h.context);
+  const out = await vm.runInContext(`viaDoiPage(J, 'KEY', ${JSON.stringify(doi)})`, h.context).then(r => ({ r }), e => ({ e }));
+  return Object.assign(out, { calls: clone(h.context.calls) });
+}
+test('Elsevier retry: opens the ScienceDirect article page of the PII seen on the journal site and says so', async () => {
+  const { r, calls } = await elsevierRetry();
+  assert.match(r, /ScienceDirect 経由/);
+  same(calls, [null, ejrSd]);
+});
+test('Elsevier retry: behind a proxy, the PII is read from the proxied host and ScienceDirect is opened through the proxy', async () => {
+  const { calls } = await elsevierRetry({ proxy: ezTpl, visited: ['https://www-ejradiology-com.ezproxy.example.ac.jp/article/S0720-048X(25)00123-4/fulltext'] });
+  same(calls, [null, ezTpl + ejrSd]); // EZproxy の login?url= はそのまま後ろに付ける（pdfbytes.js の proxied）
+});
+for (const [name, opts] of [
+  ['a DOI that is not Elsevier\'s (even with a PII-shaped URL)', { doi: '10.1234/ej.2025.123' }],
+  ['the DOI route already reached ScienceDirect', { visited: ['https://linkinghub.elsevier.com/retrieve/pii/S0720048X25001234', ejrSd] }],
+  ['the DOI route reached ScienceDirect through the proxy', { proxy: ezTpl, visited: ['https://www-sciencedirect-com.ezproxy.example.ac.jp/science/article/pii/S0720048X25001234'] }],
+  ['no PII in any URL', { visited: ['https://www.ejradiology.com/', 'https://www.ejradiology.com/article/123/fulltext'] }],
+  ['the PDF was refused (another article)', { err: Object.assign(new Error('別の論文の PDF です'), { status: 409 }) }],
+  ['the failure is already marked as another article (kind mismatch)', { err: Object.assign(new Error('別の論文の PDF です'), { kind: 'mismatch' }) }],
+  ['the PDF could not be verified (422 unverified)', { err: Object.assign(new Error('照合できません'), { status: 422, body: { status: 'unverified' } }) }],
+  ['connectd timed out', { err: Object.assign(new Error('connectd が応答しません'), { connectdTimeout: true }) }],
+  ['the save was cancelled', { cancel: true }],
+  ['the PDF was already sent to OpenRef (a failed transfer may have stored it)', { err: Object.assign(new Error('転送失敗（HTTP 500・1 KB）'), { sent: true }) }],
+  ['the PDF is too large (reopening gives the same size)', { err: Object.assign(new Error('タブ内: PDF が大きすぎます（250 MB・上限 200 MB）'), { kind: 'too_large', html: true }) }],
+]) test(`Elsevier retry: not tried when ${name}`, async () => {
+  const { e, calls } = await elsevierRetry(opts);
+  same(calls, [null]);
+  assert.ok(e, 'the first failure is passed on');
+});
+test('Elsevier retry: a refusal on ScienceDirect is passed on as it is (the refusal message stays)', async () => {
+  const refusal = Object.assign(new Error('別の論文の PDF です'), { status: 409 });
+  const { e, calls } = await elsevierRetry({ second: refusal });
+  same(calls, [null, ejrSd]);
+  assert.equal(e.status, 409);
+  assert.equal(e.message, '別の論文の PDF です');
+});
+for (const [name, second, mark] of [
+  ['connectd timed out', Object.assign(new Error('connectd が応答しません'), { connectdTimeout: true }), 'connectdTimeout'],
+  ['the save went stale', Object.assign(new Error('古い工程'), { stale: true }), 'stale'],
+]) test(`Elsevier retry: on ScienceDirect, "${name}" is passed on as it is (its mark stays for the save's handling)`, async () => {
+  const { e, calls } = await elsevierRetry({ second });
+  same(calls, [null, ejrSd]);
+  assert.equal(e[mark], true);
+  assert.equal(e.message, second.message);
+});
+// 確認の窓の開く先: 重い方の印が ScienceDirect だけの物なら ScienceDirect の論文ページ（前置きは戻す）。同じ印・雑誌サイトの方が重い → DOI ページのまま
+for (const [name, first, second, proxy, want] of [
+  ['journal stuck, ScienceDirect check page', 'stuck', 'challenge', null, ejrSd],
+  ['journal unclassified, ScienceDirect stuck', null, 'stuck', null, ejrSd],
+  ['behind the proxy (the plain URL is kept)', 'stuck', 'login', ezTpl, ejrSd],
+  ['both check pages (the journal comes first)', 'challenge', 'challenge', null, undefined],
+  ['journal stuck, ScienceDirect without a declaration', 'stuck', 'no_pdf', null, undefined],
+  ['journal login, ScienceDirect check page', 'login', 'challenge', null, undefined],
+]) test(`Elsevier retry: confirm window target when ${name}`, async () => {
+  const visited = proxy ? ['https://www-ejradiology-com.ezproxy.example.ac.jp/retrieve/pii/S0720048X25001234'] : [ejrRetrieve];
+  const { e } = await elsevierRetry({ proxy, visited, err: Object.assign(new Error('雑誌サイト'), { kind: first }), second: Object.assign(new Error('ScienceDirect'), { kind: second }) });
+  assert.equal(e.windowUrl, want);
+});
+test('sendPdf marks a failed transfer as sent (the DOI page route does not add a second copy)', async () => {
+  const h = worker();
+  vm.runInContext(`api = async () => { throw new Error('HTTP 500'); };`, h.context);
+  const e = await vm.runInContext(`sendPdf(J, 'KEY', new Uint8Array([37, 80, 68, 70]), 'meta', 'doi-tab', 'x')`, h.context).then(() => null, x => x);
+  assert.match(e.message, /^転送失敗（HTTP 500/);
+  assert.equal(e.sent, true);
+});
+for (const [a, b, want] of [
+  [null, null, null], ['no_pdf', null, null], [null, 'no_pdf', 'no_pdf'], ['stuck', 'no_pdf', 'stuck'],
+  ['no_pdf', 'challenge', 'challenge'], ['challenge', 'login', 'login'], ['timeout', 'stuck', 'stuck'], ['timeout', null, 'timeout'],
+  ['too_large', 'login', 'too_large'], ['challenge', 'too_large', 'too_large'], ['too_large', null, 'too_large'], [null, 'too_large', 'too_large'], ['no_pdf', 'too_large', 'too_large'],
+]) test(`laterKind(${a}, ${b}) → ${want}`, () => {
+  assert.equal(vm.runInContext(`laterKind(${JSON.stringify(a)}, ${JSON.stringify(b)})`, worker().context), want);
+});
+test('the DOI page stage of a save uses the Elsevier retry (stage wiring)', async () => {
+  const h = worker();
+  h.context.calls = [];
+  vm.runInContext(`
+    J.page = {}; J.allSites = true; J.savedDoi = ${JSON.stringify(ejrDoi)};
+    api = async (url) => { fakeApi(url); if (url === '/capture/fetch-oa') throw Object.assign(new Error('PDF を自動取得できませんでした'), { status: 422 }); throw new Error('unexpected ' + url); };
+    viaDoiTab = async (job, key, doi, pmc, opts) => {
+      calls.push(opts.startUrl || null);
+      if (!opts.startUrl) { opts.visited.push(${JSON.stringify(ejrRetrieve)}); throw Object.assign(new Error('中継ページのまま'), { kind: 'stuck' }); }
+      job.ok = true; return 'PDF 添付 ✓（ScienceDirect 経由・x）';
+    };`, h.context);
+  const line = await vm.runInContext("attachPdf(J, 'KEY')", h.context);
+  assert.equal(line, 'PDF 添付 ✓（ScienceDirect 経由・x）');
+  same(h.context.calls, [null, ejrSd]);
+});
+test('a save stopped on the ScienceDirect check page keeps it for the confirm window (record → window URL)', async () => {
+  const h = worker();
+  vm.runInContext(`
+    J.page = {}; J.allSites = true; J.savedDoi = ${JSON.stringify(ejrDoi)}; J.itemKey = 'KEY';
+    api = async (url) => { fakeApi(url); if (url === '/capture/fetch-oa') throw Object.assign(new Error('PDF を自動取得できませんでした'), { status: 422 }); throw new Error('unexpected ' + url); };
+    viaDoiTab = async (job, key, doi, pmc, opts) => {
+      if (!opts.startUrl) { opts.visited.push(${JSON.stringify(ejrRetrieve)}); throw Object.assign(new Error('中継ページのまま'), { kind: 'stuck' }); }
+      throw Object.assign(new Error('確認ページ'), { kind: 'challenge' });
+    };`, h.context);
+  await vm.runInContext("attachPdf(J, 'KEY')", h.context);
+  assert.equal(vm.runInContext('J.failClass', h.context), 'challenge');
+  assert.equal(vm.runInContext('J.retryStage', h.context), 'doi');
+  assert.equal(vm.runInContext('retryInfo(J).doiUrl', h.context), ejrSd);
+  assert.equal(vm.runInContext('J.retry = retryInfo(J); windowUrl(J)', h.context), ejrSd);
+  assert.equal(vm.runInContext(`J.proxyTemplate = ${JSON.stringify(ezTpl)}; windowUrl(J)`, h.context), ezTpl + ejrSd);
+  // ScienceDirect の印でなければ DOI ページのまま（材料に doiUrl を持たない）
+  assert.equal(vm.runInContext(`J.proxyTemplate = null; J.retry = Object.assign({}, J.retry); delete J.retry.doiUrl; windowUrl(J)`, h.context), 'https://doi.org/' + ejrDoi);
+  vm.runInContext(`J.retryStage = 'pdf'; J.page = { pdfUrl: 'https://www.ejradiology.com/x.pdf', pdfSource: 'meta' };`, h.context);
+  assert.equal(vm.runInContext('retryInfo(J).doiUrl', h.context), undefined);
 });
 
 /* 配線: 保存を押してから最終の状態行まで（論文ページ = content script が入る） */
@@ -1376,7 +1953,7 @@ const articleTab = (data, fetchAnswer) => `
     if (msg.type === 'openref-refresh-url') return { ok: true, url: null };
     if (msg.type === 'openref-fetch-pdf') return bgFetch;
   };
-  bgFetchPdf = async () => bgFetch;
+  bgFetchPdf = async () => asBg(bgFetch);
 `;
 async function saveAndRead(opts, landingData = {}) {
   const app = popupApp(art, {}, opts);
@@ -1455,6 +2032,90 @@ test('save flow → stuck: the PDF tab stays on an HTML page with no login evide
   assert.equal(headLines.at(-1), NEXT.stuck);
   same([lines[0], lines[1]], ['書誌 ✓ ・ PDF ✗（途中のページで止まった）', '登録 K1']);
 });
+/* 確認ページの印（応答ヘッダ）→ challenge。印の無い 403 は今までどおり分類しない（上の 'HTTP 403 everywhere'） */
+test('save flow → challenge: a 403 with the challenge mark gets the challenge class even without the all-sites permission', async () => {
+  const cf403 = { ok: false, error: 'Error: HTTP 403', html: false, httpStatus: 403, url: artPdf, challenge: true };
+  const { lines, headLines } = await saveAndRead({ allSites: false, declined: true,
+    setup: articleTab({ doi: '10.1234/ej.2025.123', pdfUrl: artPdf, pdfSource: 'meta' }, cf403),
+    routes: { '/capture/save': savedK1('10.1234/ej.2025.123'), '/capture/fetch-oa': apiError(422, oaBot) } });
+  assert.equal(headLines.at(-1), NEXT.challenge);
+  same([lines[0], lines[1]], ['書誌 ✓ ・ PDF ✗（' + WHY.challenge + '）', '登録 K1']);
+});
+test('save flow → challenge: the challenge mark of the PDF-tab retry wins over "stuck"; the window button opens the PDF', async () => {
+  const marked = Object.assign({}, htmlAtArt, { challenge: true });
+  const { app, lines, headLines } = await saveAndRead({
+    setup: articleTab({ doi: '10.1234/ej.2025.123', pdfUrl: artPdf, pdfSource: 'meta' }, marked),
+    routes: { '/capture/save': savedK1('10.1234/ej.2025.123'), '/capture/fetch-oa': apiError(422, oaBot) } },
+    { doi: '10.1234/ej.2025.123' });
+  assert.equal(headLines.at(-1), NEXT.challenge);
+  same([lines[0], lines[1]], ['書誌 ✓ ・ PDF ✗（' + WHY.challenge + '）', '登録 K1']);
+  assert.equal(app.record().retry.stage, 'pdf');
+  assert.equal(app.record().retry.cls, 'challenge');
+});
+for (const [name, firstMarked, retryMarked, want] of [
+  // 取り直し（背景タブでサイトの JS が走った後）が印の無い HTML で止まった = 確認は通った後かもしれない → 新しい証拠の stuck
+  ['only the first fetch saw the mark (the PDF-tab retry stayed on unmarked HTML) → stuck', true, false, 'stuck'],
+  ['only the PDF-tab retry saw the mark → challenge', false, true, 'challenge'],
+]) test(`save flow: ${name}`, async () => {
+  const plain = htmlAtArt;
+  const marked = Object.assign({}, htmlAtArt, { challenge: true });
+  // 最初の取得（ページ内 / 拡張・follow なし）と PDF タブの取り直し（follow: true）で答えを分ける
+  const setup = articleTab({ doi: '10.1234/ej.2025.123', pdfUrl: artPdf, pdfSource: 'meta' }, plain) + `
+    const firstAnswer = ${JSON.stringify(firstMarked ? marked : plain)};
+    const retryAnswer = ${JSON.stringify(retryMarked ? marked : plain)};
+    const prevSend = sendToTab;
+    sendToTab = async (msg, tabId) => (msg.type === 'openref-fetch-pdf' ? (msg.follow ? retryAnswer : firstAnswer) : prevSend(msg, tabId));
+    bgFetchPdf = async (u, follow) => (follow ? retryAnswer : firstAnswer);`;
+  const { lines, headLines } = await saveAndRead({ setup,
+    routes: { '/capture/save': savedK1('10.1234/ej.2025.123'), '/capture/fetch-oa': apiError(422, oaBot) } },
+    { doi: '10.1234/ej.2025.123' });
+  assert.equal(headLines.at(-1), NEXT[want]);
+  same(lines[0], '書誌 ✓ ・ PDF ✗（' + WHY[want] + '）');
+});
+/* 2 つの取得の印をまとめる（pickKind）: 片方が止めた取得（timeout）ならもう片方の印・ほかで challenge が絡まなければ前と同じ（先の印）・
+   絡めば分類の優先 */
+for (const [a, b, want] of [
+  [null, null, null], ['login', null, 'login'], [null, 'login', 'login'],
+  ['timeout', 'login', 'login'], ['login', 'timeout', 'login'], // 止めた取得は何も分からない = 応答を見た側の印
+  ['timeout', 'mismatch', 'mismatch'], ['stuck', 'timeout', 'stuck'],
+  ['timeout', null, 'timeout'], [null, 'timeout', 'timeout'], ['timeout', 'timeout', 'timeout'],
+  ['login', 'mismatch', 'login'], ['mismatch', 'stuck', 'mismatch'], // timeout も challenge も無い = 先の印（変えない）
+  ['challenge', null, 'challenge'], [null, 'challenge', 'challenge'],
+  ['challenge', 'login', 'login'], ['login', 'challenge', 'login'],
+  ['timeout', 'challenge', 'challenge'], ['challenge', 'timeout', 'challenge'],
+  ['too_large', 'login', 'too_large'], ['login', 'too_large', 'too_large'], ['challenge', 'too_large', 'too_large'], ['too_large', 'challenge', 'too_large'],
+  ['too_large', 'timeout', 'too_large'], ['timeout', 'too_large', 'too_large'], [null, 'too_large', 'too_large'],
+]) test(`pickKind(${a}, ${b}) → ${want}`, () => {
+  assert.equal(vm.runInContext(`pickKind(${JSON.stringify(a)}, ${JSON.stringify(b)})`, worker().context), want);
+});
+test('a page fetch on a challenge page and an extension fetch that ends on a login page → login (the proxy button still shows)', async () => {
+  const h = worker();
+  vm.runInContext(`sendToUserTab = async () => ({ ok: false, error: 'Error: HTTP 403', html: false, httpStatus: 403, url: ${JSON.stringify(pdf)}, challenge: true });
+    bgFetchPdf = async () => ({ ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: 'https://idp.example.edu/idp/profile/SAML2/Redirect/SSO' });`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([got.bytes, got.kind], [null, 'login']);
+});
+test('a PDF read from the browser cache says so in its route (ページ内・ブラウザの控え / タブ内・ブラウザの控え)', async () => {
+  const h = worker();
+  vm.runInContext(`sendToUserTab = async () => ({ ok: true, bytes: bin('%PDF-x'), cached: true });`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  assert.equal(got.how, 'ページ内・ブラウザの控え');
+  const viaTab = await vm.runInContext(`fetchPdfViaTabThenBg(J, J.tab.id, ${JSON.stringify(pdf)}, true)`, h.context);
+  assert.equal(viaTab.how, 'タブ内・ブラウザの控え');
+  vm.runInContext(`sendToUserTab = async () => ({ ok: true, bytes: bin('%PDF-x') });`, h.context);
+  same([(await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context)).how,
+    (await vm.runInContext(`fetchPdfViaTabThenBg(J, J.tab.id, ${JSON.stringify(pdf)}, true)`, h.context)).how], ['ページ内', 'タブ内']);
+});
+test('the PDF-tab retry: a tab fetch on a challenge page and an extension fetch that ends on a login page → login', async () => {
+  const h = worker();
+  vm.runInContext(`sendToUserTab = async () => ({ ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: ${JSON.stringify(pdf)}, challenge: true });
+    bgFetchPdf = async () => ({ ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: 'https://idp.example.edu/idp/profile/SAML2/Redirect/SSO' });`, h.context);
+  const err = await vm.runInContext(`fetchPdfViaTabThenBg(J, J.tab.id, ${JSON.stringify(pdf)}, true).then(() => null, e => e)`, h.context);
+  same([err.html, err.kind], [true, 'login']);
+  vm.runInContext(`bgFetchPdf = async () => ({ ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: ${JSON.stringify(pdf)} });`, h.context);
+  const err2 = await vm.runInContext(`fetchPdfViaTabThenBg(J, J.tab.id, ${JSON.stringify(pdf)}, true).then(() => null, e => e)`, h.context);
+  assert.equal(err2.kind, 'challenge');
+});
 /* 誤った分類の 2 つの再現を回帰試験に */
 test('a page fetch that hit an IdP but whose PDF-tab retry got the PDF does not leak "login" when the transfer fails', async () => {
   const idp = { ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: 'https://idp.uni.example.ac.jp/idp/profile/SAML2/Redirect/SSO' };
@@ -1502,7 +2163,7 @@ function backgroundFetchWith(answer) {
   let listener;
   const noop = { addListener() {} };
   const ctx = vm.createContext({
-    URL, Uint8Array, TextDecoder, btoa,
+    URL, Uint8Array, TextDecoder, btoa, AbortController, setTimeout, clearTimeout,
     importScripts: (...names) => names.forEach(n => vm.runInContext(code(n), ctx)),
     chrome: {
       runtime: { onMessage: { addListener: f => listener = f }, onConnect: noop, getContexts: async () => [] },
@@ -1516,13 +2177,13 @@ function backgroundFetchWith(answer) {
 }
 function contentFetchWith(answer) {
   let listener;
-  runContent({
+  const ctx = runContent({
     window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder,
     DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
     chrome: { runtime: { onMessage: { addListener: f => listener = f } } },
     fetch: async () => answer,
   });
-  return new Promise(resolve => listener({ type: 'openref-fetch-pdf', url: pdf }, {}, resolve));
+  return askPort(ctx, { type: 'openref-fetch-pdf', url: pdf });
 }
 const htmlAt = url => ({ ok: true, status: 200, url, arrayBuffer: async () => new TextEncoder().encode('<html>Sign in</html>').buffer });
 for (const [who, run] of [['background.js', backgroundFetchWith], ['content.js', contentFetchWith]]) {
@@ -1535,6 +2196,109 @@ for (const [who, run] of [['background.js', backgroundFetchWith], ['content.js',
     same([res.ok, res.html, res.httpStatus, res.url], [false, true, 0, idpUrl]);
   });
 }
+
+/* 確認ページ（bot 対策）の印 = 応答ヘッダだけ（pdfbytes.js の challengeHeaders）: AWS WAF の x-amzn-waf-action・
+   Cloudflare の cf-mitigated。印の無い 403 は今までどおり印なし（購読なしでも 403 は返る） */
+test('challengeHeaders: AWS WAF challenge / captcha and Cloudflare cf-mitigated: challenge only', () => {
+  const s = shared();
+  const h = o => new Headers(o);
+  for (const [o, want] of [
+    [{ 'x-amzn-waf-action': 'challenge' }, true],
+    [{ 'x-amzn-waf-action': 'CAPTCHA' }, true],
+    [{ 'x-amzn-waf-action': 'block' }, false],
+    [{ 'cf-mitigated': 'challenge' }, true],
+    [{ 'CF-Mitigated': 'Challenge' }, true],
+    [{ 'cf-mitigated': 'block' }, false],
+    [{ 'cf-ray': '8f00000000000000-NRT', server: 'cloudflare' }, false],
+    [{}, false],
+  ]) assert.equal(s.challengeHeaders(h(o)), want, JSON.stringify(o));
+  assert.equal(s.challengeHeaders(undefined), false); // 試験の偽の応答・古い環境（headers が無い）
+  assert.equal(s.challengeHeaders({}), false);
+  assert.equal(s.challengeHeaders({ get() { throw new Error('x'); } }), false);
+});
+for (const [who, run] of [['background.js', backgroundFetchWith], ['content.js', contentFetchWith]]) {
+  test(`${who} marks a Cloudflare challenge (403 + cf-mitigated: challenge) as challenge`, async () => {
+    const res = await run({ ok: false, status: 403, url: pdf, headers: new Headers({ 'cf-mitigated': 'challenge' }) });
+    same([res.ok, res.httpStatus, res.html, res.challenge], [false, 403, false, true]);
+  });
+  test(`${who} marks an AWS WAF challenge page (202 HTML + x-amzn-waf-action) as challenge and html`, async () => {
+    const res = await run(Object.assign(htmlAt(pdf), { status: 202, headers: new Headers({ 'x-amzn-waf-action': 'challenge' }) }));
+    same([res.ok, res.html, res.challenge], [false, true, true]);
+  });
+  test(`${who} leaves a plain 403 and a plain HTML answer unmarked`, async () => {
+    const r403 = await run({ ok: false, status: 403, url: pdf, headers: new Headers({ server: 'cloudflare' }) });
+    same([r403.httpStatus, r403.challenge], [403, false]);
+    const rHtml = await run(htmlAt(pdf));
+    same([rHtml.html, rHtml.challenge], [true, false]);
+  });
+}
+
+/* PDF タブ（このタブ自体が PDF で、取る URL がこのタブのページ）は、まずブラウザの HTTP キャッシュから読む。
+   採るのは 200 で %PDF に始まり末尾 1 KB に %%EOF がある物だけ。無い・ほかの応答なら今までどおりネットから。HTML のページと別の URL では試さない */
+function pdfTabFetch(url, answers, { contentType = 'application/pdf', at = pdf } = {}) {
+  let listener;
+  const calls = [];
+  const ctx = runContent({
+    window: {}, URL, location: new URL(at), Uint8Array, btoa, TextDecoder, document: { contentType },
+    DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
+    chrome: { runtime: { onMessage: { addListener: f => listener = f } } },
+    fetch: async (u, opts) => {
+      calls.push([u, opts.cache || null, opts.mode || null, opts.credentials]);
+      const r = answers[calls.length - 1];
+      if (r instanceof Error) throw r;
+      return r;
+    },
+  });
+  return askPort(ctx, { type: 'openref-fetch-pdf', url }).then(result => ({ result, calls }));
+}
+const bodyAt = (u, text, status = 200) => ({ ok: status >= 200 && status < 300, status, url: u, arrayBuffer: async () => new TextEncoder().encode(text).buffer });
+const fromCache = u => [u, 'only-if-cached', 'same-origin', 'include'];
+const wholePdf = name => '%PDF-' + name + '\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n';
+const fromNet = u => [u, null, null, 'include'];
+test('PDF tab: the bytes come from the browser cache first (no network fetch when the cache has the PDF); the answer says cached', async () => {
+  const { result, calls } = await pdfTabFetch(pdf, [bodyAt(pdf, wholePdf('cached'))]);
+  same(calls, [fromCache(pdf)]);
+  assert.equal(txt(result.bytes), wholePdf('cached'));
+  assert.equal(result.cached, true);
+});
+test('PDF tab: the fragment of the tab URL does not matter (same page)', async () => {
+  const { result, calls } = await pdfTabFetch(pdf, [bodyAt(pdf, wholePdf('cached'))], { at: pdf + '#page=3' });
+  same(calls, [fromCache(pdf)]);
+  assert.equal(txt(result.bytes), wholePdf('cached'));
+});
+test('PDF tab: %%EOF a little before the end (trailing bytes) still counts as whole', async () => {
+  const body = wholePdf('cached') + ' '.repeat(500);
+  const { result, calls } = await pdfTabFetch(pdf, [bodyAt(pdf, body)]);
+  same([calls.length, result.cached], [1, true]);
+});
+for (const [name, first] of [
+  ['not in the cache (TypeError)', new TypeError('Failed to fetch')],
+  ['the cache holds an HTML answer', bodyAt(pdf, '<html>Checking your browser</html>')],
+  ['the cache answers 504', bodyAt(pdf, '', 504)],
+  ['the cache answers 206 (a range of the PDF)', bodyAt(pdf, wholePdf('part'), 206)],
+  ['the cached PDF is cut short (no %%EOF at the end)', bodyAt(pdf, '%PDF-cut\n1 0 obj\n<<')],
+  ['%%EOF only far from the end (an early section of a longer file)', bodyAt(pdf, wholePdf('early') + 'x'.repeat(2000))],
+]) test(`PDF tab: ${name} → the network fetch as before`, async () => {
+  const { result, calls } = await pdfTabFetch(pdf, [first, bodyAt(pdf, '%PDF-net')]);
+  same(calls, [fromCache(pdf), fromNet(pdf)]);
+  assert.equal(result.ok, true);
+  assert.equal(txt(result.bytes), '%PDF-net');
+  assert.equal(result.cached, undefined); // ネットから取った答えに cached は付かない（前と同じ形）
+});
+test('PDF tab: a failed cache read and a failed network fetch report the network failure (not the cache)', async () => {
+  const { result, calls } = await pdfTabFetch(pdf, [new TypeError('Failed to fetch'), { ok: false, status: 403, url: pdf, headers: new Headers({ 'cf-mitigated': 'challenge' }) }]);
+  same(calls, [fromCache(pdf), fromNet(pdf)]);
+  same([result.ok, result.httpStatus, result.challenge], [false, 403, true]);
+});
+for (const [name, url, opts] of [
+  ['an HTML page whose URL is the requested one', pdf, { contentType: 'text/html' }],
+  ['a PDF tab asked for another URL (another query)', pdf + '&v=2', {}],
+  ['a PDF tab asked for a cross-origin URL', landing, {}],
+]) test(`no cache read for ${name}`, async () => {
+  const { result, calls } = await pdfTabFetch(url, [bodyAt(url, '%PDF-net')], opts);
+  same(calls, [fromNet(url)]);
+  assert.equal(txt(result.bytes), '%PDF-net');
+});
 
 /* ===== ページが自分について宣言した書誌メタ（evidence）= 識別子の無いページで connectd が Crossref の候補と照合する証拠 ===== */
 function analyzeFixture(f) {
@@ -2144,7 +2908,7 @@ function c6Worker() {
   h.gates = {};
   h.context.gates = h.gates;
   vm.runInContext(`
-    bgFetchPdf = async (url) => { const g = gates[url]; if (g) await g.promise; return { ok: true, b64: btoa('%PDF-test') }; };
+    bgFetchPdf = async (url) => { const g = gates[url]; if (g) await g.promise; return { ok: true, bytes: bin('%PDF-test') }; };
     api = async (url, opts) => {
       fakeApi(url);
       if (url === '/capture/save') { const doi = JSON.parse(opts.body).doi; return { key: 'K-' + doi.split('-').pop(), status: 'created', doi, has_pdf: false, title: 'T' }; }
@@ -2603,19 +3367,21 @@ test('badge ✓ for a PDF already in OpenCarrel (duplicate on the PDF-tab route)
 });
 
 /* 時間制限 */
-test('the first page fetch and extension fetch give up after 180 s (large PDFs on slow lines); the failure is kept and classed timeout', async () => {
+test('a page fetch that hears nothing for 30 s is stopped (the Port is cut = the tab stops fetching) before the extension fetch starts; both are classed timeout', async () => {
   const h = worker();
-  vm.runInContext(`sendToTab = () => new Promise(() => {}); bgFetchPdf = () => new Promise(() => {});`, h.context);
+  vm.runInContext(`var bgCalls = [];
+    sendToTab = () => new Promise(() => {});
+    bgFetchPdf = async (url, follow, opts) => { bgCalls.push([url, follow, typeof opts.onBytes, typeof opts.hook]); return { ok: false, error: 'Error: 応答が 30 秒届かないため止めました', timeout: true }; };`, h.context);
   const p = vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
   await tick();
-  same(h.longTimers.map(t => t.ms), [180000]);
+  same(h.longTimers.map(t => t.ms), [30000, 600000]); // 進まない時間・全体の上限（全体の時間の 60 / 180 秒の打ち切りは無い）
+  same(h.context.bgCalls, []); // ページ内 fetch が走っている間は拡張 fetch を始めない
   h.longTimers[0].f();
-  await tick();
-  same(h.longTimers.map(t => t.ms), [180000, 180000]);
-  h.longTimers[1].f();
   const got = await p;
+  same([h.ports.length, h.ports[0].disconnected, h.longTimers.map(t => t.cleared)], [1, true, [true, true]]);
+  same(h.context.bgCalls, [[pdf, false, 'function', 'function']]);
   same([got.bytes, got.kind], [null, 'timeout']);
-  assert.match(got.error, /ページ内 fetch: ページ内 fetch が 180 秒以内に応答しません \/ 拡張 fetch: 拡張 fetch が 180 秒以内に応答しません/);
+  assert.match(got.error, /^ページ内 fetch: 応答が 30 秒届かないため止めました \/ 拡張 fetch: Error: 応答が 30 秒届かないため止めました$/);
   same(vm.runInContext(`classifyFailure({ page: 'timeout' })`, h.context), 'timeout');
 });
 test('connectd requests time out per path (fetch-oa 300 s, others 120 s) and say what may still happen (save: bibliography / others: PDF)', async () => {
@@ -2827,11 +3593,11 @@ test('a job aborted while its page fetch hangs does not go on to the extension f
   const h = worker();
   const bg = [];
   h.context.bg = bg;
-  vm.runInContext(`sendToTab = () => new Promise(() => {}); bgFetchPdf = async (u) => { bg.push(u); return { ok: true, b64: btoa('%PDF-x') }; };`, h.context);
+  vm.runInContext(`sendToTab = () => new Promise(() => {}); bgFetchPdf = async (u) => { bg.push(u); return { ok: true, bytes: bin('%PDF-x') }; };`, h.context);
   const p = vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)}).then(() => null, e => e)`, h.context);
   await tick();
   vm.runInContext('J.cancelled = true;', h.context); // 「中断」が押された
-  h.longTimers[0].f(); // ページ内 fetch の 60 秒
+  h.longTimers[0].f(); // ページ内 fetch の進まない 30 秒
   const e = await p;
   same([e && e.stale, bg], [true, []]);
 });
@@ -2946,7 +3712,7 @@ function c7Nav(t, { sites = true, answer = null } = {}) {
   h.fetcher(answer || (async (id, url) => {
     fetched.push(url);
     if (url === c7Relay) throw htmlError();
-    return { b64: btoa('%PDF-test'), how: 'タブ内' };
+    return { bytes: bin('%PDF-test'), how: 'タブ内' };
   }));
   h.fetched = fetched;
   h.run = () => vm.runInContext(`fetchPdfViaNavigation(J, ${JSON.stringify(c7Relay)}, 1, true)`, h.context).then(r => ({ ok: r }), e => ({ err: e }));
@@ -2990,7 +3756,7 @@ test('attachment behind a relay (type 4b): the arrival is detected, its URL is f
   const h = c7Nav(t4b());
   const r = await h.run();
   assert.ok(r.ok, String(r.err));
-  assert.equal(atob(r.ok.b64), '%PDF-test');
+  assert.equal(txt(r.ok.bytes), '%PDF-test');
   assert.equal(r.ok.moved, false);
   same(h.fetched, [c7Relay, c7File]); // 中継ページの complete で 1 回・検出した URL を 1 回（拡張内のページは取らない）
   same(h.created, ['about:blank']); // 見張りを付けてから目的の URL へ移す
@@ -3038,7 +3804,7 @@ test('article page: a detected PDF on another origin is posted as source=link (D
     fetchPdfBytes = async () => ({ bytes: null, error: 'HTML response', html: true });
   `, h.context);
   h.timeline(t4b({ url: c7Other }));
-  h.fetcher(async (id, url) => { if (url === c7Relay) throw htmlError(); return { b64: btoa('%PDF-test'), how: 'タブ内' }; });
+  h.fetcher(async (id, url) => { if (url === c7Relay) throw htmlError(); return { bytes: bin('%PDF-test'), how: 'タブ内' }; });
   vm.runInContext(`api = async (url) => { fakeApi(url); return { status: 'attached', bytes: 9, doi_check: 'match' }; };`, h.context);
   const line = await vm.runInContext("attachPdf(J, 'KEY')", h.context);
   assert.match(line, /PDF 添付 ✓/);
@@ -3143,8 +3909,8 @@ function c7Doi(t, route = 'null', { realWait = false } = {}) {
     chrome.scripting = { executeScript: async () => { calls.push('inject'); } };
     ${realWait ? '' : 'waitForTabLoad = async (id) => (await chrome.tabs.get(id)).url;'}
     sendToTab = async (msg) => { calls.push(msg.type); return { ok: true, data: { pmid: null, doi: null, pdfUrl: null, pdfSource: null } }; };
-    fetchPdfViaTabThenBg = async (job, id, url, injected) => { calls.push(['fetch', id, url, injected]); return { b64: btoa('%PDF-test'), how: '拡張' }; };
-    postPdf = async (job, key, b64, how, source) => how + ' [' + source + ']';
+    fetchPdfViaTabThenBg = async (job, id, url, injected) => { calls.push(['fetch', id, url, injected]); return { bytes: bin('%PDF-test'), how: '拡張' }; };
+    postBytes = async (job, key, bytes, how, source) => how + ' [' + source + ']';
   `, h.context);
   h.run = () => vm.runInContext(`viaDoiTab(J, 'KEY', '10.1234/ej.2025.123', ${route})`, h.context).then(r => ({ ok: r }), e => ({ err: e }));
   return h;
@@ -3185,6 +3951,298 @@ test('the DOI route without the all-sites watch keeps today\'s URL rule (.pdf ta
   assert.match(r.ok, /\[self\]/);
   same([h.wrAdded(), h.dnrCalls.length], [0, 0]);
   same(h.created, ['https://doi.org/10.1234/ej.2025.123']);
+});
+
+/* ===== HTML のほかに中継の取り直しへ回す（navRetry）: タブ内 / ページ内が応答を見ずに失敗した・2 つの印が challenge =====
+   型 = 宣言された PDF の URL（着地ページと同じオリジン）が、読込には CORS ヘッダの無い別オリジンの署名付き URL へ 302・拡張 fetch には
+   403 + 確認ページの印。タブ内 fetch は転送先で CORS に拒否される（content.js の noResponse）。宣言 URL を背景タブで開けば、応答ヘッダの
+   見張りが署名付き URL の PDF を検出し、拡張 fetch で取れる */
+const sgDecl = 'https://www.example-journal.org/article/123/pdf';
+const sgSigned = 'https://cdn.example-assets.org/123/main.pdf?sig=x&exp=1';
+const sgCors = { ok: false, error: 'TypeError: Failed to fetch', html: false, httpStatus: 0, url: null, challenge: false, noResponse: true };
+const sgCf403 = { ok: false, error: 'Error: HTTP 403', html: false, httpStatus: 403, url: sgDecl, challenge: true, timeout: false };
+const sgPlain = (status) => ({ ok: false, error: 'Error: HTTP ' + status, html: false, httpStatus: status, url: sgDecl, challenge: false });
+const sgTimeout = { ok: false, error: '応答が 30 秒届かないため止めました', timeout: true };
+const sgLost = { ok: false, error: 'タブとの接続が切れました', lost: true };
+const sgPdf = { ok: true, b64: btoa('%PDF-signed') };
+for (const [name, noResponse, kind, want] of [
+  ['no response, no mark', true, null, true],
+  ['no response, challenge', true, 'challenge', true],
+  ['a response, challenge', false, 'challenge', true],
+  ['a response, no mark (403 / 404 / 5xx)', false, null, false],
+  ['no response but login (401 / login page)', true, 'login', false],
+  ['no response but timeout', true, 'timeout', false],
+  ['a response, login', false, 'login', false],
+  ['a response, stuck', false, 'stuck', false],
+]) test(`navRetryable: ${name} → ${want}`, () => {
+  assert.equal(vm.runInContext(`navRetryable(${noResponse}, ${JSON.stringify(kind)})`, worker().context), want);
+});
+for (const [name, res, want] of [
+  ['fetch() rejected', sgCors, true],
+  ['stopped (timeout) even with the mark', Object.assign({}, sgCors, { timeout: true }), false],
+  ['the port was lost even with the mark', Object.assign({}, sgCors, { lost: true }), false],
+  ['an HTTP answer', sgPlain(404), false],
+  ['an old answer without the field', { ok: false, error: 'TypeError: Failed to fetch' }, false],
+]) test(`noAnswer: ${name} → ${want}`, () => {
+  assert.equal(vm.runInContext(`noAnswer(${JSON.stringify(res)})`, worker().context), want);
+});
+/* 2 つの取得の答え → {html, navRetry, kind}（fetchPdfViaTabThenBg と fetchPdfBytes が同じ規則） */
+const sgTable = [
+  ['tab: no response (CORS) + extension: 403 challenge', sgCors, sgCf403, true, false, true, 'challenge'],
+  ['tab: no response + extension: 403 without a mark', sgCors, sgPlain(403), true, false, true, null],
+  ['tab: no response + extension: 404', sgCors, sgPlain(404), true, false, true, null],
+  ['no content script + extension: 403 challenge', null, sgCf403, false, false, true, 'challenge'],
+  ['tab: 404 + extension: 404', sgPlain(404), sgPlain(404), true, false, false, null],
+  ['tab: 403 + extension: 403 (no marks)', sgPlain(403), sgPlain(403), true, false, false, null],
+  ['tab: 401 + extension: 403 challenge', sgPlain(401), sgCf403, true, false, false, 'login'],
+  ['tab: no response + extension: 401', sgCors, sgPlain(401), true, false, false, 'login'],
+  ['tab: timeout + extension: timeout', sgTimeout, sgTimeout, true, false, false, 'timeout'],
+  ['tab: no response + extension: timeout', sgCors, sgTimeout, true, false, false, 'timeout'],
+  ['tab: timeout + extension: 403 without a mark', sgTimeout, sgPlain(403), true, false, false, 'timeout'],
+  ['tab: lost + extension: 403 without a mark', sgLost, sgPlain(403), true, false, false, null],
+  ['tab: HTML + extension: 404 (html as before, not navRetry)', { ok: false, error: 'x', html: true }, sgPlain(404), true, true, false, null],
+];
+for (const [name, tab, bg, injected, html, navRetry, kind] of sgTable) test(`fetchPdfViaTabThenBg (real) navRetry: ${name}`, async () => {
+  const h = worker();
+  h.context.answers = { tab, bg };
+  vm.runInContext('sendToTab = async () => answers.tab; bgFetchPdf = async () => answers.bg;', h.context);
+  const err = await vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(sgDecl)}, ${injected && !!tab}).then(() => null, e => e)`, h.context);
+  same([!!err.html, !!err.navRetry, err.kind], [html, navRetry, kind]);
+});
+for (const [name, tab, bg, injected, html, navRetry, kind] of sgTable) test(`fetchPdfBytes (real) navRetry: ${name}`, async () => {
+  const h = worker();
+  h.context.answers = { tab, bg };
+  vm.runInContext(`sendToUserTab = async () => answers.tab; bgFetchPdf = async () => answers.bg; J.contentScriptOk = ${injected && !!tab};`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(sgDecl)})`, h.context);
+  same([got.bytes, !!got.html, !!got.navRetry, got.kind], [null, html, navRetry, kind]);
+});
+
+/* DOI ページ経由（viaDoiTab）を本物の fetchPdfViaTabThenBg・fetchPdfViaNavigation で通す。着地ページ（タブ 7）は sgDecl を宣言する。
+   tabFetch(url) / extFetch(url) = タブ内 / 拡張 fetch の答え。timeline = 背景タブ（7）の読込と応答ヘッダ（DOI ページの段は waitForTabLoad を
+   差し替え = timeline は取り直しのタブの物）。opened = 取り直しで背景タブへ移した URL（tabs.update）の列 */
+function sgDoi({ tabFetch, extFetch, timeline = [[0, 'about:blank', 'complete']], landingUrl = 'https://www.example-journal.org/article/123', inject = true }) {
+  const h = worker();
+  vm.runInContext('J.allSites = true;', h.context);
+  h.timeline(timeline);
+  h.context.fetches = [];
+  h.context.tabFetch = tabFetch;
+  h.context.extFetch = extFetch;
+  h.context.landingUrl = landingUrl;
+  vm.runInContext(`
+    chrome.scripting = { executeScript: async () => { if (!${inject}) throw new Error('cannot inject'); } };
+    waitForTabLoad = async () => landingUrl;
+    sendToTab = async (msg, tabId) => {
+      if (msg.type === 'openref-analyze') return { ok: true, data: { pmid: null, doi: '10.1234/ej.2025.123', pdfUrl: ${JSON.stringify(sgDecl)}, pdfSource: 'meta' } };
+      if (msg.type === 'openref-refresh-url') return { ok: true, url: null };
+      if (msg.type === 'openref-fetch-pdf') { fetches.push(['tab', tabId, msg.url]); return tabFetch(msg.url); }
+    };
+    bgFetchPdf = async (url) => { fetches.push(['ext', url]); return asBg(await extFetch(url)); };
+    postBytes = async (job, key, bytes, how, source) => txt(bytes) + ' ' + how + ' [' + source + ']';
+  `, h.context);
+  h.run = () => vm.runInContext(`viaDoiTab(J, 'KEY', '10.1234/ej.2025.123', null)`, h.context).then(r => ({ ok: r }), e => ({ err: e }));
+  h.opened = () => h.updated.slice(1).map(([, u]) => u); // 1 本目 = DOI ページのタブを DOI へ移した物
+  return h;
+}
+/* 背景タブ（DOI ページ・取り直し = どちらも id 7）を閉じ、listener と規則がすべて外れた */
+function sgCleaned(h, tabs) {
+  same(h.wrListeners.length, 0);
+  same([...h.rules.keys()], []);
+  same(h.removed, Array(tabs).fill(7));
+  same(h.listeners.length, 0);
+}
+const sgPdfArrives = [[0, sgDecl, 'loading'], [1500, sgSigned, null, { responseHeaders: hdrs({ 'Content-Type': 'application/pdf' }) }], [1600, STOP, 'loading'], [1700, STOP, 'complete']];
+test('DOI page: tab fetch with no response + extension 403 challenge → the declared URL is opened once, the detected signed URL is fetched and posted as source=link', async () => {
+  const h = sgDoi({
+    tabFetch: () => sgCors, // 宣言 URL も署名付き URL も、タブ内 fetch は CORS で拒否される
+    extFetch: (url) => (url === sgSigned ? sgPdf : sgCf403),
+    timeline: sgPdfArrives,
+  });
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.equal(r.ok, '%PDF-signed DOI ページ経由・PDF タブ経由・拡張 fetch・www.example-journal.org [link]');
+  same(h.opened(), [sgDecl]); // 取り直しのタブは 1 回だけ・宣言 URL を読込として開いた
+  same(h.context.fetches, [['tab', 7, sgDecl], ['ext', sgDecl], ['tab', 7, sgSigned], ['ext', sgSigned]]);
+  sgCleaned(h, 2);
+});
+test('DOI page: the retry that also ends on the challenge mark fails at once, keeps the first failure in the text, class challenge, one retry only', async () => {
+  // 取り直しのタブは宣言 URL の確認ページ（HTML・complete）のまま。そのタブの URL の取得も 応答なし + 403 challenge
+  const h = sgDoi({ tabFetch: () => sgCors, extFetch: () => sgCf403, timeline: [[0, sgDecl, 'loading'], [800, sgDecl, 'complete']] });
+  const r = await h.run();
+  assert.ok(r.err);
+  assert.equal(r.err.kind, 'challenge');
+  assert.equal(r.err.message, 'タブ内: TypeError: Failed to fetch / 拡張: Error: HTTP 403 / PDF タブ: タブ内: TypeError: Failed to fetch / 拡張: Error: HTTP 403');
+  same(h.opened(), [sgDecl]);
+  assert.equal(h.created.length, 2); // DOI ページのタブ + 取り直しのタブ（重ねない）
+  same(h.context.fetches.length, 4); // 最初の取得 2 本 + 取り直しのタブの URL の取得 2 本
+  assert.ok(h.now() < 3000, 'gave up at ' + h.now() + ' ms'); // 待たずに投げた（HTML の NAV_QUIET_MS を待たない）
+  sgCleaned(h, 2);
+});
+test('DOI page: a retry that fails without a kind keeps the first kind (challenge) and both texts', async () => {
+  // 取り直しのタブが読込を繰り返して期限まで届かない（印なし）→ 最初の取得の印 challenge を残す
+  const t = [];
+  for (let ms = 0; ms < 40000; ms += 1000) t.push([ms, sgDecl, 'loading'], [ms + 500, sgDecl, 'complete']);
+  const h = sgDoi({ tabFetch: (url) => sgCors, extFetch: () => sgCf403, timeline: t });
+  // 取り直しの中の取得は HTML（中継ページ）= 印なしで待ち続ける
+  h.context.extFetch = (url) => (h.context.fetches.length > 2 ? { ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: sgDecl } : sgCf403);
+  const r = await h.run();
+  assert.equal(r.err.kind, 'challenge');
+  assert.match(r.err.message, /^タブ内: TypeError: Failed to fetch \/ 拡張: Error: HTTP 403 \/ PDF タブ: PDF タブが PDF へ届きませんでした/);
+  same(h.opened(), [sgDecl]);
+});
+test('DOI page: no content script (a .pdf landing) + extension 403 challenge → the PDF tab retry runs', async () => {
+  const h = sgDoi({ tabFetch: () => { throw new Error('no tab fetch expected'); }, extFetch: (url) => (url === sgSigned ? sgPdf : sgCf403),
+    timeline: sgPdfArrives, landingUrl: 'https://www.example-journal.org/article/123.pdf', inject: false });
+  // 注入できない .pdf の着地 = その URL を拡張 fetch。宣言は無いので取るのは着地の URL
+  h.context.extFetch = (url) => (url === sgSigned ? sgPdf : Object.assign({}, sgCf403, { url }));
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /PDF タブ経由・拡張 fetch.*\[link\]/);
+  same(h.opened(), ['https://www.example-journal.org/article/123.pdf']);
+  assert.ok(!h.context.fetches.some(f => f[0] === 'tab'));
+});
+/* DOI ページの枝: 取り直し（fetchPdfViaNavigation）を差し替え、失敗の印と中断の扱いを見る */
+function sgDoiNav(navAnswer) {
+  const h = sgDoi({ tabFetch: () => sgCors, extFetch: () => sgCf403 });
+  vm.runInContext(sgHaltDef, h.context);
+  h.context.navAnswer = navAnswer;
+  vm.runInContext(`fetchPdfViaNavigation = async () => {
+    if (navAnswer.halt) throw sgHalt(navAnswer.halt);
+    throw kinded(new Error(navAnswer.fail), navAnswer.kind);
+  };`, h.context);
+  return h;
+}
+for (const [retry, want] of [['stuck', 'stuck'], ['login', 'login'], ['timeout', 'challenge'], [null, 'challenge']]) test(`DOI page: first kind challenge + retry kind ${retry} → ${want}`, async () => {
+  const h = sgDoiNav({ fail: 'PDF タブが PDF へ届きませんでした', kind: retry });
+  const r = await h.run();
+  assert.equal(r.err.kind, want);
+  assert.match(r.err.message, /^タブ内: TypeError: Failed to fetch \/ 拡張: Error: HTTP 403 \/ PDF タブ: PDF タブが PDF へ届きませんでした$/);
+});
+test('DOI page stage: a retry that ends in timeout keeps challenge and the confirm window material (retryStage doi)', async () => {
+  const h = sgDoiNav({ fail: 'PDF の受信が 30 秒止まったため止めました', kind: 'timeout' });
+  vm.runInContext("J.savedDoi = '10.1234/ej.2025.123'; J.page = {};", h.context);
+  const line = await vm.runInContext("runStages(J, 'KEY', [doiTabStage({ stopOnRefuse: true })])", h.context);
+  assert.match(line, /DOI ページ経由: .*PDF タブ: PDF の受信が 30 秒止まったため止めました/);
+  same(vm.runInContext('[J.failClass, J.retryStage]', h.context), ['challenge', 'doi']);
+});
+for (const halt of ['stale', 'connectd']) test(`DOI page: a ${halt === 'stale' ? 'cancel (stale)' : 'connectd timeout'} during the navRetry retry is thrown as it is (not wrapped)`, async () => {
+  const h = sgDoiNav({ halt });
+  const r = await h.run();
+  assert.equal(halt === 'stale' ? r.err.stale : r.err.connectdTimeout, true);
+  assert.doesNotMatch(String(r.err.message), /PDF タブ:/);
+  // 段の実行器も先へ進めない（投げ直す）
+  const s = sgDoiNav({ halt });
+  vm.runInContext("J.savedDoi = '10.1234/ej.2025.123'; J.page = {};", s.context);
+  const e2 = await vm.runInContext("runStages(J, 'KEY', [doiTabStage({ stopOnRefuse: true }), { kind: 'x', sep: '', run: async () => { throw new Error('next stage ran'); } }])", s.context).then(() => null, e => e);
+  assert.equal(halt === 'stale' ? e2.stale : e2.connectdTimeout, true);
+});
+for (const [name, tab, ext, kind] of [
+  ['tab: HTTP 404 + extension: 404', sgPlain(404), sgPlain(404), null],
+  ['tab: HTTP 401', sgPlain(401), sgCf403, 'login'],
+  ['tab: no response + extension: 401', sgCors, sgPlain(401), 'login'],
+  ['tab: timeout + extension: timeout', sgTimeout, sgTimeout, 'timeout'],
+  ['tab: no response + extension: timeout', sgCors, sgTimeout, 'timeout'],
+  ['tab: lost + extension: 403 without a mark', sgLost, sgPlain(403), null],
+  ['tab: 403 + extension: 403 (no marks)', sgPlain(403), sgPlain(403), null],
+]) test(`DOI page: ${name} → no PDF tab retry (the text and the kind as before)`, async () => {
+  const h = sgDoi({ tabFetch: () => tab, extFetch: () => ext, timeline: sgPdfArrives });
+  const r = await h.run();
+  assert.ok(r.err);
+  same(h.opened(), []); // 取り直しのタブを開かない
+  assert.equal(h.created.length, 1); // DOI ページのタブだけ
+  assert.equal(r.err.message, 'タブ内: ' + tab.error + ' / 拡張: ' + ext.error);
+  assert.equal(r.err.kind, kind);
+  sgCleaned(h, 1);
+});
+
+/* 取り直しの間の中断（stale）・connectd の時間切れ（vm の中で作る = halts が見る印つき） */
+const sgHaltDef = `sgHalt = (h) => h === 'stale' ? staleError() : Object.assign(kinded(new Error('connectd の時間切れ'), 'timeout'), { connectdTimeout: true });`;
+/* 論文ページの段（fetchWithPdfTab）: 本物の fetchPdfBytes。取り直し（fetchPdfViaNavigation）は差し替えて呼ばれたかを数える */
+function sgPage(tab, ext, { nav = null, sites = true } = {}) {
+  const h = worker();
+  h.context.answers = { tab, ext };
+  h.context.navCalls = [];
+  h.context.navAnswer = nav;
+  vm.runInContext(sgHaltDef, h.context);
+  vm.runInContext(`
+    J.page = { pdfUrl: ${JSON.stringify(sgDecl)}, pdfSource: 'meta' };
+    J.allSites = ${sites};
+    sendToUserTab = async () => answers.tab;
+    bgFetchPdf = async () => answers.ext;
+    fetchPdfViaNavigation = async (job, url, ctx, injected) => {
+      navCalls.push([url, ctx, injected]);
+      if (navAnswer && navAnswer.halt) throw sgHalt(navAnswer.halt);
+      if (navAnswer && navAnswer.fail) throw Object.assign(new Error(navAnswer.fail), { kind: navAnswer.kind });
+      return navAnswer || { bytes: bin('%PDF-signed'), how: 'PDF タブ経由・拡張', moved: true };
+    };
+    api = async (url) => {
+      fakeApi(url);
+      if (url === '/capture/fetch-oa') throw Object.assign(new Error('oa: 失敗'), { status: 422, body: {} });
+      if (!url.startsWith('/capture/attachment?')) throw new Error('unexpected route ' + url);
+      return { status: 'attached', bytes: 9, doi_check: 'match' };
+    };
+    viaDoiPage = async () => { throw new Error('DOI ページ: 試験では失敗'); };
+  `, h.context);
+  h.run = () => vm.runInContext("attachPdf(J, 'KEY')", h.context);
+  return h;
+}
+test('article page: page fetch with no response + extension 403 challenge → the PDF tab retry attaches as source=link (via=page)', async () => {
+  const h = sgPage(sgCors, sgCf403);
+  const line = await h.run();
+  assert.match(line, /PDF 添付 ✓.*PDF タブ経由/);
+  same(h.context.navCalls, [[sgDecl, 1, true]]);
+  same(h.posts.map(u => [new URLSearchParams(u.split('?')[1]).get('source'), new URLSearchParams(u.split('?')[1]).get('via')]), [['link', 'page']]);
+});
+test('article page: no content script + extension 403 challenge → the PDF tab retry runs', async () => {
+  const h = sgPage(null, sgCf403);
+  vm.runInContext('J.contentScriptOk = false;', h.context);
+  await h.run();
+  same(h.context.navCalls, [[sgDecl, 1, false]]);
+});
+test('article page: the PDF tab retry fails → " / PDF タブ: …" after the first failure; its kind wins, else the first kind', async () => {
+  const h = sgPage(sgCors, sgCf403, { nav: { fail: 'PDF タブが PDF へ届きませんでした', kind: null } });
+  const line = await h.run();
+  assert.match(line, /ブラウザ経由で取れず（ページ内 fetch: TypeError: Failed to fetch \/ 拡張 fetch: Error: HTTP 403 \/ PDF タブ: PDF タブが PDF へ届きませんでした）/);
+  assert.equal(vm.runInContext('J.failClass', h.context), 'challenge');
+  assert.equal(h.context.navCalls.length, 1);
+  const s = sgPage(sgCors, sgCf403, { nav: { fail: 'PDF タブが PDF へ届きませんでした', kind: 'stuck' } });
+  await s.run();
+  assert.equal(vm.runInContext('J.failClass', s.context), 'stuck');
+});
+test('article page: a retry (sent by the challenge mark) that ends in timeout keeps the first kind challenge and the confirm window material', async () => {
+  const h = sgPage(sgCors, sgCf403, { nav: { fail: 'PDF の受信が 30 秒止まったため止めました', kind: 'timeout' } });
+  const line = await h.run();
+  assert.match(line, /PDF タブ: PDF の受信が 30 秒止まったため止めました/);
+  same(vm.runInContext('[J.failClass, J.retryStage]', h.context), ['challenge', 'pdf']);
+  // 最初の取得に印が無い（応答なし + 印なし 403）なら取り直しの timeout を採る（ほかの組は今のまま）
+  const n = sgPage(sgCors, sgPlain(403), { nav: { fail: 'PDF の受信が 30 秒止まったため止めました', kind: 'timeout' } });
+  await n.run();
+  assert.equal(vm.runInContext('J.failClass', n.context), 'timeout');
+});
+test('article page: HTML-sent retries keep the old rule (a timeout of the retry still wins over the first kind)', async () => {
+  const h = sgPage({ ok: false, error: 'Error: PDF ではない応答', html: true, httpStatus: 0, url: sgDecl, challenge: true }, sgPlain(404),
+    { nav: { fail: 'PDF の受信が 30 秒止まったため止めました', kind: 'timeout' } });
+  await h.run();
+  assert.equal(vm.runInContext('J.failClass', h.context), 'timeout'); // 前の版と同じ
+});
+for (const halt of ['stale', 'connectd']) test(`article page: a ${halt === 'stale' ? 'cancel (stale)' : 'connectd timeout'} during the navRetry retry is thrown as it is (no next stage)`, async () => {
+  const h = sgPage(sgCors, sgCf403, { nav: { halt } });
+  const err = await h.run().then(() => null, e => e);
+  assert.ok(err);
+  assert.equal(halt === 'stale' ? err.stale : err.connectdTimeout, true);
+  assert.doesNotMatch(String(err.message), /PDF タブ:/);
+  same(h.posts, []); // OpenCarrel 側の段へ進まない
+});
+for (const [name, tab, ext, opts] of [
+  ['page: HTTP 404 + extension: 404', sgPlain(404), sgPlain(404), {}],
+  ['page: HTTP 401', sgPlain(401), sgCf403, {}],
+  ['page: timeout + extension: timeout', sgTimeout, sgTimeout, {}],
+  ['page: lost + extension: 403 without a mark', sgLost, sgPlain(403), {}],
+  ['no response + challenge, but no all-sites permission', sgCors, sgCf403, { sites: false }],
+]) test(`article page: ${name} → no PDF tab retry`, async () => {
+  const h = sgPage(tab, ext, opts);
+  const line = await h.run();
+  same(h.context.navCalls, []);
+  assert.doesNotMatch(line, /PDF タブ:/);
 });
 
 /* 工程の終わり・中断・service worker の起動 */
@@ -3422,7 +4480,7 @@ function c8Kit(env) {
       return c8PrevSend(msg, tabId);
     };
     const c8PrevBg = bgFetchPdf;
-    bgFetchPdf = async (url, follow) => { if (typeof c8Answer === 'function') { c8Fetched.push(['bg', null, url]); return c8Answer(url, 'bg'); } return c8PrevBg(url, follow); };
+    bgFetchPdf = async (url, follow) => { if (typeof c8Answer === 'function') { c8Fetched.push(['bg', null, url]); return asBg(await c8Answer(url, 'bg')); } return c8PrevBg(url, follow); };
     const c8PrevApi = api;
     api = async (p, o) => (typeof c8Api === 'function' && p.startsWith('/capture/attachment')) ? c8Api(p, o) : c8PrevApi(p, o);`, sw);
   kit.waiting = () => vm.runInContext('!!(liveJob && liveJob.wake)', sw);
@@ -4171,7 +5229,7 @@ const K16 = [
   ['save', 'page: attach refused (409) stops', { page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: k16Err('別の論文の PDF です', { status: 409 }), oa: { source: 'x' } }],
   ['save', 'page: attach refused (422 unverified) stops', { page: { pdfUrl: K16_PDF, pdfSource: 'link' }, fetch: k16Bytes(), attach: k16Err('DOI を確認できません', { status: 422, body: { status: 'unverified' } }), oa: { source: 'x' } }],
   ['save', 'page: connectd timeout on attach halts', { page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: k16Err('OpenCarrel（connectd）の /capture/attachment が 120 秒以内に応答しません', { connectdTimeout: true, path: '/capture/attachment' }) }],
-  ['save', 'page: HTML + all-sites + declared → PDF tab (moved → link)', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'PDF ではない応答', html: true, kind: 'login' }, nav: { b64: btoa('%PDF-k16'), how: 'PDF タブ経由・タブ内', moved: true }, attach: { status: 'attached', bytes: 8 } }],
+  ['save', 'page: HTML + all-sites + declared → PDF tab (moved → link)', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'PDF ではない応答', html: true, kind: 'login' }, nav: { bytes: bin('%PDF-k16'), how: 'PDF タブ経由・タブ内', moved: true }, attach: { status: 'attached', bytes: 8 } }],
   ['save', 'page: HTML without all-sites → no PDF tab', { page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'PDF ではない応答', html: true, kind: null }, oa: { source: 'pmc' } }],
   ['save', 'page: HTML + all-sites but a page link → no PDF tab', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'link' }, fetch: { bytes: null, error: 'PDF ではない応答', html: true, kind: null }, oa: { source: 'pmc' } }],
   ['save', 'page: PDF tab fails (login) → server → DOI tab fails', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'PDF ではない応答', html: true, kind: null }, nav: k16Err('PDF タブが PDF へ届きませんでした', { kind: 'login' }), oa: k16Err('oa: 失敗'), via: { doi: k16Err('着地ページに PDF の宣言がありません', { kind: 'no_pdf' }) } }],
@@ -4183,7 +5241,6 @@ const K16 = [
   // 段の run が想定外の例外を投げたとき: 前の実装と同じ終わり方
   ['save', 'page: fetch throws an unexpected error → the save ends with that error', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Err('Invalid character'), oa: { source: 'x' } }],
   ['save', 'page: connectd answers null to the attachment → 転送失敗 and on to the server and the DOI page', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: { __null: true }, oa: k16Err('oa: 失敗') }],
-  ['save', 'page: the PDF tab returns broken base64 → a PDF tab line', { allSites: true, page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'html', html: true, kind: null }, nav: { b64: '%%%', how: 'PDF タブ経由・タブ内', moved: false }, oa: k16Err('oa: 失敗') }],
   ['save', 'server: connectd answers null to fetch-oa → an OpenCarrel line', { oa: { __null: true } }],
   ['save', 'PMC: an unexpected error is a PMC line', { allSites: true, page: { pmcUrl: K16_PMC, pmid: '21620466' }, via: { pmc: k16Err('Cannot read properties of undefined') }, oa: { source: 'x' } }],
   ['save', 'no PDF link: PMC skipped without all-sites', { page: { pmcUrl: K16_PMC, pmid: '21620466' }, oa: k16Err('oa: 失敗') }],
@@ -4199,14 +5256,13 @@ const K16 = [
   ['retry', 'pdf: unknown attach status is the result', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: { status: 'weird' } }],
   ['retry', 'pdf: attach 500 ends the retry', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { ...k16Bytes(), kind: 'login' }, attach: k16Err('HTTP 500', { status: 500 }) }],
   ['retry', 'pdf: attach refused', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: k16Err('別の論文の PDF です', { status: 409 }) }],
-  ['retry', 'pdf: HTML → PDF tab without the all-sites / declared gate', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'link' }, fetch: { bytes: null, error: 'html', html: true, kind: 'login' }, nav: { b64: btoa('%PDF-k16'), how: 'PDF タブ経由・拡張', moved: false }, attach: { status: 'attached', bytes: 8 } }],
+  ['retry', 'pdf: HTML → PDF tab without the all-sites / declared gate', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'link' }, fetch: { bytes: null, error: 'html', html: true, kind: 'login' }, nav: { bytes: bin('%PDF-k16'), how: 'PDF タブ経由・拡張', moved: false }, attach: { status: 'attached', bytes: 8 } }],
   ['retry', 'pdf: fetch fails (not HTML)', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'HTTP 403', html: false, kind: null } }],
   ['retry', 'pdf: PDF tab fails', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'html', html: true, kind: null }, nav: k16Err('PDF タブが PDF へ届きませんでした', { kind: 'stuck' }) }],
   ['retry', 'pdf: through the proxy prefix', { retry: 'pdf', proxy: 'https://login.ezproxy.u.ac.jp/login?url=', page: { pdfUrl: 'https://www-sciencedirect-com.ezproxy.u.ac.jp/science/article/pii/S1/pdfft', pdfSource: 'sciencedirect' }, fetch: k16Bytes(), attach: { status: 'attached', bytes: 2048 } }],
   ['retry', 'pdf: connectd timeout halts', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Bytes(), attach: k16Err('OpenCarrel（connectd）の /capture/attachment が 120 秒以内に応答しません', { connectdTimeout: true, path: '/capture/attachment' }) }],
   ['retry', 'pdf: fetch throws an unexpected error → the retry ends with that error', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: k16Err('Invalid character') }],
   ['retry', 'pdf: connectd answers null to the attachment → the raw error ends the retry', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { ...k16Bytes(), kind: 'login' }, attach: { __null: true } }],
-  ['retry', 'pdf: the PDF tab returns broken base64', { retry: 'pdf', page: { pdfUrl: K16_PDF, pdfSource: 'meta' }, fetch: { bytes: null, error: 'html', html: true, kind: null }, nav: { b64: '%%%', how: 'PDF タブ経由・タブ内', moved: false } }],
   ['retry', 'pmc: succeeds', { retry: 'pmc', page: { pmcUrl: K16_PMC, pmid: '21620466' }, via: { pmc: 'PMC 本文経由で添付 ✓' } }],
   ['retry', 'pmc: fails', { retry: 'pmc', page: { pmcUrl: K16_PMC, pmid: '21620466' }, via: { pmc: k16Err('PMC 本文の識別子を確認できません', { kind: 'challenge' }) } }],
   ['retry', 'pmc: refused', { retry: 'pmc', page: { pmcUrl: K16_PMC, pmid: '21620466' }, via: { pmc: k16Err('別の論文の PDF です', { status: 409 }) } }],
@@ -4223,12 +5279,10 @@ const K16 = [
 const K16_GOLD = {
   "save|page: fetch throws an unexpected error → the save ends with that error": {"threw": "Invalid character", "stale": false, "connectdTimeout": false, "failClass": null, "retryStage": null, "ok": false, "prog": [], "api": [], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": []},
   "save|page: connectd answers null to the attachment → 転送失敗 and on to the server and the DOI page": {"line": "書誌は保存済み。PDF は取得できませんでした — 転送失敗（Cannot read properties of null (reading 'doi_check')・2 KB）\nOpenCarrel 側: oa: 失敗\nDOI ページ経由: doi の背景タブ: 失敗\n誌面で PDF を開いた状態でもう一度 Capture するか、DL して OpenCarrel へドロップしてください", "failClass": null, "retryStage": null, "ok": false, "prog": ["PDF を OpenCarrel へ転送中…（2 KB）", "転送失敗（Cannot read properties of null (reading 'doi_check')・2 KB） → OpenCarrel 側で取得を試行…（PMC / Unpaywall / Crossref / DOI 着地ページ）"], "api": ["/capture/attachment?key=KEY&source=meta&via=page", "/capture/fetch-oa"], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": [["doi", "10.1234/k16", null, null]]},
-  "save|page: the PDF tab returns broken base64 → a PDF tab line": {"line": "書誌は保存済み。PDF は取得できませんでした — ブラウザ経由で取れず（html / PDF タブ: Invalid character）\nOpenCarrel 側: oa: 失敗\nDOI ページ経由: doi の背景タブ: 失敗\n誌面で PDF を開いた状態でもう一度 Capture するか、DL して OpenCarrel へドロップしてください", "failClass": null, "retryStage": null, "ok": false, "prog": ["ブラウザ経由で取れず（html / PDF タブ: Invalid character） → OpenCarrel 側で取得を試行…（PMC / Unpaywall / Crossref / DOI 着地ページ）"], "api": ["/capture/fetch-oa"], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [["https://pub.example.org/t/paper.pdf", 1, true]], "via": [["doi", "10.1234/k16", null, null]]},
   "save|server: connectd answers null to fetch-oa → an OpenCarrel line": {"line": "書誌は保存済み。PDF は取得できませんでした — ページに PDF リンクなし\nOpenCarrel 側: 応答が不明（null）\nDOI ページ経由: 全サイトへのアクセス許可が無いため未試行（拡張の設定 = アイコンを右クリック → オプション で許可できます）\n誌面で PDF を開いた状態でもう一度 Capture するか、DL して OpenCarrel へドロップしてください", "failClass": null, "retryStage": null, "ok": false, "prog": ["ページに PDF リンクなし → OpenCarrel 側で取得を試行…（PMC / Unpaywall / Crossref / DOI 着地ページ）"], "api": ["/capture/fetch-oa"], "fetch": [], "nav": [], "via": []},
   "save|PMC: an unexpected error is a PMC line": {"line": "PDF 添付 ✓（取得元: x）", "failClass": null, "retryStage": null, "ok": true, "prog": ["ページに PDF リンクなし / PMC 本文経由: Cannot read properties of undefined → OpenCarrel 側で取得を試行…（PMC / Unpaywall / Crossref / DOI 着地ページ）"], "api": ["/capture/fetch-oa"], "fetch": [], "nav": [], "via": [["pmc", "10.1234/k16", "https://pmc.ncbi.nlm.nih.gov/articles/pmid/21620466/", "21620466"]]},
   "retry|pdf: fetch throws an unexpected error → the retry ends with that error": {"threw": "Invalid character", "stale": false, "connectdTimeout": false, "failClass": null, "retryStage": null, "ok": false, "prog": [], "api": [], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": []},
   "retry|pdf: connectd answers null to the attachment → the raw error ends the retry": {"line": "書誌は保存済み。PDF は取得できませんでした — Cannot read properties of null (reading 'doi_check')\n分類: 購読なし・ログインが要る → ブラウザで PDF を開いて（ログインして）から、その PDF タブで Capture", "failClass": "login", "retryStage": "pdf", "ok": false, "prog": ["PDF を OpenCarrel へ転送中…（ページ内 fetch・pub.example.org）"], "api": ["/capture/attachment?key=KEY&source=meta&via=page"], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": []},
-  "retry|pdf: the PDF tab returns broken base64": {"line": "書誌は保存済み。PDF は取得できませんでした — ブラウザ経由で取れず（html / PDF タブ: Invalid character）", "failClass": null, "retryStage": null, "ok": false, "prog": [], "api": [], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [["https://pub.example.org/t/paper.pdf", 1, true]], "via": []},
   "save|page link fails (login) then PMC refused (422): the class comes from the PMC stage alone": {"line": "書誌は保存済み。PDF は添付しませんでした — DOI を確認できません", "failClass": null, "retryStage": null, "ok": false, "prog": [], "api": [], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": [["pmc", "10.1234/k16", "https://pmc.ncbi.nlm.nih.gov/articles/pmid/21620466/", "21620466"]]},
   "save|page: attached (DOI unchecked)": {"line": "PDF 添付 ✓（ページ内 fetch・2 KB・DOI 未確認）", "failClass": null, "retryStage": null, "ok": true, "prog": ["PDF を OpenCarrel へ転送中…（2 KB）"], "api": ["/capture/attachment?key=KEY&source=meta&via=page"], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": []},
   "save|page: attached_additional": {"line": "PDF を 2 本目として添付 ✓（既存添付と別ファイル・2 KB）", "failClass": null, "retryStage": null, "ok": true, "prog": ["PDF を OpenCarrel へ転送中…（2 KB）"], "api": ["/capture/attachment?key=KEY&source=meta&via=page"], "fetch": ["https://pub.example.org/t/paper.pdf"], "nav": [], "via": []},
@@ -4379,7 +5433,7 @@ for (const [status, extra, want, cls, ok] of [
   const h = worker();
   h.context.answer = Object.assign({ status, key: 'K2', title: 'T' }, extra);
   vm.runInContext(`J.page = { pdfUrl: 'https://x.example.org/a.pdf', url: 'https://x.example.org/a.pdf', title: 'T' }; J.contentScriptOk = false;
-    bgFetchPdf = async () => ({ ok: true, b64: btoa('%PDF-test') }); api = async () => answer;`, h.context);
+    bgFetchPdf = async () => ({ ok: true, bytes: bin('%PDF-test') }); api = async () => answer;`, h.context);
   const r = clone(await vm.runInContext('ingestPdfFlow(J)', h.context));
   same([r.done, r.line.split('\n'), r.head === r.line, r.cls, vm.runInContext('J.ok', h.context)], [true, want, true, cls, ok]);
 });
@@ -4655,7 +5709,7 @@ test('the stub reason that connectd sends (main.rs) starts with the prefix the e
   const h = worker();
   h.context.answer = { status: 'duplicate', key: 'K2', title: 'T', has_pdf: true, reason: found[0] };
   vm.runInContext(`J.page = { pdfUrl: 'https://x.example.org/a.pdf', url: 'https://x.example.org/a.pdf', title: 'T' }; J.contentScriptOk = false;
-    bgFetchPdf = async () => ({ ok: true, b64: btoa('%PDF-test') }); api = async () => answer;`, h.context);
+    bgFetchPdf = async () => ({ ok: true, bytes: bin('%PDF-test') }); api = async () => answer;`, h.context);
   const r = clone(await vm.runInContext('ingestPdfFlow(J)', h.context));
   same([r.line.split('\n')[0], r.cls], ['書誌 ？（要確認） ・ PDF ✓', 'warn']);
 });
@@ -4665,7 +5719,7 @@ async function pdfTabSave({ pdfAnswer, bgOk = true, saveThrows = null }) {
   h.context.pdfAnswer = pdfAnswer;
   h.context.bgOk = bgOk;
   h.context.saveThrows = saveThrows;
-  vm.runInContext(`bgFetchPdf = async () => (bgOk ? { ok: true, b64: btoa('%PDF-test') } : { ok: false, error: 'HTTP 403', httpStatus: 403 });
+  vm.runInContext(`bgFetchPdf = async () => (bgOk ? { ok: true, bytes: bin('%PDF-test') } : { ok: false, error: 'HTTP 403', httpStatus: 403 });
     const api0 = api; api = async (url, opts) => {
       if (url.startsWith('/capture/pdf?')) { fakeApi(url); if (pdfAnswer && pdfAnswer.__throw) throw Object.assign(new Error(pdfAnswer.message), pdfAnswer.extra || {}); return pdfAnswer; }
       if (url === '/capture/save' && saveThrows) { fakeApi(url); throw Object.assign(new Error(saveThrows.message), saveThrows.extra || {}); }
@@ -4689,4 +5743,1103 @@ test('the PDF counts as posted only from the /capture/pdf request (a PDF-tab fet
 test('/capture/pdf answering {} shows the answer itself on line 2 (not "undefined undefined")', async () => {
   const h = await pdfTabSave({ pdfAnswer: {} });
   same([h.record().state, h.record().line, h.record().cls], ['done', '書誌 ？ ・ PDF ？（応答が不明）\n応答: {}', 'warn']);
+});
+
+/* ===== 着地ページの読込が終わらない（head の同期の script が届かない等）: 読込中の文書を読む（waitForTabLoad の early） =====
+   timeline の読込は complete まで進まない型を作る。注入（executeScript）は [時刻, タブの URL, 状態, injectImmediately] を injects に残し、
+   解析は read(タブの URL, 時刻, 状態) を返す。5 秒以上のタイマー（期限）は注入・解析と短いタイマーのたびに、時刻を過ぎた物から発火する（due）。
+   defer = この ms の短いタイマーは発火させず h.deferred に残す（手で起こす） */
+const slowHost = 'journals.example.net';
+const slowDoi = '10.5555/slow-landing-1';
+const slowPage = 'https://' + slowHost + '/doi/full/' + slowDoi;
+const slowPdf = 'https://' + slowHost + '/doi/pdf/' + slowDoi;
+const slowDoiUrl = 'https://doi.org/' + slowDoi;
+const slowStart = (landingUrl = slowPage, at = 1000) => [[0, 'about:blank', 'complete'], [0, slowDoiUrl, 'loading'], [at, landingUrl, 'loading']];
+function slowLanding(t, read, { route = 'null', doi = slowDoi } = {}) {
+  const h = worker();
+  vm.runInContext('J.allSites = true;', h.context);
+  h.timeline(t);
+  const born = [];
+  const st = h.context.setTimeout;
+  h.deferred = [];
+  h.context.setTimeout = (f, ms) => {
+    if (ms === h.defer) { h.deferred.push(f); return 0; }
+    const at = h.now();
+    const id = st(ms < 5000 ? () => { h.context.due(); f(); } : f, ms);
+    if (id) born[id - 1] = at;
+    return id;
+  };
+  h.context.due = () => {
+    for (let i = 0; i < h.longTimers.length; i++) {
+      const x = h.longTimers[i];
+      if (!x.cleared && !x.fired && born[i] + x.ms <= h.now()) { x.fired = true; x.f(); }
+    }
+  };
+  Object.assign(h.context, { read, injects: [], fetches: [], lines: [] });
+  vm.runInContext(`
+    const progress0 = progress;
+    progress = (job, p) => { lines.push(typeof p === 'string' ? p : p.line); return progress0(job, p); };
+    chrome.scripting = { executeScript: async (o) => { const s = await chrome.tabs.get(o.target.tabId); injects.push([Date.now(), s.url, s.status, !!o.injectImmediately]); due(); } };
+    sendToTab = async (msg, id) => {
+      if (msg.type === 'openref-refresh-url') return { ok: true, url: null };
+      const s = await chrome.tabs.get(id);
+      due();
+      return { ok: true, data: Object.assign({ pmid: null, doi: null, pdfUrl: null, pdfSource: null, url: s.url }, read(s.url, Date.now(), s.status)) };
+    };
+    fetchPdfViaTabThenBg = async (job, id, url, injected, where) => { fetches.push([id, url, injected, where]); return { bytes: bin('%PDF-test'), how: 'タブ内' }; };
+    postBytes = async (job, key, bytes, how, source) => how + ' [' + source + ']';
+  `, h.context);
+  h.run = () => realTimeout(vm.runInContext(`viaDoiTab(J, 'KEY', ${doi === null ? 'null' : JSON.stringify(doi)}, ${route})`, h.context).then(r => ({ ok: r }), e => ({ err: e })), 3000);
+  return h;
+}
+const declares = (pdfUrl = slowPdf, pdfSource = 'meta', doi = slowDoi) => ({ doi, pdfUrl, pdfSource });
+const SLOW_LOOK = '：着地ページ（' + slowHost + '）の読込が終わらないため、読めた範囲で PDF の宣言を探しています…';
+
+test('a landing that never completes: the loading document is read 4 s after its load began (injectImmediately) and its declared PDF is fetched', async () => {
+  const h = slowLanding(slowStart(), (url, now) => (url === slowPage && now >= 10000 ? declares() : {}));
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /^DOI ページ経由・タブ内 fetch・journals\.example\.net \[meta\]$/);
+  same(h.context.fetches, [[7, slowPdf, true, slowHost + '・認証済み session']]);
+  const inj = h.context.injects;
+  assert.ok(inj.length >= 2 && inj.every(x => x[1] === slowPage && x[2] === 'loading' && x[3] === true), JSON.stringify(inj));
+  assert.ok(inj[0][0] >= 4000, 'read at ' + inj[0][0] + ' ms'); // 読込の始まりから 4 秒より前には読まない
+  assert.ok(h.now() < 40000, 'went on at ' + h.now() + ' ms'); // 完了も期限も待たない
+  assert.ok(h.context.lines.includes('DOI ページ経由' + SLOW_LOOK), JSON.stringify(h.context.lines));
+  cleaned(h);
+});
+/* 読込中の文書で Thieme の DOI の入口かどうか（isThiemeEntryUrl）は受け入れを変えない（入口は宣言が無ければ relay・あれば accept = 完了後と同じ）。
+   ここで確かめるのは、論文ページの規則（pdfSource thieme）が宣言として受けられること・入口のリンク拾い（link）は受けないこと */
+test('a landing that never completes: a Thieme article page (PDF by the Thieme rule) is accepted early; a link-scraped PDF on the DOI entry page is not', async () => {
+  const entry = 'http://www.thieme-connect.de/DOI/DOI?10.5555/slow-landing-2';
+  const abs = 'https://www.thieme-connect.com/products/ejournals/abstract/10.5555/slow-landing-2';
+  const thPdf = 'https://www.thieme-connect.com/products/ejournals/pdf/10.5555/slow-landing-2.pdf';
+  const t = slowStart(entry).concat([[9000, abs, 'loading']]);
+  const h = slowLanding(t, (url) => (url === entry ? declares(thPdf, 'link', '10.5555/slow-landing-2') // 入口のリンク拾い = 宣言ではない
+    : url === abs ? declares(thPdf, 'thieme', '10.5555/slow-landing-2') : {}), { doi: '10.5555/slow-landing-2' });
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /タブ内 fetch・www\.thieme-connect\.com \[thieme\]$/);
+  same(h.context.fetches, [[7, thPdf, true, 'www.thieme-connect.com・認証済み session']]);
+  same([...new Set(h.context.injects.map(x => x[1]))], [entry, abs]); // 入口も読んだが、進んだのは論文ページで
+  assert.ok(h.context.injects.every(x => x[2] === 'loading' && x[3]));
+});
+test('a landing that completes within 4 s is not read early: one ordinary injection after the load', async () => {
+  const h = slowLanding(slowStart().concat([[3000, slowPage, 'complete']]), () => declares());
+  const r = await h.run();
+  assert.match(r.ok, /\[meta\]$/);
+  same(h.context.injects.map(x => x.slice(1)), [[slowPage, 'complete', false]]);
+  assert.ok(!h.context.lines.some(l => l.includes('読めた範囲')), JSON.stringify(h.context.lines));
+});
+test('a loading document without a declaration concludes nothing: the wait goes on and the completed page is used', async () => {
+  const h = slowLanding(slowStart().concat([[20000, slowPage, 'complete']]), (url, now, status) => (status === 'complete' ? declares() : { doi: slowDoi }));
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /\[meta\]$/);
+  const inj = h.context.injects;
+  assert.ok(inj.length >= 3, JSON.stringify(inj));
+  assert.ok(inj.slice(0, -1).every(x => x[2] === 'loading' && x[3]), JSON.stringify(inj));
+  same(inj.at(-1).slice(1), [slowPage, 'complete', false]); // 完了の後は今までどおりの注入と解析
+  assert.ok(!h.context.lines.some(l => /転送を待っています/.test(l)), JSON.stringify(h.context.lines)); // 中継の待ちに入らない
+});
+for (const [name, read, route, landingUrl, text] of [
+  ['identifiers but no declaration', () => ({ doi: slowDoi }), 'null', slowPage,
+    '着地ページ（' + slowHost + '）の読込が 40 秒で終わらず、読めた範囲に PDF の宣言がありません'],
+  ['nothing readable yet (no identifiers)', () => ({}), 'null', slowPage,
+    '着地ページ（' + slowHost + '）の読込が 40 秒で終わらず、読めた範囲に PDF の宣言がありません'],
+  ['a PMC page of another PMID', () => ({ pmid: '99999999', pdfUrl: pmcPdf, pdfSource: 'meta' }), pmcRoute, pmcPage,
+    '着地ページ（pmc.ncbi.nlm.nih.gov）の読込が 40 秒で終わらず、読めた範囲の識別子が保存対象と一致しません'],
+  ['the right PMID on a non-PMC host', () => pmcReal.data, pmcRoute, 'https://mirror.example.org/articles/PMC3062508/',
+    '着地ページ（mirror.example.org）の読込が 40 秒で終わらず、読めた範囲の識別子が保存対象と一致しません'],
+]) test(`a landing that never completes with ${name}: no early step, the 40 s deadline says what was read (not "no PDF" / "stuck")`, async () => {
+  const h = slowLanding(slowStart(landingUrl), read, { route, doi: route === 'null' ? slowDoi : null });
+  const r = await h.run();
+  assert.ok(r.err, 'should fail: ' + r.ok);
+  assert.equal(r.err.message, text);
+  same([r.err.kind, r.err.sent], [undefined, undefined]); // 分類しない（no_pdf・stuck にしない）
+  assert.ok(h.now() >= 40000 && h.now() < 43000, 'gave up at ' + h.now() + ' ms');
+  same(h.context.fetches, []);
+  assert.ok(h.context.injects.length >= 10 && h.context.injects.every(x => x[2] === 'loading' && x[3]));
+  assert.ok(!h.context.lines.some(l => /転送を待っています/.test(l)));
+  same(h.removed, [7]);
+});
+test('PMC route: a loading PMC page with the right PMID and declaration is accepted early', async () => {
+  const h = slowLanding(slowStart(pmcPage), () => pmcReal.data, { route: pmcRoute, doi: null });
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /^PMC 本文経由・タブ内 fetch・pmc\.ncbi\.nlm\.nih\.gov \[meta\]$/);
+  assert.ok(h.context.lines.includes('PMC 本文経由：着地ページ（pmc.ncbi.nlm.nih.gov）の読込が終わらないため、読めた範囲で PDF の宣言を探しています…'));
+});
+test('a landing that never completes and was not read (no http page) keeps the old deadline text', async () => {
+  const h = slowLanding([[0, 'about:blank', 'complete'], [0, 'chrome-error://chromewebdata/', 'loading']], () => declares());
+  const r = await h.run();
+  assert.ok(r.err, 'should fail: ' + JSON.stringify(r));
+  assert.equal(r.err.message, 'DOI ページの読込が 40 秒以内に終わりません');
+  assert.ok(h.now() >= 40000 && h.now() < 43000, 'gave up at ' + h.now() + ' ms'); // http(s) へ移るかを 2 秒ごとに見直しながら期限まで
+  same(h.context.injects, []);
+});
+test('a tab whose URL turns http(s) without another loading event is read once it does (the early read is re-checked, not dropped)', async () => {
+  const h = slowLanding([[0, 'about:blank', 'complete'], [0, 'about:blank', 'loading'], [6000, slowPage, '+url']], (url) => (url === slowPage ? declares() : {}));
+  const r = await h.run();
+  assert.ok(r.ok, String((r.err && r.err.message) || JSON.stringify(r)));
+  assert.match(r.ok, /\[meta\]$/);
+  same(h.context.injects.map(x => x.slice(1)), [[slowPage, 'loading', true]]);
+  assert.ok(h.context.injects[0][0] >= 6000 && h.now() < 10000, 'read at ' + h.context.injects[0][0] + ' ms');
+});
+test('a loading document with identifiers and only a link-scraped .pdf is not accepted early; after the load it ends as no declaration (link not used)', async () => {
+  const h = slowLanding(slowStart().concat([[20000, slowPage, 'complete']]), () => declares(slowPdf, 'link'));
+  const r = await h.run();
+  assert.ok(r.err, 'should fail: ' + r.ok);
+  assert.equal(r.err.message, '着地ページ（' + slowHost + '）に PDF の宣言（citation_pdf_url 等）がありません（ページ上の .pdf リンクは本体とは限らないため使いません）');
+  same([r.err.kind, h.context.fetches], ['no_pdf', []]);
+  const inj = h.context.injects;
+  assert.ok(inj.length >= 3 && inj.slice(0, -1).every(x => x[2] === 'loading' && x[3]), JSON.stringify(inj)); // 読込中も読んだが受けなかった
+  same(inj.at(-1).slice(1), [slowPage, 'complete', false]);
+});
+/* 読込中の文書の判定は、読んだ文書自身の URL で（タブの URL は次のページへ移り始めていることがある） */
+const slowMirror = 'https://mirror.example.org/articles/PMC3062508/';
+test('early read: a document whose own URL is another host than the tab (PMC route) is not accepted; the deadline names the tab\'s page', async () => {
+  const h = slowLanding(slowStart(pmcPage), () => Object.assign({}, pmcReal.data, { url: slowMirror }), { route: pmcRoute, doi: null });
+  const r = await h.run();
+  assert.ok(r.err, 'should fail: ' + r.ok);
+  assert.equal(r.err.message, '着地ページ（pmc.ncbi.nlm.nih.gov）の読込が 40 秒以内に終わりません');
+  same(h.context.fetches, []);
+  assert.ok(h.context.injects.length >= 10 && h.context.injects.every(x => x[1] === pmcPage && x[2] === 'loading' && x[3]));
+});
+test('early read: the accepted landing is the document\'s own URL; a document without a URL is not accepted early', async () => {
+  // 受けたときの着地 = 文書の URL（タブの URL は次のページへ移り始めている = 取得元の行もログイン画面の判定も文書の側で）
+  const h = slowLanding(slowStart('https://gateway.example.com/r/1'), () => Object.assign(declares(), { url: slowPage }));
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  same(h.context.fetches, [[7, slowPdf, true, slowHost + '・認証済み session']]);
+  assert.ok(h.context.injects.every(x => x[2] === 'loading' && x[3]));
+  const none = slowLanding(slowStart().concat([[20000, slowPage, 'complete']]), () => Object.assign(declares(), { url: undefined }));
+  const r2 = await none.run();
+  assert.ok(r2.ok, String(r2.err && r2.err.message));
+  const inj = none.context.injects;
+  assert.ok(inj.length >= 3 && inj.slice(0, -1).every(x => x[2] === 'loading' && x[3]), JSON.stringify(inj));
+  same(inj.at(-1).slice(1), [slowPage, 'complete', false]); // 完了を待って今までどおりの解析で受けた
+});
+test('early read on the PMC route: the target DOI is known but the loading page\'s DOI is not readable yet → wait for the load to complete', async () => {
+  const h = slowLanding(slowStart(pmcPage).concat([[20000, pmcPage, 'complete']]),
+    (url, now, status) => (status === 'complete' ? pmcReal.data : Object.assign({}, pmcReal.data, { doi: null })),
+    { route: pmcRoute, doi: pmcReal.data.doi });
+  const r = await h.run();
+  assert.ok(r.ok, String(r.err && r.err.message));
+  assert.match(r.ok, /^PMC 本文経由・タブ内 fetch・pmc\.ncbi\.nlm\.nih\.gov \[meta\]$/);
+  const inj = h.context.injects;
+  assert.ok(inj.length >= 3 && inj.slice(0, -1).every(x => x[2] === 'loading' && x[3]), JSON.stringify(inj));
+  same(inj.at(-1).slice(1), [pmcPage, 'complete', false]);
+  assert.ok(h.now() >= 20000);
+});
+test('the deadline text does not name the previous page: read on one host, then the tab moved to another just before the deadline', async () => {
+  const sso = 'https://login.example.org/sso?return=x';
+  const h = slowLanding(slowStart().concat([[39000, sso, 'loading']]), (url) => (url === slowPage ? { doi: slowDoi } : {}));
+  const r = await h.run();
+  assert.ok(r.err, 'should fail: ' + r.ok);
+  assert.equal(r.err.message, '着地ページ（login.example.org）の読込が 40 秒以内に終わりません');
+  assert.ok(h.context.injects.length >= 10 && h.context.injects.every(x => x[1] === slowPage)); // 前のページは読んだ・移った先は読む前に期限
+});
+/* 待ちが終わった後に返ってきた読込中の文書の結果は捨てる（次の回が前のページの結果で進まない）。読込の完了の後は読まない */
+function heldProbe(h) {
+  h.context.held = null;
+  vm.runInContext(`const send1 = sendToTab; var holdOnce = true;
+    sendToTab = async (msg, id) => {
+      const r = await send1(msg, id);
+      const s = await chrome.tabs.get(id);
+      if (msg.type === 'openref-analyze' && s.status === 'loading' && holdOnce) { holdOnce = false; await new Promise(res => { held = res; }); }
+      return r;
+    };`, h.context);
+}
+const fireDue = (h) => h.context.setTimeout(() => {}, 1); // 時刻を進めて timeline の知らせを配る
+test('a probe that answers after the wait already ended is dropped: the next round does not use the previous page\'s result', async () => {
+  const next = 'https://www.example.com/next/' + slowDoi;
+  const t = slowStart().concat([[9000, slowPage, 'complete'], [12000, next, 'loading'], [12500, next, 'complete']]);
+  const h = slowLanding(t, (url, now, status) => (url === slowPage ? (status === 'loading' ? declares() : {}) : { doi: slowDoi }));
+  heldProbe(h);
+  const inj0 = h.context.injects;
+  const st = h.context.chrome.scripting.executeScript;
+  h.context.chrome.scripting.executeScript = async (o) => { await st(o); if (inj0.at(-1)[2] === 'complete' && h.context.held) { const f = h.context.held; h.context.held = null; f(); } };
+  const run = h.run();
+  await until(() => h.context.held);
+  h.advance(1500); fireDue(h); // 9000 を過ぎる = 着地ページの完了（読込中の解析は返っていない）
+  const r = await run;
+  assert.ok(r.err, 'should fail: ' + JSON.stringify(r.ok));
+  assert.equal(r.err.message, '着地ページ（www.example.com）に PDF の宣言（citation_pdf_url 等）がありません');
+  same(h.context.fetches, []);
+});
+test('after the load completes, a probe that comes back empty does not schedule another early read', async () => {
+  const h = slowLanding(slowStart().concat([[9000, slowPage, 'complete']]), (url, now, status) => (status === 'loading' ? { doi: slowDoi } : declares()));
+  h.defer = 800; // 完了の後の落ち着きの待ち（800 ms）を手で起こす
+  heldProbe(h);
+  const run = h.run();
+  await until(() => h.context.held);
+  h.advance(1500); fireDue(h); // 完了の知らせ（落ち着きの待ちは残る）
+  h.context.held(); // 読込中の解析が「宣言なし」で返る
+  await tick(); await tick();
+  same(h.context.injects.filter(x => x[2] === 'complete' && x[3]), []); // 完了した文書を読込中として読み直さない
+  assert.equal(h.deferred.length, 1);
+  h.deferred[0]();
+  const r = await run;
+  assert.ok(r.ok, String(r.err && r.err.message));
+  same(h.context.injects.at(-1).slice(1), [slowPage, 'complete', false]);
+});
+
+/* ===== PDF の取得: 進んでいる間は切らない・進まない時間で止める・進み具合（Port 経由） ===== */
+const SLOW_TOTAL = 708002;
+test('a page fetch that keeps receiving for over 60 s is not cut; progress goes to the record at most once a second', async () => {
+  const h = worker();
+  h.context.holdPorts = true;
+  vm.runInContext(`var lines = []; var bgCalls = 0;
+    const progress0 = progress; progress = (job, p) => { lines.push(typeof p === 'string' ? p : p.line); return progress0(job, p); };
+    bgFetchPdf = async () => { bgCalls++; return { ok: false, error: 'x' }; };`, h.context);
+  const p = vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  await tick();
+  same(h.ports.map(x => [x.info, x.posted]), [[{ name: 'openref-fetch', frameId: 0 }, [{ type: 'openref-fetch-pdf', url: pdf }]]]);
+  const port = h.ports[0];
+  port.emit({ type: 'progress', received: 0, total: SLOW_TOTAL });
+  for (let ms = 250; ms <= 75000; ms += 250) { h.advance(250); port.emit({ type: 'progress', received: Math.round(SLOW_TOTAL * ms / 75000), total: SLOW_TOTAL }); }
+  emitPdf(port, '%PDF-slow');
+  const got = await p;
+  same([got.how, String.fromCharCode(...got.bytes), h.context.bgCalls], ['ページ内', '%PDF-slow', 0]);
+  same([port.disconnected, h.longTimers.filter(t => !t.cleared).length], [true, 0]); // 見張りはすべて外れた（発火していない）
+  const meter = h.context.lines.filter(l => /^PDF を取得中…（ページ内 fetch）\d/.test(l));
+  assert.ok(meter.length >= 70 && meter.length <= 77, meter.length + ' writes for 301 progress messages'); // 1 秒に 1 回まで
+  assert.ok(meter.every(l => /^PDF を取得中…（ページ内 fetch）\d+ \/ 691 KB$/.test(l)), JSON.stringify(meter.slice(0, 3)));
+  assert.ok(Number(meter.at(-1).match(/）(\d+) \//)[1]) >= 680, meter.at(-1));
+});
+test('progress in a landing tab names where it comes from; without Content-Length only the received amount is shown', async () => {
+  const h = worker();
+  h.context.holdPorts = true;
+  vm.runInContext(`var lines = []; const progress0 = progress; progress = (job, p) => { lines.push(typeof p === 'string' ? p : p.line); return progress0(job, p); };`, h.context);
+  const p = vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(slowPdf)}, true, ${JSON.stringify(slowHost + '・認証済み session')})`, h.context);
+  await tick();
+  const port = h.ports[0];
+  same(port.info, { name: 'openref-fetch', frameId: 0 });
+  same(port.posted, [{ type: 'openref-fetch-pdf', url: slowPdf, follow: true }]);
+  port.emit({ type: 'progress', received: 319488, total: SLOW_TOTAL });
+  h.advance(1000);
+  port.emit({ type: 'progress', received: 400384, total: 0 });
+  emitPdf(port, '%PDF-t');
+  same((await p).how, 'タブ内');
+  same(h.context.lines, ['PDF を取得中…（' + slowHost + '・認証済み session）312 / 691 KB', 'PDF を取得中…（' + slowHost + '・認証済み session）391 KB']);
+});
+test('a landing-tab fetch that stalls for 30 s is stopped first, then the extension fetch runs; the failure is classed timeout', async () => {
+  const h = worker();
+  h.context.holdPorts = true;
+  vm.runInContext(`var order = [];
+    bgFetchPdf = async (url, follow, opts) => { order.push(['bg', url, follow, portsCut()]); return { ok: false, error: 'Error: PDF の受信が 30 秒止まったため止めました（12 / 691 KB まで受信）', timeout: true }; };`, h.context);
+  h.context.portsCut = () => h.ports.every(x => x.disconnected);
+  const p = vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(slowPdf)}, true).then(() => null, e => e)`, h.context);
+  await tick();
+  h.ports[0].emit({ type: 'progress', received: 0, total: SLOW_TOTAL });
+  h.ports[0].emit({ type: 'progress', received: 312 * 1024, total: SLOW_TOTAL });
+  const stall = h.longTimers.filter(t => !t.cleared);
+  same(stall.map(t => t.ms), [600000, 30000]); // 上限と、最後の知らせから数え直した 30 秒
+  stall[1].f();
+  const err = await p;
+  same(h.context.order, [['bg', slowPdf, true, true]]); // タブ内の取得を止めてから拡張 fetch
+  assert.equal(err.message, 'タブ内: PDF の受信が 30 秒止まったため止めました（312 / 691 KB まで受信） / 拡張: Error: PDF の受信が 30 秒止まったため止めました（12 / 691 KB まで受信）');
+  same([err.kind, err.html], ['timeout', false]);
+});
+test('Port guards: pinned to the documentId (no URL check); a document lost mid-fetch is reported as not reached and the extension fetch is tried', async () => {
+  const h = worker();
+  h.context.holdPorts = true;
+  vm.runInContext(`J.tab.documentId = 'doc-1'; var bgCalls = 0; bgFetchPdf = async () => { bgCalls++; return { ok: false, error: 'HTTP 403', httpStatus: 403 }; };`, h.context);
+  h.userTab.url = article + '?view=2';
+  const p = vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  await tick();
+  same(h.ports.map(x => [x.tabId, x.info]), [[1, { name: 'openref-fetch', documentId: 'doc-1' }]]);
+  h.ports[0].emit({ type: 'progress', received: 0, total: SLOW_TOTAL });
+  h.ports[0].drop('Could not establish connection. Receiving end does not exist.');
+  const got = await p;
+  assert.match(got.error, /^ページ内 fetch: 保存を押したページへ届きませんでした（Could not establish connection\. Receiving end does not exist\.） \/ 拡張 fetch: HTTP 403$/);
+  same([h.context.bgCalls, h.longTimers.filter(t => !t.cleared).length], [1, 0]);
+});
+test('Port guards: a user tab that moved to another page gets no Port; an aborted job opens none either', async () => {
+  const h = worker();
+  vm.runInContext(`var bgCalls = 0; bgFetchPdf = async () => { bgCalls++; return { ok: true, bytes: bin('%PDF-bg') }; };`, h.context);
+  h.userTab.url = 'https://www.sciencedirect.com/science/article/pii/S0000000000000002';
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([got.how, h.ports.length, h.context.bgCalls], ['拡張', 0, 1]);
+  vm.runInContext('J.cancelled = true;', h.context);
+  const e = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)}).then(() => null, e => e)`, h.context);
+  same([e && e.stale, h.ports.length, h.context.bgCalls], [true, 0, 1]);
+});
+test('stopping the job cuts the running page fetch at once (no wait for the stall) and does not go on to the extension fetch', async () => {
+  const h = worker();
+  h.context.holdPorts = true;
+  vm.runInContext(`var bgCalls = 0; bgFetchPdf = async () => { bgCalls++; return { ok: true, bytes: bin('%PDF-bg') }; };`, h.context);
+  const p = vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)}).then(() => null, e => e)`, h.context);
+  await tick();
+  h.ports[0].emit({ type: 'progress', received: 1024, total: SLOW_TOTAL });
+  vm.runInContext('stopJob(J)', h.context);
+  const e = await realTimeout(p);
+  assert.ok(!(e && e.hung), 'the page fetch was not stopped by the abort');
+  same([e && e.stale, h.ports[0].disconnected, h.context.bgCalls, h.longTimers.filter(t => !t.cleared).length], [true, true, 0, 0]);
+});
+test('an extension fetch stopped for lack of progress is classed timeout even when the page fetch failed otherwise', async () => {
+  const h = worker();
+  vm.runInContext(`sendToTab = async () => ({ ok: false, error: 'Error: HTTP 403', httpStatus: 403, url: ${JSON.stringify(pdf)} });
+    bgFetchPdf = async () => ({ ok: false, error: 'Error: 応答が 30 秒届かないため止めました', timeout: true });`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([got.bytes, got.kind], [null, 'timeout']);
+  const err = await vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(slowPdf)}, true).then(() => null, e => e)`, h.context);
+  same([err.kind, err.message], ['timeout', 'タブ内: Error: HTTP 403 / 拡張: Error: 応答が 30 秒届かないため止めました']);
+  const plain = await vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(slowPdf)}, false).then(() => null, e => e)`, h.context);
+  same(plain.kind, 'timeout');
+});
+test('a page fetch stopped for lack of progress, then an extension fetch that hits a login (401 / login page) → login on both paths', async () => {
+  for (const g of [{ ok: false, error: 'Error: HTTP 401', httpStatus: 401 }, { ok: false, error: 'Error: HTML', html: true, url: 'https://idp.example.org/login?return=x' }]) {
+    const h = worker();
+    h.context.holdPorts = true;
+    h.context.G = g;
+    vm.runInContext(`bgFetchPdf = async () => G;`, h.context);
+    const cut = async (p) => { await tick(); h.longTimers.filter(t => !t.cleared && t.ms === 30000).at(-1).f(); return p; };
+    const got = await cut(vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context));
+    same([got.bytes, got.kind], [null, 'login']);
+    const err = await cut(vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(slowPdf)}, true).then(() => null, e => e)`, h.context));
+    same(err.kind, 'login');
+    assert.match(err.message, /^タブ内: 応答が 30 秒届かないため止めました/);
+  }
+});
+test('Port guards: a job stopped while the user tab is checked (no documentId) opens no Port and goes no further', async () => {
+  const h = worker();
+  vm.runInContext(`var bgCalls = 0; bgFetchPdf = async () => { bgCalls++; return { ok: true, bytes: bin('%PDF-bg') }; };
+    const unchanged0 = userTabUnchanged; userTabUnchanged = async (job) => { const r = await unchanged0(job); job.cancelled = true; return r; };`, h.context);
+  const e = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)}).then(() => null, e => e)`, h.context);
+  same([e && e.stale, h.ports.length, h.context.bgCalls], [true, 0, 0]);
+  vm.runInContext('J.cancelled = false;', h.context);
+  const e2 = await vm.runInContext(`sendToUserTab(J, { type: 'openref-fetch-pdf', url: 'x' }).then(() => null, e => e)`, h.context);
+  same([e2 && e2.stale, h.ports.length], [true, 0]); // 確かめた後に中断を見て止める（Port の入口より前）
+  // Port を開く入口でも見る（documentId がある型・背景タブの型）
+  vm.runInContext('J.tab.documentId = "doc-1";', h.context);
+  const r = await vm.runInContext(`Promise.all([sendToUserTab(J, { type: 'openref-fetch-pdf', url: 'x' }), fetchInBgTab(J, 7, { type: 'openref-fetch-pdf', url: 'x' })])`, h.context);
+  same([r.map(x => x.ok), h.ports.length], [[false, false], 0]);
+});
+
+/* content.js の側: 本体を stream で読み、進み具合を Port で返す・Port が切れたら fetch を止める */
+function streamBody(chunks, clock, stepMs) {
+  let i = 0;
+  return { getReader: () => ({ read: async () => { clock.t += stepMs; return i < chunks.length ? { done: false, value: chunks[i++] } : { done: true, value: undefined }; } }) };
+}
+function contentStream({ chunks = [], stepMs = 1000, total = null, hang = false } = {}) {
+  const clock = { t: 0 };
+  const calls = [];
+  const ctx = runContent({
+    window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder, Date: { now: () => clock.t },
+    DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    fetch: async (u, opts) => {
+      calls.push([u, opts.credentials, opts.signal]);
+      if (hang) return new Promise((_, rej) => opts.signal.addEventListener('abort', () => rej(new DOMException('The user aborted a request.', 'AbortError'))));
+      const n = chunks.reduce((a, c) => a + c.length, 0);
+      return { ok: true, status: 200, url: u, headers: new Headers(total === false ? {} : { 'content-length': String(total || n) }), body: streamBody(chunks, clock, stepMs) };
+    },
+  });
+  return { ctx, calls, clock };
+}
+const pdfChunks = (n, size) => Array.from({ length: n }, (_, i) => { const c = new Uint8Array(size).fill(0x41); if (i === 0) c.set([0x25, 0x50, 0x44, 0x46]); return c; });
+test('content.js streams the body: progress at the headers, then at most every 500 ms; the whole PDF comes back as one result', async () => {
+  const chunks = pdfChunks(75, 9440);
+  const s = contentStream({ chunks, stepMs: 1000 });
+  const port = openPort(s.ctx);
+  const res = await port.ask({ type: 'openref-fetch-pdf', url: pdf });
+  assert.equal(res.ok, true);
+  assert.equal(res.bytes.length, 75 * 9440);
+  assert.equal(s.clock.t, 76000); // 75 秒を超える取得でも止めない（全体の時間で切るのは保存の工程の側 = 10 分）
+  same(port.progress[0], [0, 708000]);
+  same(port.progress.at(-1), [708000, 708000]);
+  assert.equal(port.progress.length, 76);
+  same(port.posted.at(-1).type, 'result');
+  const quick = contentStream({ chunks: pdfChunks(50, 100), stepMs: 100 });
+  const qp = openPort(quick.ctx);
+  await qp.ask({ type: 'openref-fetch-pdf', url: pdf });
+  assert.ok(qp.progress.length >= 10 && qp.progress.length <= 12, JSON.stringify(qp.progress)); // 5 秒間に 500 ms ごと + 応答ヘッダ
+  const nolen = contentStream({ chunks: pdfChunks(2, 100), total: false });
+  const np = openPort(nolen.ctx);
+  await np.ask({ type: 'openref-fetch-pdf', url: pdf });
+  same(np.progress, [[0, 0], [100, 0], [200, 0]]);
+});
+test('content.js stops the fetch when the job cuts the Port (no cookie-less retry, no result after the cut)', async () => {
+  const s = contentStream({ hang: true });
+  const port = openPort(s.ctx);
+  port.ask({ type: 'openref-fetch-pdf', url: landing }); // 別オリジン（Cookie なしの取り直しの枝がある URL）
+  await tick();
+  same([s.calls.length, s.calls[0][2].aborted], [1, false]);
+  port.cut();
+  await tick();
+  await tick();
+  same([s.calls.length, s.calls[0][2].aborted], [1, true]); // 止めた取得を Cookie なしで取り直さない
+  same(port.posted.filter(m => m.type === 'result'), []);
+});
+test('content.js answers one request per Port and ignores Ports of other names', async () => {
+  const s = contentStream({ chunks: pdfChunks(1, 10) });
+  const other = openPort(s.ctx, 'something-else');
+  other.ask({ type: 'openref-fetch-pdf', url: pdf });
+  await tick();
+  same(s.calls.length, 0);
+  const port = openPort(s.ctx);
+  const res = await port.ask({ type: 'openref-fetch-pdf', url: pdf });
+  assert.equal(res.ok, true);
+  port.ask({ type: 'openref-fetch-pdf', url: pdf + '&again=1' });
+  await tick();
+  same(s.calls.map(c => c[0]), [pdf]);
+});
+
+/* background.js の拡張 fetch: 同じ見張り（進まない 30 秒・全体 10 分）で AbortController が fetch を止める */
+function bgStall(fetchImpl) {
+  const timers = [];
+  const noop = { addListener() {} };
+  const ctx = vm.createContext({
+    URL, Uint8Array, TextDecoder, btoa, AbortController,
+    setTimeout: (f, ms) => { timers.push({ f, ms, cleared: false }); return timers.length; },
+    clearTimeout: id => { if (timers[id - 1]) timers[id - 1].cleared = true; },
+    importScripts: (...names) => names.forEach(n => vm.runInContext(code(n), ctx)),
+    chrome: {
+      runtime: { onMessage: noop, onConnect: noop, getContexts: async () => [] },
+      alarms: { onAlarm: noop }, tabs: { onRemoved: noop },
+      storage: { session: { get: async () => ({}), set: async () => {} } },
+    },
+    fetch: fetchImpl,
+  });
+  vm.runInContext(code('background.js'), ctx);
+  return { ctx, timers, live: () => timers.filter(t => !t.cleared) };
+}
+const abortable = (signal, value) => new Promise((res, rej) => {
+  if (value !== undefined) return res(value);
+  signal.addEventListener('abort', () => rej(new DOMException('The user aborted a request.', 'AbortError')));
+});
+test('extension fetch: no response headers for 30 s stops the fetch and is marked timeout', async () => {
+  let signal;
+  const b = bgStall(async (u, o) => { signal = o.signal; return abortable(o.signal); });
+  const p = b.ctx.bgFetchPdf(pdf, true, {});
+  await tick();
+  same(b.live().map(t => t.ms), [30000, 600000]);
+  b.live()[0].f();
+  const res = await p;
+  same([res.ok, res.timeout, res.error, signal.aborted, b.live().length], [false, true, 'Error: 応答が 30 秒届かないため止めました', true, 0]);
+});
+test('extension fetch: a body that stops for 30 s is stopped with the received amount; a 10-minute overall cap stops a trickle; stopping the job is not timeout', async () => {
+  const chunk = new Uint8Array(4096).fill(0x25);
+  const make = () => {
+    let signal;
+    const b = bgStall(async (u, o) => {
+      signal = o.signal;
+      let sent = false;
+      return { ok: true, status: 200, url: u, headers: new Headers({ 'content-length': String(SLOW_TOTAL) }),
+        body: { getReader: () => ({ read: () => (sent ? abortable(o.signal) : (sent = true, Promise.resolve({ done: false, value: chunk }))) }) } };
+    });
+    return Object.assign(b, { signal: () => signal });
+  };
+  const seen = [];
+  const a = make();
+  const pa = a.ctx.bgFetchPdf(pdf, false, { onBytes: (n, t) => seen.push([n, t]) });
+  await tick();
+  same(seen, [[0, SLOW_TOTAL], [4096, SLOW_TOTAL]]);
+  const stalls = a.live().filter(t => t.ms === 30000);
+  assert.equal(stalls.length, 1); // 知らせのたびに数え直す（古い 30 秒は外した）
+  stalls[0].f();
+  const ra = await pa;
+  same([ra.timeout, ra.error, a.signal().aborted], [true, 'Error: PDF の受信が 30 秒止まったため止めました（4 / 691 KB まで受信）', true]);
+  const m = make();
+  const pm = m.ctx.bgFetchPdf(pdf, false, {});
+  await tick();
+  m.live().find(t => t.ms === 600000).f();
+  same([(await pm).error, (await pm).timeout], ['Error: PDF の取得が 10 分を超えたため止めました（4 / 691 KB まで受信）', true]);
+  const s = make();
+  let stop = null;
+  const ps = s.ctx.bgFetchPdf(pdf, false, { hook: f => { stop = f; return () => { stop = 'unhooked'; }; } });
+  await tick();
+  stop();
+  const rs = await ps;
+  same([rs.error, rs.timeout, s.signal().aborted, stop, s.live().length], ['Error: 保存の中断で止めました', false, true, 'unhooked', 0]);
+});
+
+/* citation_pdf_url が http で、ページが https・同じホスト名なら https で取る（混在の取得を避ける） */
+for (const [name, page, declared, want] of [
+  ['same host: upgraded to https', 'https://' + slowHost + '/doi/full/' + slowDoi, 'http://' + slowHost + '/doi/pdf/' + slowDoi, 'https://' + slowHost + '/doi/pdf/' + slowDoi],
+  ['another host: kept as is', 'https://' + slowHost + '/doi/full/' + slowDoi, 'http://cdn.example.org/pdf/' + slowDoi + '.pdf', 'http://cdn.example.org/pdf/' + slowDoi + '.pdf'],
+  ['an http page: kept as is', 'http://' + slowHost + '/doi/full/' + slowDoi, 'http://' + slowHost + '/doi/pdf/' + slowDoi, 'http://' + slowHost + '/doi/pdf/' + slowDoi],
+  ['already https: unchanged', 'https://' + slowHost + '/doi/full/' + slowDoi, 'https://' + slowHost + '/doi/pdf/' + slowDoi, 'https://' + slowHost + '/doi/pdf/' + slowDoi],
+  // ポートを書いた http の URL は https にすると別のサービスを指しうる = 直さない（ページの側が既定でないポートのときも）
+  ['the declaration names a port: kept as is', 'https://' + slowHost + '/doi/full/' + slowDoi, 'http://' + slowHost + ':8080/doi/pdf/' + slowDoi, 'http://' + slowHost + ':8080/doi/pdf/' + slowDoi],
+  ['the page is on a non-default port: kept as is', 'https://' + slowHost + ':8443/doi/full/' + slowDoi, 'http://' + slowHost + '/doi/pdf/' + slowDoi, 'http://' + slowHost + '/doi/pdf/' + slowDoi],
+  ['an explicit default port (:80) is the default: upgraded', 'https://' + slowHost + '/doi/full/' + slowDoi, 'http://' + slowHost + ':80/doi/pdf/' + slowDoi, 'https://' + slowHost + '/doi/pdf/' + slowDoi],
+]) test('http citation_pdf_url on an https page, ' + name, () => {
+  same(analyzePdf({ url: page, meta: [['citation_pdf_url', declared]] }), { pdfUrl: want, pdfSource: 'meta' });
+});
+
+/* popup のバッジ = PDF を取りに行く道があるか（pageBadge）。page・contentScriptOk・allSites を置いて判定だけを見る。
+   pubmed = PMC の無い PubMed の記事ページ（pmid + doi・ページに PDF の入口なし） */
+const pubmed = { url: 'https://pubmed.ncbi.nlm.nih.gov/21620466/', pmid: '21620466', doi: '10.1234/badge', pdfUrl: null, pmcUrl: null, isPdf: false };
+function badgeOf(pageData, { allSites = false, contentScriptOk = true } = {}) {
+  const p = popup();
+  p.context.badgePage = pageData;
+  return JSON.parse(vm.runInContext(`page = badgePage; contentScriptOk = ${contentScriptOk}; allSites = ${allSites}; JSON.stringify(pageBadge())`, p.context));
+}
+const ALLSITES_HINT = '全サイトへのアクセスを許可すると、DOI ページからも探します';
+test('badge: PubMed page without a PDF link, with all-sites → green "DOI から PDF 取得" (DOI page in a background tab)', () => {
+  const b = badgeOf(pubmed, { allSites: true });
+  same([b.cls, b.text], ['ok', 'DOI から PDF 取得']);
+  same(b.title, '保存のとき、オープンアクセスの取得で付かなければ、DOI ページを背景のタブで開いて PDF を探します（購読や公開の状況によっては取れません）');
+  assert.doesNotMatch(b.title, /["<>&]/); // title 属性を壊す文字を入れない
+});
+test('badge: same page without all-sites → grey "OA なら PDF 取得" + the all-sites hint', () => {
+  const b = badgeOf(pubmed, { allSites: false });
+  same([b.cls, b.text], ['no', 'OA なら PDF 取得']);
+  assert.match(b.title, /^オープンアクセスで公開されていれば、OpenCarrel 側で PDF を取得します。/);
+  assert.ok(b.title.includes(ALLSITES_HINT));
+});
+test('badge: PMID only with all-sites → grey "OA なら PDF 取得" without the all-sites hint', () => {
+  const b = badgeOf({ ...pubmed, doi: null }, { allSites: true });
+  same([b.cls, b.text, b.title], ['no', 'OA なら PDF 取得', 'オープンアクセスで公開されていれば、OpenCarrel 側で PDF を取得します']);
+});
+test('badge: PMID only without all-sites → grey "OA なら PDF 取得" with the all-sites hint', () => {
+  const b = badgeOf({ ...pubmed, doi: null }, { allSites: false });
+  same([b.cls, b.text], ['no', 'OA なら PDF 取得']);
+  assert.ok(b.title.includes(ALLSITES_HINT));
+});
+for (const [name, pageData, opts, want] of [
+  ['PDF tab', { url: pdf, isPdf: true, pdfUrl: pdf, doi: '10.1234/badge' }, { allSites: true }, ['ok', 'PDF タブ']],
+  ['PMC full text', { ...pubmed, pmcUrl: pmcLink }, { allSites: false }, ['ok', 'PMC 本文あり']],
+  ['PDF link', { url: article, pdfUrl: pdf, doi: '10.1234/badge' }, { allSites: false }, ['ok', 'PDF あり']],
+  ['content script not injected, no identifiers', { url: 'https://example.org/x', pdfUrl: null }, { allSites: true, contentScriptOk: false }, ['ok', 'PDF タブ？']],
+  ['no identifiers', { url: 'https://example.org/x', pdfUrl: null }, { allSites: true }, ['no', 'PDF リンクなし']],
+]) test('badge: unchanged — ' + name, () => {
+  const b = badgeOf(pageData, opts);
+  same([b.cls, b.text, b.title], [...want, undefined]);
+});
+test('badge: order — a PubMed page with PMC full text stays "PMC 本文あり" even with all-sites', () => {
+  same(badgeOf({ ...pubmed, pmcUrl: pmcLink }, { allSites: true }).text, 'PMC 本文あり');
+  same(badgeOf({ ...pubmed, pdfUrl: pdf }, { allSites: true }).text, 'PDF あり');
+});
+/* content script が入らないページ（URL だけの解析）でも、識別子があれば「PDF タブ？」ではなく道の有無で決まる */
+for (const [name, pageData, allSites, want] of [
+  ['doi + all-sites → green "DOI から PDF 取得"', { url: 'https://doi.org/10.1234/badge', doi: '10.1234/badge', pdfUrl: null }, true, ['ok', 'DOI から PDF 取得']],
+  ['doi without all-sites → grey "OA なら PDF 取得"', { url: 'https://doi.org/10.1234/badge', doi: '10.1234/badge', pdfUrl: null }, false, ['no', 'OA なら PDF 取得']],
+  ['PMID only → grey "OA なら PDF 取得"', { url: 'https://pubmed.ncbi.nlm.nih.gov/21620466/', pmid: '21620466', pdfUrl: null }, true, ['no', 'OA なら PDF 取得']],
+]) test('badge: content script not injected, ' + name, () => {
+  const b = badgeOf(pageData, { allSites, contentScriptOk: false });
+  same([b.cls, b.text], want);
+});
+/* renderPage の代役の document: 要素は createElement・文は createTextNode。ids 欄は replaceChildren で組む（innerHTML は見張る） */
+function renderBadge(pageData, allSites) {
+  const p = popup();
+  const els = {}, made = [];
+  const doc = p.context.document;
+  doc.getElementById = id => (els[id] ||= { addEventListener() {}, focus() {}, style: {}, value: '', children: null,
+    set innerHTML(v) { this.html = v; }, replaceChildren(...xs) { this.children = xs; } });
+  doc.createElement = tag => { const e = { tag, className: '', title: '', textContent: '' }; made.push(e); return e; };
+  doc.createTextNode = t => ({ text: true, textContent: String(t) });
+  p.context.badgePage = pageData;
+  vm.runInContext(`page = badgePage; contentScriptOk = true; allSites = ${allSites}; renderPage();`, p.context);
+  return { ids: els.ids, made };
+}
+test('badge: renderPage builds the badge span with the fixed title, then the identifiers as text', () => {
+  const { ids, made } = renderBadge(pubmed, true);
+  assert.equal(ids.html, undefined);
+  same(made.map(e => [e.tag, e.className, e.textContent]), [['span', 'badge ok', 'DOI から PDF 取得']]);
+  assert.match(made[0].title, /^保存のとき、オープンアクセスの取得で付かなければ/);
+  assert.equal(ids.children.length, 2);
+  assert.equal(ids.children[0], made[0]);
+  same([ids.children[1].text, ids.children[1].textContent], [true, 'PMID 21620466 · DOI 10.1234/badge']);
+});
+test('badge: a DOI carrying markup from the page meta goes into the ids line as text, not as an element', () => {
+  const evil = '10.1234/x<img src=https://evil.example/p.gif>';
+  const { ids, made } = renderBadge({ ...pubmed, doi: evil }, false);
+  assert.equal(ids.html, undefined); // innerHTML を使わない
+  same(made.map(e => e.tag), ['span']); // 要素はバッジの span 1 つだけ
+  assert.equal(made[0].title.includes('<'), false);
+  same(ids.children.map(x => (x === made[0] ? 'badge' : x.text ? 'text' : 'other')), ['badge', 'text']);
+  same(ids.children[1].textContent, 'PMID 21620466 · DOI ' + evil);
+});
+
+/* ===== 大きい PDF: タブ → 保存の工程は分けて渡す（begin → next → chunk → … → result）・service worker の中はバイト列・上限 200 MiB ===== */
+const MiB = 1024 * 1024;
+const TOO_BIG = 'PDF が大きすぎます（250 MB・上限 200 MB）';
+const bigPdf = n => { const b = new Uint8Array(n); for (let i = 0; i < n; i++) b[i] = (i * 31 + 7) & 0xff; b.set(bin('%PDF-')); return b; };
+const b64Of = b => Buffer.from(b.buffer, b.byteOffset, b.length).toString('base64');
+const liveLong = h => h.longTimers.filter(t => !t.cleared);
+const waitFor = async (cond, n = 300) => { for (let i = 0; i < n && !cond(); i++) await tick(); assert.ok(cond(), 'the condition never held'); };
+/* 工程の portFetch を 1 本開く（タブの答えは試験が emit で手で送る）。out() = 答え・throwOnPost = 投げさせる送信 */
+function handOverPort({ throwOnPost = null } = {}) {
+  const h = worker();
+  h.context.holdPorts = true;
+  h.context.outs = [];
+  if (throwOnPost) h.context.throwOnPost = throwOnPost;
+  vm.runInContext(`portFetch(J, 1, { frameId: 0 }, { type: 'openref-fetch-pdf', url: ${JSON.stringify(pdf)} }).then(r => outs.push(r), e => outs.push({ threw: String(e) }));`, h.context);
+  return Object.assign(h, { port: h.ports[0], out: async () => { await tick(); return h.context.outs[0]; } });
+}
+
+test('the cap is one value in pdfbytes.js (200 MiB) that the service worker and the content script read', () => {
+  assert.equal(shared().MAX_PDF_BYTES, 200 * MiB);
+  assert.equal(code('pdfbytes.js').split('\n').filter(l => l === '  var MAX_PDF_BYTES = 200 * 1024 * 1024;').length, 1);
+  for (const f of ['job.js', 'content.js', 'background.js']) assert.equal(/200\s*\*\s*1024|209715200/.test(code(f)), false, f + ' writes the cap again');
+});
+test('extension fetch: a PDF comes back as bytes (no base64 inside the service worker)', async () => {
+  const src = '%PDF-1.7\n' + 'x'.repeat(70000) + '\n%%EOF\n';
+  const b = bgStall(async (u) => ({ ok: true, status: 200, url: u, headers: new Headers({ 'content-length': String(src.length) }),
+    body: streamBody([bin(src.slice(0, 40000)), bin(src.slice(40000))], { t: 0 }, 1) }));
+  let enc = 0;
+  const orig = b.ctx.OpenRefShared.bytesToB64;
+  b.ctx.OpenRefShared.bytesToB64 = (x) => { enc++; return orig(x); };
+  const res = await b.ctx.bgFetchPdf(pdf, true, {});
+  same([res.ok, 'b64' in res, enc, b.live().length], [true, false, 0, 0]);
+  assert.ok(res.bytes instanceof Uint8Array);
+  assert.equal(txt(res.bytes), src);
+});
+test('handing the PDF over: a PDF over 3 MiB comes in turns (begin, then next and chunk alternate); the bytes match; each chunk extends the stall guard', async () => {
+  const h = handOverPort();
+  const src = bigPdf(2 * 3 * MiB + 12345);
+  const types = () => h.port.posted.map(m => m.type);
+  const stalls = () => h.longTimers.filter(t => t.ms === 30000);
+  same([types(), stalls().length], [['openref-fetch-pdf'], 1]);
+  h.port.emit({ type: 'begin', size: src.length });
+  same(types(), ['openref-fetch-pdf', 'next']);
+  same([stalls().length, stalls().filter(t => !t.cleared).length], [2, 1]);
+  let sent = 0;
+  for (let at = 0; at < src.length; at += 3 * MiB) {
+    h.port.emit({ type: 'chunk', data: b64Of(src.subarray(at, at + 3 * MiB)) });
+    sent++;
+    same(types(), ['openref-fetch-pdf', 'next', ...Array(sent).fill('next')]); // chunk ごとに next を 1 つ返す
+    same([stalls().length, stalls().filter(t => !t.cleared).length], [2 + sent, 1]); // 古い 30 秒は外して数え直す
+  }
+  assert.equal(sent, 3);
+  h.port.emit({ type: 'result', ok: true });
+  const r = await h.out();
+  same([r.ok, r.cached, r.bytes.length], [true, undefined, src.length]);
+  assert.equal(Buffer.compare(Buffer.from(r.bytes), Buffer.from(src)), 0);
+  same([h.port.disconnected, liveLong(h).length], [true, 0]);
+});
+test('handing the PDF over: a cached answer keeps its mark', async () => {
+  const h = handOverPort();
+  emitPdf(h.port, '%PDF-cached', { cached: true });
+  const r = await h.out();
+  same([r.ok, r.cached, txt(r.bytes)], [true, true, '%PDF-cached']);
+});
+const BROKEN = 'タブから受けた PDF が壊れています';
+for (const [name, msgs, why] of [
+  ['base64 that does not decode', [{ type: 'begin', size: 8 }, { type: 'chunk', data: '%%%' }], 'base64 を解けません'],
+  ['a chunk over the size', [{ type: 'begin', size: 4 }, { type: 'chunk', data: btoa('%PDF-x') }], '大きさ 4 を超えました'],
+  ['short of the size at the result', [{ type: 'begin', size: 10 }, { type: 'chunk', data: btoa('%PDF-') }, { type: 'result', ok: true }], '受けた量 5 / 10'],
+  ['a success result with no begin', [{ type: 'result', ok: true }], '受けた量 0 / 0'],
+  ['begin twice', [{ type: 'begin', size: 8 }, { type: 'begin', size: 8 }], 'begin が 2 回'],
+  ['a chunk before begin', [{ type: 'chunk', data: btoa('%PDF-x') }], 'begin の前の chunk'],
+  ['size 0', [{ type: 'begin', size: 0 }], '大きさ 0'],
+  ['a negative size', [{ type: 'begin', size: -1 }], '大きさ -1'],
+  ['a fractional size', [{ type: 'begin', size: 1.5 }], '大きさ 1.5'],
+  ['a size as a string', [{ type: 'begin', size: '8' }], '大きさ "8"'],
+  ['no size', [{ type: 'begin' }], '大きさ undefined'],
+  ['chunk data null (String(null) would decode to 3 bytes)', [{ type: 'begin', size: 8 }, { type: 'chunk', data: null }], 'chunk が文字列ではありません'],
+  ['chunk data a number', [{ type: 'begin', size: 8 }, { type: 'chunk', data: 1234 }], 'chunk が文字列ではありません'],
+  ['chunk data missing', [{ type: 'begin', size: 8 }, { type: 'chunk' }], 'chunk が文字列ではありません'],
+]) test(`handing the PDF over: ${name} → a failure answer at once (no exception, no 30 s wait, the Port is cut)`, async () => {
+  const h = handOverPort();
+  for (const m of msgs) assert.doesNotThrow(() => h.port.emit(m));
+  const r = await h.out();
+  same([r.ok, r.error, !!r.lost, !!r.tooLarge], [false, BROKEN + '（' + why + '）', false, false]);
+  same([h.port.disconnected, liveLong(h).length, h.now()], [true, 0, 0]);
+});
+test('handing the PDF over: a size over the cap ends with tooLarge before any buffer or next', async () => {
+  const h = handOverPort();
+  h.port.emit({ type: 'begin', size: 250 * MiB });
+  const r = await h.out();
+  same([r.ok, r.tooLarge, r.error], [false, true, TOO_BIG]);
+  same(h.port.posted.map(m => m.type), ['openref-fetch-pdf']);
+  same([h.port.disconnected, liveLong(h).length], [true, 0]);
+});
+test('handing the PDF over: a size of exactly the cap is taken (next); one byte more is tooLarge', async () => {
+  const at = handOverPort();
+  at.context.OpenRefShared.MAX_PDF_BYTES = 16; // 上限を小さく差し替えて境界を見る（portFetch は呼ぶたびに読む）
+  at.port.emit({ type: 'begin', size: 16 });
+  same([at.port.posted.map(m => m.type), at.context.outs.length], [['openref-fetch-pdf', 'next'], 0]);
+  const over = handOverPort();
+  over.context.OpenRefShared.MAX_PDF_BYTES = 16;
+  over.port.emit({ type: 'begin', size: 17 });
+  const r = await over.out();
+  same([r.ok, r.tooLarge, over.port.posted.map(m => m.type)], [false, true, ['openref-fetch-pdf']]);
+});
+test('handing the PDF over: a buffer that cannot be allocated ends with a failure answer (no exception out of the listener)', async () => {
+  const h = handOverPort();
+  const Real = Uint8Array;
+  h.context.Uint8Array = new Proxy(Real, { construct(t, args) { if (args[0] === 12345) throw new RangeError('Array buffer allocation failed'); return new t(...args); } });
+  assert.doesNotThrow(() => h.port.emit({ type: 'begin', size: 12345 }));
+  const r = await h.out();
+  same([r.ok, r.error, !!r.lost], [false, BROKEN + '（受け皿を用意できません: Array buffer allocation failed）', false]);
+  same([h.port.posted.map(m => m.type), h.port.disconnected, liveLong(h).length], [['openref-fetch-pdf'], true, 0]);
+});
+test('the size in the too-large text is rounded up (just over the cap is not called the cap)', () => {
+  const s = shared();
+  same([s.tooLargeError(200 * MiB + 1, 200 * MiB).message, s.tooLargeError(250 * MiB, 200 * MiB).message, s.tooLargeError(null, 200 * MiB).message],
+    ['PDF が大きすぎます（201 MB・上限 200 MB）', TOO_BIG, 'PDF が大きすぎます（上限 200 MB を超えた所で止めました）']);
+});
+test('handing the PDF over: a next or a request that cannot be sent ends as lost (no exception out of the listener)', async () => {
+  const lostText = 'タブへ送れませんでした（Attempting to use a disconnected port object）';
+  const h = handOverPort({ throwOnPost: m => m.type === 'next' });
+  assert.doesNotThrow(() => h.port.emit({ type: 'begin', size: 8 }));
+  const r = await h.out();
+  same([r.ok, r.lost, r.error], [false, true, lostText]);
+  same([h.port.disconnected, liveLong(h).length], [true, 0]);
+  const q = handOverPort({ throwOnPost: m => m.type === 'openref-fetch-pdf' });
+  const rq = await q.out();
+  same([rq.ok, rq.lost, rq.error], [false, true, lostText]);
+  same([q.port.disconnected, liveLong(q).length], [true, 0]);
+});
+test('a tab answer whose base64 does not decode fails that fetch with a failure answer (not an exception); the extension fetch still runs', async () => {
+  const h = worker();
+  vm.runInContext(`var bgCalls = 0;
+    sendToTab = async (msg) => (msg.type === 'openref-fetch-pdf' ? { ok: true, b64: '%%%%' } : undefined);
+    bgFetchPdf = async () => { bgCalls++; return { ok: false, error: 'Error: HTTP 403', httpStatus: 403 }; };`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([got.bytes, got.error, h.context.bgCalls], [null, 'ページ内 fetch: ' + BROKEN + '（base64 を解けません） / 拡張 fetch: Error: HTTP 403', 1]);
+  const e = await vm.runInContext(`fetchPdfViaTabThenBg(J, 7, ${JSON.stringify(pdf)}, true)`, h.context).then(() => null, x => x);
+  same([e.message, h.context.bgCalls], ['タブ内: ' + BROKEN + '（base64 を解けません） / 拡張: Error: HTTP 403', 2]);
+  same([h.ports.length, h.ports.every(p => p.disconnected)], [2, true]);
+});
+
+/* content.js の側の受け渡し: 次の chunk は工程の next を受けてから（timer を使わない） */
+function contentHandOver(chunks, { total = null } = {}) {
+  const timers = [];
+  const clock = { t: 0 };
+  const calls = [];
+  const ctx = runContent({
+    window: {}, URL, location: new URL(article), Uint8Array, btoa, TextDecoder, Date: { now: () => clock.t },
+    setTimeout: (f, ms) => { timers.push(ms); return 0; }, setInterval: (f, ms) => { timers.push(ms); return 0; },
+    DOMParser: class { parseFromString() { return { querySelector: () => null, querySelectorAll: () => [] }; } },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    fetch: async (u, opts) => {
+      calls.push([u, opts.credentials, opts.signal]);
+      const n = chunks.reduce((a, c) => a + c.length, 0);
+      return { ok: true, status: 200, url: u, headers: new Headers({ 'content-length': String(total || n) }), body: streamBody(chunks, clock, 10) };
+    },
+  });
+  return { ctx, calls, timers };
+}
+test('content.js hands a PDF over 3 MiB over in 3 MiB chunks, each only after the job asks with next (a next before begin does not count; no timer)', async () => {
+  const chunks = pdfChunks(7, MiB); // 3 + 3 + 1 MiB
+  const s = contentHandOver(chunks);
+  const port = openPort(s.ctx, 'openref-fetch', { manual: true });
+  const done = port.ask({ type: 'openref-fetch-pdf', url: pdf });
+  port.next(); // begin の前の next は数えない
+  const sent = () => port.posted.filter(m => m.type !== 'progress').map(m => m.type);
+  const settle = async () => { for (let i = 0; i < 10; i++) await tick(); };
+  await waitFor(() => sent().length > 0);
+  await settle();
+  same([sent(), port.posted.find(m => m.type === 'begin').size], [['begin'], 7 * MiB]);
+  for (const want of [[3 * MiB], [3 * MiB, 3 * MiB], [3 * MiB, 3 * MiB, MiB]]) {
+    port.next();
+    await waitFor(() => port.chunks.length === want.length);
+    await settle();
+    same([port.chunks, sent().filter(t => t !== 'chunk')], [want, ['begin']]); // next 1 つに chunk 1 つ・result はまだ
+  }
+  port.next();
+  const res = await done;
+  same([res.ok, res.begin, res.bytes.length, sent()], [true, 7 * MiB, 7 * MiB, ['begin', 'chunk', 'chunk', 'chunk', 'result']]);
+  assert.equal(Buffer.compare(Buffer.from(res.bytes), Buffer.concat(chunks.map(c => Buffer.from(c)))), 0);
+  same([s.timers, port.disconnects], [[], 0]);
+});
+test('content.js: a send that throws during the handover posts one failure result directly, cuts the Port and stops the fetch', async () => {
+  for (const kind of ['begin', 'chunk']) {
+    const s = contentHandOver(pdfChunks(2, 1024));
+    const port = openPort(s.ctx, 'openref-fetch', { throwOn: m => m.type === kind });
+    const res = await port.ask({ type: 'openref-fetch-pdf', url: pdf });
+    same([kind, res.ok, res.error], [kind, false, 'PDF をタブから渡せませんでした（Attempting to use a disconnected port object）']);
+    same([port.disconnects, s.calls[0][2].aborted, port.posted.filter(m => m.type === 'result').length], [1, true, 1]);
+  }
+  // 何も送れない（工程の側が先に切った）: 失敗の result も投げる = 切って止めるだけ・例外は外へ出ない
+  const s = contentHandOver(pdfChunks(2, 1024));
+  const port = openPort(s.ctx, 'openref-fetch', { throwOn: m => m.type !== 'progress' });
+  port.ask({ type: 'openref-fetch-pdf', url: pdf });
+  await waitFor(() => port.disconnects > 0);
+  same([port.disconnects, s.calls[0][2].aborted, port.posted.filter(m => m.type !== 'progress')], [1, true, []]);
+});
+test('content.js: a Port cut while waiting for next ends the wait (a later next encodes nothing) and stops the fetch', async () => {
+  const s = contentHandOver(pdfChunks(7, MiB));
+  let enc = 0;
+  const orig = s.ctx.OpenRefShared.bytesToB64;
+  s.ctx.OpenRefShared.bytesToB64 = (x) => { enc++; return orig(x); };
+  const port = openPort(s.ctx, 'openref-fetch', { manual: true });
+  port.ask({ type: 'openref-fetch-pdf', url: pdf });
+  await waitFor(() => port.posted.some(m => m.type === 'begin'));
+  port.cut();
+  port.next();
+  port.next();
+  for (let i = 0; i < 10; i++) await tick();
+  same([port.posted.filter(m => m.type !== 'progress').map(m => m.type), enc, s.calls[0][2].aborted, port.disconnects], [['begin'], 0, true, 0]);
+});
+
+/* readBody の上限と先頭の判定（pdfbytes.js = ページ内 fetch・控え・拡張 fetch が同じ 1 つ） */
+function readerOf(parts, { cancel = 'ok' } = {}) {
+  const log = { reads: 0, cancels: 0 };
+  let i = 0;
+  const reader = { read: async () => {
+    log.reads++;
+    // 終わりの無い本体も 64 回で終える（上限の判定が無くなった退行で、試験が落ちずにメモリを食い尽くさない）
+    if (typeof parts === 'function') return i < 64 ? { done: false, value: parts(i++) } : { done: true, value: undefined };
+    return i < parts.length ? { done: false, value: parts[i++] } : { done: true, value: undefined };
+  } };
+  if (cancel === 'ok') reader.cancel = async () => { log.cancels++; };
+  if (cancel === 'throws') reader.cancel = () => { log.cancels++; throw new Error('cannot cancel'); };
+  if (cancel === 'rejects') reader.cancel = () => { log.cancels++; return Promise.reject(new Error('cancel rejected')); };
+  return { log, resp: (headers = {}) => ({ headers: new Headers(headers), body: { getReader: () => reader } }) };
+}
+const bytesOf = t => [...t].map(c => bin(c));
+const fail = p => p.then(() => null, x => x);
+test('readBody: a %PDF arriving one byte at a time is read whole; PDF or not is decided only once 5 bytes are in', async () => {
+  const s = shared();
+  const t = '%PDF-1.7\n%%EOF\n';
+  const r = readerOf(bytesOf(t));
+  same([txt(await s.readBody(r.resp(), null)), r.log.cancels], [t, 0]);
+  const small = readerOf(bytesOf('%PDF-1.7'));
+  const e = await fail(s.readBody(small.resp(), null, 3)); // 4 バイトまでは決めない = 5 バイト目で超えを見る
+  same([e.tooLarge, small.log.reads, small.log.cancels], [true, 5, 1]);
+  const zip = readerOf(bytesOf('PK\x03\x04\x14\x00'));
+  same([txt(await s.readBody(zip.resp(), null, 3)), zip.log.cancels], ['PK\x03\x04\x14\x00', 0]); // PDF でない物は上限で切らない
+});
+test('readBody: a %PDF whose Content-Length is over the cap stops at the first chunk (cancel + tooLarge naming the size)', async () => {
+  const s = shared();
+  const r = readerOf([bin('%PDF-1.7 '), bin('more')]);
+  const e = await fail(s.readBody(r.resp({ 'content-length': String(250 * MiB) }), null));
+  same([e.tooLarge, e.message, r.log.reads, r.log.cancels], [true, TOO_BIG, 1, 1]);
+});
+test('readBody: a %PDF that grows past the cap without saying so stops where it passes (cancel + tooLarge)', async () => {
+  const s = shared();
+  const r = readerOf(i => { const c = new Uint8Array(MiB).fill(0x41); if (i === 0) c.set(bin('%PDF-')); return c; });
+  const seen = [];
+  const e = await fail(s.readBody(r.resp({ 'content-length': String(MiB) }), (n) => seen.push(n), 3 * MiB));
+  same([e.tooLarge, e.message, r.log.reads, r.log.cancels], [true, 'PDF が大きすぎます（上限 3 MB を超えた所で止めました）', 4, 1]);
+  same(seen, [0, MiB, 2 * MiB, 3 * MiB]);
+});
+test('readBody: a body that is not a PDF stops at 2 MiB and returns that part, even with a Content-Length over the cap (never "too large")', async () => {
+  const s = shared();
+  const r = readerOf(i => { const c = new Uint8Array(768 * 1024).fill(0x5a); if (i === 0) c.set(bin('PK\x03\x04\x14')); return c; });
+  const b = await s.readBody(r.resp({ 'content-length': String(1024 * MiB) }), null);
+  same([b.length, txt(b.subarray(0, 5)), r.log.reads, r.log.cancels, s.HTML_PEEK_BYTES], [2 * MiB, 'PK\x03\x04\x14', 3, 1, 2 * MiB]);
+  const page = readerOf([bin('<html><body>Sign in</body></html>')]);
+  same([txt(await s.readBody(page.resp({ 'content-length': String(1024 * MiB) }), null)), page.log.cancels], ['<html><body>Sign in</body></html>', 0]);
+});
+test('readBody without a stream (arrayBuffer) follows the same rules', async () => {
+  const s = shared();
+  const ab = (t, headers = {}) => ({ headers: new Headers(headers), arrayBuffer: async () => (typeof t === 'string' ? bin(t) : t).buffer });
+  same(txt(await s.readBody(ab('%PDF-1.7 small'), null)), '%PDF-1.7 small');
+  const e1 = await fail(s.readBody(ab('%PDF-1.7 small', { 'content-length': String(250 * MiB) }), null));
+  same([e1.tooLarge, e1.message], [true, TOO_BIG]);
+  same((await fail(s.readBody(ab('%PDF-1.7 0123456789'), null, 8))).tooLarge, true);
+  same((await s.readBody(ab(new Uint8Array(3 * MiB).fill(0x3c), { 'content-length': String(1024 * MiB) }), null)).length, 2 * MiB);
+  same(txt(await s.readBody(ab('%PD'), null)), '%PD');
+});
+test('readBody swallows a reader without cancel, a cancel that throws and one that rejects (the answer stays the same)', async () => {
+  const s = shared();
+  const unhandled = [];
+  const onU = e => unhandled.push(e);
+  process.on('unhandledRejection', onU);
+  try {
+    for (const cancel of ['none', 'throws', 'rejects']) {
+      const r = readerOf([bin('%PDF-1.7 ')], { cancel });
+      const e = await fail(s.readBody(r.resp({ 'content-length': String(250 * MiB) }), null));
+      same([cancel, e.tooLarge, e.message, r.log.cancels], [cancel, true, TOO_BIG, cancel === 'none' ? 0 : 1]);
+      const z = readerOf(() => new Uint8Array(MiB).fill(0x5a), { cancel });
+      same([cancel, (await s.readBody(z.resp(), null)).length], [cancel, 2 * MiB]);
+    }
+    await tick();
+    await tick();
+  } finally {
+    process.off('unhandledRejection', onU);
+  }
+  same(unhandled.length, 0);
+});
+test('PDF tab: a cached PDF over the cap answers tooLarge and is not fetched again from the network', async () => {
+  const big = { ok: true, status: 200, url: pdf, headers: new Headers({ 'content-length': String(250 * MiB) }), arrayBuffer: async () => new TextEncoder().encode(wholePdf('big')).buffer };
+  const { result, calls } = await pdfTabFetch(pdf, [big, bodyAt(pdf, wholePdf('net'))]);
+  same([result.ok, result.tooLarge, result.error, calls], [false, true, 'Error: ' + TOO_BIG, [fromCache(pdf)]]);
+});
+test('content.js: a page fetch over the cap answers tooLarge (no cookie-less retry, nothing handed over)', async () => {
+  const s = contentHandOver(pdfChunks(2, 1024), { total: 250 * MiB });
+  const port = openPort(s.ctx);
+  const res = await port.ask({ type: 'openref-fetch-pdf', url: landing });
+  same([res.ok, res.tooLarge, res.error, s.calls.length], [false, true, 'Error: ' + TOO_BIG, 1]);
+  same(port.posted.filter(m => m.type !== 'progress').map(m => m.type), ['result']);
+});
+test('extension fetch: a %PDF over the cap answers tooLarge (the guard is taken down)', async () => {
+  const b = bgStall(async (u) => ({ ok: true, status: 200, url: u, headers: new Headers({ 'content-length': String(250 * MiB) }),
+    body: readerOf(() => bin('%PDF-1.7 ')).resp().body }));
+  const res = await b.ctx.bgFetchPdf(pdf, true, {});
+  same([res.ok, res.tooLarge, res.html, res.error, b.live().length], [false, true, false, 'Error: ' + TOO_BIG, 0]);
+});
+
+/* 分類 too_large: 同じ URL の拡張 fetch・PDF タブの取り直し・ScienceDirect の開き直しへ進まない（大きさは取り直しても変わらない） */
+const tooBigAnswer = { ok: false, error: 'Error: ' + TOO_BIG, html: false, httpStatus: 0, url: null, challenge: false, noResponse: false, tooLarge: true };
+test('too large at the page fetch: no extension fetch of the same URL, kind too_large, not handed to the PDF tab retry', async () => {
+  const h = worker();
+  h.context.tooBig = tooBigAnswer;
+  vm.runInContext(`var bgCalls = 0;
+    sendToUserTab = async () => tooBig;
+    bgFetchPdf = async () => { bgCalls++; return { ok: true, bytes: bin('%PDF-x') }; };`, h.context);
+  const got = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([got.bytes, got.kind, got.navRetry, got.error, h.context.bgCalls], [null, 'too_large', false, 'ページ内 fetch: Error: ' + TOO_BIG, 0]);
+  const e = await fail(vm.runInContext(`fetchPdfViaTabThenBg(J, J.tab.id, ${JSON.stringify(pdf)}, true)`, h.context));
+  same([e.kind, e.navRetry, e.message, h.context.bgCalls], ['too_large', false, 'タブ内: Error: ' + TOO_BIG, 0]);
+  // content script が無い（拡張 fetch だけ）で上限を超えた: too_large・取り直しへ回さない
+  vm.runInContext(`J.contentScriptOk = false; bgFetchPdf = async () => { bgCalls++; return tooBig; };`, h.context);
+  const g2 = await vm.runInContext(`fetchPdfBytes(J, ${JSON.stringify(pdf)})`, h.context);
+  same([g2.kind, g2.navRetry, h.context.bgCalls], ['too_large', false, 1]);
+});
+test('article page: too large at the page fetch → no extension fetch, no PDF tab retry (even with html and a challenge mark); class too_large, no confirm window; the later stages still run', async () => {
+  const h = sgPage(Object.assign({}, tooBigAnswer, { html: true, challenge: true }), sgCf403);
+  vm.runInContext('var extCalls = 0; bgFetchPdf = async () => { extCalls++; return answers.ext; };', h.context);
+  const line = await h.run();
+  same([h.context.navCalls, h.context.extCalls], [[], 0]);
+  same(vm.runInContext('[J.failClass, J.retryStage]', h.context), ['too_large', null]);
+  assert.match(line, /ページ内 fetch: Error: PDF が大きすぎます（250 MB・上限 200 MB）/);
+  assert.ok(line.endsWith('\n' + NEXT.too_large), line);
+  same(h.posts, ['/capture/fetch-oa']); // OpenCarrel 側の段は飛ばさない
+});
+test('DOI page: too large at the tab fetch → no extension fetch, no PDF tab retry (even with html); kind too_large', async () => {
+  const h = sgDoi({ tabFetch: () => Object.assign({}, tooBigAnswer, { html: true }), extFetch: () => { throw new Error('no extension fetch expected'); }, timeline: sgPdfArrives });
+  const r = await h.run();
+  assert.ok(r.err);
+  same([r.err.kind, r.err.message, h.opened(), h.context.fetches.map(f => f[0])], ['too_large', 'タブ内: Error: ' + TOO_BIG, [], ['tab']]);
+  sgCleaned(h, 1);
+});
+test('PDF tab: a too-large answer ends the PDF tab at once (no reload, no waiting for the page to settle)', async () => {
+  const h = worker();
+  let calls = 0;
+  h.fetcher(async () => { calls++; throw Object.assign(new Error('タブ内: Error: ' + TOO_BIG), { html: true, kind: 'too_large', navRetry: false }); });
+  const e = await fail(nav(h));
+  same([e.kind, e.message, calls], ['too_large', 'タブ内: Error: ' + TOO_BIG, 1]);
+  same([h.removed, h.listeners.length], [[7], 0]);
+});
+test('PDF tab: a too-large answer for the URL the header watch found ends the PDF tab at once (fetched once, kind kept)', async () => {
+  const h = c7Nav(t4b(), {
+    answer: async (id, url) => {
+      h.fetched.push(url);
+      if (url === c7Relay) throw htmlError();
+      throw Object.assign(new Error('タブ内: Error: ' + TOO_BIG), { html: true, kind: 'too_large', navRetry: false });
+    },
+  });
+  const r = await h.run();
+  assert.ok(r.err);
+  same([r.err.kind, r.err.message, h.fetched], ['too_large', 'タブ内: Error: ' + TOO_BIG, [c7Relay, c7File]]);
+  cleaned(h);
+});
+test('the too_large texts are the fixed wording (next step and the reason in line 1)', () => {
+  same([inJob('NEXT_STEP.too_large'), inJob('PDF_WHY.too_large')], ['分類: PDF が大きすぎる（上限 200 MB）→ DL して OpenCarrel へドロップ', '大きすぎる']);
+});
+test('every class classifyFailure can return has a next step and a reason for line 1', () => {
+  const src = code('job.js').match(/\nfunction classifyFailure\([\s\S]*?\n}/)[0];
+  const classes = [...new Set([...src.matchAll(/"([a-z_]+)"/g)].map(m => m[1]))];
+  same(classes, ['mismatch', 'too_large', 'login', 'challenge', 'stuck', 'timeout', 'no_pdf']);
+  const h = worker();
+  for (const c of classes) {
+    const k = c === 'no_pdf' ? { page: 'no_pdf', server: 'no_pdf', doiTab: 'no_pdf' } : { page: c };
+    assert.equal(vm.runInContext(`classifyFailure(${JSON.stringify(k)})`, h.context), c);
+    assert.equal(typeof vm.runInContext(`NEXT_STEP[${JSON.stringify(c)}]`, h.context), 'string', 'NEXT_STEP.' + c);
+    assert.equal(typeof vm.runInContext(`PDF_WHY[${JSON.stringify(c)}]`, h.context), 'string', 'PDF_WHY.' + c);
+  }
+});
+
+/* ===== 中断した工程は空回りしない: 中断から 1 秒（偽の時計）以内に stale で抜け、背景タブ・見張り・一時の規則を残さない ===== */
+/* 工程の時計が at を過ぎた最初のタイマーで中断の印を立てる（stopJob の job.cancelled と同じ）。cancelledAt = 立てた時刻 */
+function cancelAt(h, at) {
+  const orig = h.context.setTimeout;
+  h.cancelledAt = null;
+  h.context.setTimeout = (f, ms) => {
+    if (h.cancelledAt === null && h.now() >= at) { h.cancelledAt = h.now(); vm.runInContext('J.cancelled = true;', h.context); }
+    return orig(f, ms);
+  };
+}
+const journal = 'https://www.example-journal.org/article/123';
+function watchesGone(h) {
+  same([h.removed, h.listeners.length, h.wrListeners.length, [...h.rules.keys()]], [[7], 0, 0, []]);
+  same(h.registrations.at(-1).open, false); // 背景タブの登録を外した
+  // 残ってよい長いタイマーは、もう決まった withTimeout の打ち切り（10 秒・外さない作り = 既知の制限）だけ
+  same(liveLong(h).filter(t => t.ms !== 10000).map(t => t.ms), []);
+}
+test('PDF tab: a save stopped while the tab is still loading leaves the loop within 1 s as stale; tab, watch and timers are gone', async () => {
+  const h = c7Nav([[0, c7Relay, 'loading']]);
+  cancelAt(h, 3000);
+  const r = await h.run();
+  assert.ok(r.err && r.err.stale, String(r.err && r.err.message));
+  assert.ok(h.cancelledAt !== null && h.now() - h.cancelledAt <= 1000, `stopped at ${h.cancelledAt}, left at ${h.now()}`);
+  watchesGone(h);
+  same(liveLong(h).length, 0);
+  same(h.fetched, []); // 読込が終わらないうちに中断 = 取りに行かない
+});
+test('DOI page: a save stopped while waiting for a relay page to move on leaves within 1 s as stale (waitUntil); tab and watch are gone', async () => {
+  const h = landingHarness([blank], { landingUrl: journal });
+  vm.runInContext('J.allSites = true;', h.context);
+  cancelAt(h, 2000);
+  const e = await fail(via(h, "'10.1234/ej.2025.123'", 'null'));
+  assert.ok(e && e.stale, String(e && e.message));
+  assert.ok(h.cancelledAt !== null && h.now() - h.cancelledAt <= 1000, `stopped at ${h.cancelledAt}, left at ${h.now()}`);
+  assert.ok(h.now() < 2000 + 1000, String(h.now())); // 中継の待ち（8 秒）を最後まで待たない
+  watchesGone(h);
+});
+test('DOI page: a save stopped during the meta-refresh hops leaves within 1 s as stale (no further loads); tab and watch are gone', async () => {
+  const h = landingHarness([blank], { landingUrl: journal });
+  vm.runInContext(`J.allSites = true;
+    const s0 = sendToTab; sendToTab = async (msg, id) => (msg.type === 'openref-refresh-url' ? { ok: true, url: 'https://www.example-journal.org/next' } : s0(msg, id));`, h.context);
+  cancelAt(h, 1000);
+  const e = await fail(via(h, "'10.1234/ej.2025.123'", 'null'));
+  assert.ok(e && e.stale, String(e && e.message));
+  assert.ok(h.cancelledAt !== null && h.now() - h.cancelledAt <= 1000, `stopped at ${h.cancelledAt}, left at ${h.now()}`);
+  assert.ok(h.context.nextLoad() < 4, 'went on loading after the stop');
+  watchesGone(h);
+});
+test('a save that is not stopped still waits the whole relay wait (the checks change nothing else)', async () => {
+  const h = landingHarness([blank], { landingUrl: journal });
+  vm.runInContext('J.allSites = true;', h.context);
+  const e = await fail(via(h, "'10.1234/ej.2025.123'", 'null'));
+  same([e.stale, e.kind], [undefined, 'stuck']);
+  assert.ok(h.now() >= 8000, String(h.now()));
+  watchesGone(h);
+});
+test('DOI page: the end of the route waits until the background tab is unregistered', async () => {
+  const h = landingHarness([page({ doi: '10.1234/ej.2025.123' })], { landingUrl: journal });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  h.context.fakeHidden = async (tabId, open) => { if (!open) await gate; h.registrations.push({ tabId, open }); };
+  vm.runInContext('hiddenTab = fakeHidden;', h.context);
+  let settled = false;
+  const p = via(h, "'10.1234/ej.2025.123'", 'null').then(() => null, x => x).finally(() => { settled = true; });
+  for (let i = 0; i < 20; i++) await tick();
+  same([settled, h.removed], [false, [7]]); // タブは閉じたが、登録を外し終えるまで終わらない
+  release();
+  const e = await p;
+  same([settled, e.kind, h.registrations.at(-1)], [true, 'no_pdf', { tabId: 7, open: false }]);
+});
+test('waitForTabLoad on a tab that is already gone fails at once ("タブが閉じられました"), listeners and timer removed', async () => {
+  const h = worker();
+  h.context.chrome.tabs.get = async (id) => { throw new Error('No tab with id: ' + id + '.'); };
+  let out = null;
+  vm.runInContext('waitForTabLoad(99, 40000)', h.context).then(() => { out = { ok: true }; }, e => { out = { e }; });
+  for (let i = 0; i < 10 && !out; i++) await tick();
+  assert.ok(out && out.e, 'still waiting for a tab that is gone');
+  same([out.e.message, !!out.e.loadTimeout, h.listeners.length, liveLong(h).length], ['タブが閉じられました', false, 0, 0]);
+});
+test('a stage that failed after the save was stopped does not start the next stage (stale); not stopped, the next stage runs', async () => {
+  const h = worker();
+  vm.runInContext(`var ran = [];
+    stopStages = [
+      { kind: 'page', sep: '', run: async (job) => { ran.push('page'); job.cancelled = true; return { fail: 'タブが閉じられました', kind: null }; } },
+      { kind: 'server', sep: ' / ', run: async () => { ran.push('server'); return { line: 'PDF 添付 ✓' }; } },
+    ];`, h.context);
+  const e = await fail(vm.runInContext("runStages(J, 'KEY', stopStages)", h.context));
+  same([e && e.stale, h.context.ran], [true, ['page']]);
+  const g = worker();
+  vm.runInContext(`var ran = [];
+    goStages = [
+      { kind: 'page', sep: '', run: async () => { ran.push('page'); return { fail: 'HTTP 403', kind: null }; } },
+      { kind: 'server', sep: ' / ', run: async () => { ran.push('server'); return { line: 'PDF 添付 ✓' }; } },
+    ];`, g.context);
+  same([await vm.runInContext("runStages(J, 'KEY', goStages)", g.context), g.context.ran], ['PDF 添付 ✓', ['page', 'server']]);
+  // 投げた例外を行にする段（failText）でも同じ
+  const t = worker();
+  vm.runInContext(`var ran = [];
+    throwStages = [
+      { kind: 'doiTab', sep: '', failText: (e) => String(e.message), run: async (job) => { ran.push('doi'); job.cancelled = true; throw new Error('タブが閉じられました'); } },
+      { kind: 'server', sep: ' / ', run: async () => { ran.push('server'); return { line: 'x' }; } },
+    ];`, t.context);
+  same([(await fail(vm.runInContext("runStages(J, 'KEY', throwStages)", t.context))).stale, t.context.ran], [true, ['doi']]);
 });

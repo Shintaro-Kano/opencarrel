@@ -301,59 +301,99 @@
   }
 
   // ---------- 整形の段取り（規則は冒頭のコメント） ----------
-  /** input = {styleXml, locales: {lang: xml}, doiAlways, cites: [payload…]（文書順の引用 CC ごと = {items:[{key, csl}]}）,
-      fresh: {key: csl}（蔵書にあった分）}。
-      戻り値 {cites: [{text, runs}]（cites と同順）, bib: {text, runs}, items: 文献数, warnings: [citeproc の警告]} */
+  /** citeproc の警告をためる上限（1 回の render ごと） */
+  var MAX_WARNINGS = 50;
+  /** citeproc へ渡す id の接頭辞。key をそのまま id にすると、toString / __proto__ などの key が citeproc の中の素の表
+      （{} の原型の名前）とぶつかって文書全体の整形が例外で止まる */
+  var ID_PREFIX = "k:";
+
+  function own(o, k) {
+    return Object.prototype.hasOwnProperty.call(o, k);
+  }
+
+  /** スタイルの default-locale から citeproc がエンジンを作るときに要求する言語（en-US を除く・基 → 本の順）。
+      citeproc と同じ関数（normalizeLocaleStr → localeResolve）を通し、localeConfigure と同じ選び方をする =
+      呼び手はこれを先に取り揃えておけば、たいていは整形が 1 回で済む（外れても render の need で補える）。
+      エンジンが並べ替えの確かめ（localeCompare）で落ちる壊れた default-locale は空 = 取りに行かない */
+  function styleLocales(defaultLocale) {
+    if (!defaultLocale) return [];
+    var CSL = root.CSL;
+    var spec = CSL.localeResolve(CSL.normalizeLocaleStr(String(defaultLocale).replace("_", "-")));
+    if (spec.best === "en-US") return [];
+    try {
+      "dale|".localeCompare("daleb", spec.best);
+    } catch (e) {
+      return [];
+    }
+    return spec.base !== spec.best && spec.base !== "en-US" ? [spec.base, spec.best] : [spec.best];
+  }
+
+  /** input = {styleXml, locales: {lang: xml | null}, doiAlways, cites: [payload…]（文書順の引用 CC ごと = {items:[{key, csl}]}）,
+      fresh: {key: csl}（蔵書にあった分）}。locales の値が null の言語は「取れなかった」= en-US の語彙で代用する。
+      戻り値 {cites: [{text, runs}]（cites と同順）, bib: {text, runs}, items: 文献数, warnings: [citeproc の警告],
+      need?: [言語…]}。need = citeproc が要求したのに locales に無かった言語（結果は en-US の語彙で代用した物。
+      呼び手が取り揃えて呼び直す。エンジンは 1 回の render で 1 回だけ作る） */
   function render(input) {
     var cites = input.cites || [];
     var fresh = input.fresh || {};
-    // 文書順の初出順で番号決定
+    var locales = input.locales || {};
+    // 文書順の初出順で番号決定。書誌は後の payload の snapshot が勝つ（蔵書にあれば蔵書）
     var ordered = [];
+    var itemsById = Object.create(null);
     cites.forEach(function (p) {
       p.items.forEach(function (it) {
-        if (ordered.indexOf(it.key) < 0) ordered.push(it.key);
+        var id = ID_PREFIX + it.key;
+        if (!(id in itemsById)) ordered.push(id);
+        itemsById[id] = (own(fresh, it.key) && fresh[it.key]) || it.csl;
       });
     });
-    var itemsById = {};
-    cites.forEach(function (p) {
-      p.items.forEach(function (it) {
-        itemsById[it.key] = fresh[it.key] || it.csl;
-      });
-    });
-    var core = new root.OpenRefCite.CiteCore(root.CSL, input.styleXml, input.locales);
-    core.setItems(itemsById);
-    core.register(ordered);
-    var out = { cites: [], bib: null, items: ordered.length, warnings: warnings.slice() };
-    cites.forEach(function (p) {
-      var html = core.clusterHtml(
-        p.items.map(function (it) {
-          return it.key;
-        })
-      );
-      out.cites.push(htmlToRuns(html, false));
-    });
-    out.bib = htmlToRuns(core.bibliographyHtml({ doiAlways: !!input.doiAlways }) || "<p>(no items)</p>", true);
-    out.warnings = warnings.slice();
-    return out;
-  }
-
-  /** スタイルが要求する locale（cite-core の requestedLocales。取り揃えてから render を呼ぶ） */
-  function locales(styleXml, enUSXml) {
-    return root.OpenRefCite.requestedLocales(root.CSL, styleXml, enUSXml);
-  }
-
-  // citeproc の警告（CSL.debug → console.log）。JavaScriptCore の素の context には console が無いので受け皿を置く
-  var warnings = [];
-  if (typeof root.console === "undefined") {
-    var keep = function () {
-      if (warnings.length < 50) warnings.push(Array.prototype.join.call(arguments, " "));
+    // citeproc の警告（CSL.debug）をこの回の間だけ受ける。既定の CSL.debug は console へ出すだけで、
+    // connectd の JavaScriptCore では誰も読まない
+    var CSL = root.CSL;
+    var warnings = [];
+    var debug = CSL.debug;
+    CSL.debug = function (msg) {
+      if (warnings.length < MAX_WARNINGS) warnings.push(String(msg));
     };
-    root.console = { log: keep, warn: keep, error: keep, info: keep, debug: keep };
+    try {
+      var core = new root.OpenRefCite.CiteCore(CSL, input.styleXml, locales);
+      core.setItems(itemsById);
+      core.register(ordered);
+      var out = { cites: [], bib: null, items: ordered.length, warnings: warnings };
+      cites.forEach(function (p) {
+        var html = core.clusterHtml(
+          p.items.map(function (it) {
+            return ID_PREFIX + it.key;
+          })
+        );
+        out.cites.push(htmlToRuns(html, false));
+      });
+      out.bib = htmlToRuns(core.bibliographyHtml({ doiAlways: !!input.doiAlways }) || "<p>(no items)</p>", true);
+      var need = core.requested.filter(function (l) {
+        return !own(locales, l);
+      });
+      if (need.length) out.need = need;
+      return out;
+    } finally {
+      CSL.debug = debug;
+    }
+  }
+
+  /** connectd の入口: 入力（render の input）を JSON の文字列で受ける。"__proto__" という名前のプロパティはどの深さでも
+      読まない（残すと cite-core や citeproc の中の写しで原型が差し替わり、受け継いだ値が書誌に出る。
+      オブジェクトリテラルとして評価しても __proto__ は原型の差し替えになる）。値が "__proto__" の文字列は落とさない */
+  function renderJson(text) {
+    return render(
+      JSON.parse(text, function (k, v) {
+        return k === "__proto__" ? undefined : v;
+      })
+    );
   }
 
   root.OpenRefDotm = {
     render: render,
-    locales: locales,
+    renderJson: renderJson,
+    styleLocales: styleLocales,
     htmlToRuns: htmlToRuns,
     FMT: FMT,
     MARGIN_SEP: MARGIN_SEP,

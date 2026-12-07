@@ -46,7 +46,7 @@ const treeOf = (root) => {
 
 const prefs = {};
 const items = ["K1", "K2"].map((key, i) => ({ key, title: `題名 ${i + 1}`, firstAuthor: "A", tags: [], year: 2020, starred: false, hasPdf: false }));
-const detail = (key) => ({ key, csl: { title: `題名 ${key}` }, attachments: key === "K1" ? [{ id: 7, filename: "a.pdf", role: "main", exists: true }] : [], collections: [], tags: [], notes: [], dateAdded: "2026-01-01", deleted: false });
+const detail = (key) => ({ key, csl: { title: `題名 ${key}` }, attachments: key === "K1" ? [{ id: 7, filename: "a.pdf", role: "main", exists: true, path: "/p/a.pdf" }] : [], collections: [], tags: [], notes: [], dateAdded: "2026-01-01", deleted: false });
 let wikiOn = false; // Note のワークスペースがあるか（false = 未設定 = root が無い）
 let shelves = [
   { root: ROOT, name: "本の棚", last_used: 2, exists: true, collapse_single: false, issue_titles: false, aliases: {} },

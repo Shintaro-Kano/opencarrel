@@ -19,10 +19,6 @@ use std::path::Path;
 pub const HL_START: char = '\u{e000}';
 pub const HL_END: char = '\u{e001}';
 
-/// SF_DATALESS（macOS）: File Provider（Google Drive 等）の未ダウンロード実体。open すると取得が走る
-#[cfg(target_os = "macos")]
-const SF_DATALESS: u32 = 0x4000_0000;
-
 pub struct FulltextResult {
     pub page_count: usize,
     pub text: String,
@@ -70,7 +66,7 @@ pub fn index_attachment_opts(
         Ok(m) => m,
         Err(_) => return Ok(IndexOutcome::Skipped(format!("実体なし: {path}"))),
     };
-    if !fetch_dataless && is_dataless(&meta) {
+    if !fetch_dataless && crate::util::dataless(&meta) {
         return Ok(IndexOutcome::Skipped(format!("未ダウンロード（CloudStorage の dataless）: {path}")));
     }
     crate::db::reject_connection_file(conn, p)?;
@@ -231,17 +227,6 @@ pub fn store_text(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_dataless(meta: &std::fs::Metadata) -> bool {
-    use std::os::macos::fs::MetadataExt;
-    meta.st_flags() & SF_DATALESS != 0
-}
-
-#[cfg(not(target_os = "macos"))]
-fn is_dataless(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
 // ---------- 一括索引（CLI `openref fulltext index`）----------
 
 #[derive(Debug, Default)]
@@ -255,6 +240,13 @@ pub struct BackfillReport {
     /// 実体なし / 未ダウンロード / 読めない（記録せず）
     pub skipped: usize,
 }
+
+/// [`backfill`] の問い合わせ。本文は文字化けの判定にだけ使う = U+FFFD を含む status='ok' の行だけ返す
+/// （`looks_garbled` は U+FFFD の割合を見るので、含まない本文は化けていない。全添付の本文を一度にメモリへ載せない）
+const BACKFILL_SQL: &str = "SELECT a.id, a.path, a.md5, f.md5, f.status,
+            CASE WHEN f.status = 'ok' AND instr(f.text, char(65533)) > 0 THEN f.text END
+         FROM attachments a LEFT JOIN fulltext f ON f.attachment_id = a.id
+         WHERE a.kind = 'pdf' ORDER BY a.id";
 
 #[derive(Debug)]
 pub enum BackfillStep {
@@ -274,11 +266,7 @@ pub fn backfill(
     force: bool,
     mut on_each: impl FnMut(usize, usize, &str, &BackfillStep),
 ) -> Result<BackfillReport> {
-    let mut stmt = db.conn.prepare(
-        "SELECT a.id, a.path, a.md5, f.md5, f.status, f.text
-         FROM attachments a LEFT JOIN fulltext f ON f.attachment_id = a.id
-         WHERE a.kind = 'pdf' ORDER BY a.id",
-    )?;
+    let mut stmt = db.conn.prepare(BACKFILL_SQL)?;
     let rows: Vec<(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -542,5 +530,95 @@ mod tests {
         assert_eq!(normalize_text("liver ﬁbrosis classiﬁcation ﬂow"), "liver fibrosis classification flow");
         assert_eq!(normalize_text(&format!("a{}b{}c", HL_START, HL_END)), "abc");
         assert_eq!(normalize_text("小児の胆道疾患（a）．"), "小児の胆道疾患（a）．", "和文・全角約物は触らない");
+    }
+
+    /// backfill の判定を見る蔵書: 実体の無いパスの PDF 添付を並べる（取り直しの対象 = 実体なしで Skipped・記録しない）
+    fn backfill_fixture() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO items (id, key, csl) VALUES (1, 'IT1', '{\"type\":\"article-journal\"}')", []).unwrap();
+        let garbled = format!("{} {}", "\u{FFFD}".repeat(600), "zebrafish ".repeat(50));
+        // U+FFFD を 1 字だけ含む（閾値の下 = 化けていない扱い）
+        let one_fffd = format!("{}\u{FFFD}", "normal text ".repeat(100));
+        // (id, 添付の md5, fulltext 行: (md5, status, text))
+        let rows: &[(i64, Option<&str>, Option<(Option<&str>, &str, &str)>)] = &[
+            (1, Some("m"), Some((Some("m"), "ok", &garbled))),
+            (2, Some("m"), Some((Some("m"), "ok", "plain body text without replacement chars"))),
+            (3, Some("m"), Some((Some("m"), "ok", &one_fffd))),
+            (4, Some("m"), Some((Some("m"), "partial", &garbled))),
+            (5, Some("m"), Some((Some("m"), "empty", ""))),
+            (6, Some("m"), Some((Some("m"), "empty", &garbled))),
+            (7, Some("m"), Some((Some("m"), "error", ""))),
+            (8, Some("m"), None),
+            (9, Some("m"), Some((Some("other"), "ok", "plain body"))),
+            (10, None, Some((Some("m"), "ok", "plain body"))),
+            (11, Some("m"), Some((None, "ok", "plain body"))),
+        ];
+        for (id, a_md5, ft) in rows {
+            db.conn
+                .execute(
+                    "INSERT INTO attachments (id, key, item_id, kind, mode, path, md5) VALUES (?1, ?2, 1, 'pdf', 'linked', ?3, ?4)",
+                    rusqlite::params![id, format!("AT{id}"), format!("/nonexistent-openref-backfill/{id}.pdf"), a_md5],
+                )
+                .unwrap();
+            if let Some((f_md5, status, text)) = ft {
+                db.conn
+                    .execute(
+                        "INSERT INTO fulltext (attachment_id, text, md5, status) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, text, f_md5, status],
+                    )
+                    .unwrap();
+            }
+        }
+        db
+    }
+
+    #[test]
+    fn backfill_query_returns_text_only_for_ok_rows_with_fffd() {
+        let db = backfill_fixture();
+        let mut stmt = db.conn.prepare(BACKFILL_SQL).unwrap();
+        let got: Vec<(i64, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(got.len(), 11);
+        for (id, status, text) in got {
+            match id {
+                // U+FFFD を含む ok の行は本文がそのまま返る
+                1 | 3 => {
+                    assert_eq!(status.as_deref(), Some("ok"));
+                    let t = text.unwrap_or_else(|| panic!("{id}: 本文が返らない"));
+                    assert!(t.contains('\u{FFFD}'), "{id}");
+                    let stored: String =
+                        db.conn.query_row("SELECT text FROM fulltext WHERE attachment_id = ?1", [id], |r| r.get(0)).unwrap();
+                    assert_eq!(t, stored, "{id}");
+                }
+                // U+FFFD の無い ok・ok 以外（U+FFFD を含む partial / empty も）・fulltext 行なしは NULL
+                _ => assert_eq!(text, None, "{id} ({status:?})"),
+            }
+        }
+    }
+
+    #[test]
+    fn backfill_retries_the_same_attachments() {
+        let db = backfill_fixture();
+        let mut retried = Vec::new();
+        let rep = backfill(&db, false, |_, _, path, step| {
+            if let BackfillStep::Done(out) = step {
+                assert!(matches!(out, IndexOutcome::Skipped(_)), "{path}: {out:?}");
+                retried.push(path.rsplit('/').next().unwrap().trim_end_matches(".pdf").parse::<i64>().unwrap());
+            }
+        })
+        .unwrap();
+        // 化けた ok・pdftotext があるときの partial・error・fulltext 行なし・md5 の食い違い・fulltext.md5 なし
+        let mut want = vec![1, 7, 8, 9, 11];
+        if crate::pdftools::find_pdftotext().is_some() {
+            want.push(4);
+            want.sort();
+        }
+        assert_eq!(retried, want);
+        assert_eq!((rep.total, rep.already, rep.skipped), (11, 11 - want.len(), want.len()));
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM fulltext", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 10, "実体なしは記録しない");
     }
 }

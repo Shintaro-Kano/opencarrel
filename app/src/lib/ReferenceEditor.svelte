@@ -50,12 +50,16 @@
     return formToCsl(typeId, subtype, values, orig, types);
   }
 
+  /** プレビューの世代。遅いスタイルの応答が後から届いても、後から頼んだ物を上書きしない（最新の世代の結果だけを出す） */
+  let previewGen = 0;
   async function updatePreview() {
+    const gen = ++previewGen;
     try {
       const csl = buildCsl();
-      preview = csl.title ? await formatBibliography(csl, previewStyle, app.cite.locale, app.cite.doiAlways) : "";
+      const text = csl.title ? await formatBibliography(csl, previewStyle, app.cite.locale, app.cite.doiAlways) : "";
+      if (gen === previewGen) preview = text;
     } catch {
-      preview = "";
+      if (gen === previewGen) preview = "";
     }
   }
 

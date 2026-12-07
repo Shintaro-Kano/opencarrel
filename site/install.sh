@@ -207,8 +207,21 @@ verify_tarball() {
   return 0
 }
 
+# 取込サービスを止め、launchd の登録が消えるまで待つ(未登録なら何もしない)。$1 = label。
+# bootout は終わりの合図を送るとすぐ戻り、プロセスが終わるまで登録が残る(残っている間の bootstrap は失敗する)。
+# 取込サービスは処理中の要求を終えてから終わるので、消えるまで最長 20 秒待つ。過ぎたら注意を出して先へ進む(登録が残っていれば、続く bootstrap が失敗して止まる)
+stop_agent() {
+  launchctl bootout "gui/$(id -u)/$1" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  warn "取込サービスが 20 秒で止まりませんでした。この後の登録に失敗して止まったときは、少し待ってから、もう一度インストーラを実行してください"
+  return 0
+}
+
 # 取込サービスを登録して常駐させる。$1 = label、$2 = plist、$3 = openref-connectd、$4 = ログ、$5 = 旧版のログ。
-# 旧いプロセスは呼び手が先に止めておく(bootout)
+# 旧いプロセスは呼び手が先に止めておく(stop_agent)
 install_agent() {
   write_agent_plist "$2" "$1" "$3" "$4"
   remove_old_log "$5"
@@ -348,8 +361,8 @@ main() {
 
   # ---- 取込サービス(connectd)・CLI・MCP ----
   msg "取込サービス・CLI・MCP を設置しています…"
-  # 旧プロセスを先に停止(未登録なら何もしない)
-  launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null || true
+  # 旧プロセスを先に停止し、終わるのを待つ(未登録なら何もしない)
+  stop_agent "$AGENT_LABEL"
   mkdir -p "$SUPPORT/bin"
   for bin in openref openref-mcp openref-connectd; do
     if [ -f "$TMP/bin/$bin" ]; then

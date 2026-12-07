@@ -1,7 +1,8 @@
 <script lang="ts">
   /* 本棚の読み手。PDF のタブと同じく新しいタブ・全面・⌘W。
      - 読み方 = asset:// + PDFDataRangeTransport（rangeTransport.ts）。全量を読まない・素の GET を出さない
-     - 描くのは可視の帯だけ・離れたページは canvas の bitmap を返して page.cleanup()（無いと 4.2 GB → 有ると約 2 GB）
+     - 描くのは描画帯（120%）に入ったページだけ・保持帯（220%）を出たページは canvas の bitmap を返して page.cleanup()（無いと 4.2 GB → 有ると約 2 GB）。
+       待ちから見えている所に近い順に同時 2 枚まで。隠れて 30 秒で描いたページを全部捨てる。大判の canvas は総ピクセルと 1 辺に上限
      - 開いている間は生かす（タブを切り替えても位置・倍率を失わない）。隠れている間は描かず・キーを取らない
      - 落とし穴: onDestroy の例外は {#if} の effect ツリーを壊して次が開けなくなる = 後始末は全部 try の中（実際に起きる）。
        props は親の state を読む getter = 親が null にした後の await の続き・onDestroy で読むと TypeError = 最初の値を控える（実際に起きる）。
@@ -12,7 +13,7 @@
        chunk を読み手の worker に溜めない）。読んだ文字は開いている間だけ持つ（書かない・索引を作らない） */
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import * as pdfjs from "pdfjs-dist";
-  import "pdfjs-dist/web/pdf_viewer.css"; // 文字の層は公式 CSS + --total-scale-factor が前提（PdfViewer も読む = 全体に 1 回）
+  import "../viewer/pdf-layers.css"; // 文字の層は公式 CSS（使う規則の抜粋）+ --total-scale-factor が前提（PdfViewer も読む = 全体に 1 回）
   import { convertFileSrc } from "@tauri-apps/api/core";
   import PaneToggle from "../PaneToggle.svelte";
   import { t } from "../i18n.svelte";
@@ -21,7 +22,7 @@
   import OutlineTab from "../viewer/OutlineTab.svelte";
   import { openPdf } from "../viewer/pdfdoc";
   import { calibrateTextLayer, glyphMeasure, readTextContent } from "../viewer/textlayer";
-  import { buildGeom, fragmentRects, makePageText, type GeomIndex } from "../viewer/util";
+  import { buildGeom, canvasBackingScale, fragmentRects, makePageText, type GeomIndex } from "../viewer/util";
   import { entryBytes, foldQuery, pageEntry, searchBook, type Hit, type PageEntry } from "./pdftext";
   import { SearchReader } from "./searchdoc";
   import { SelectionGuard } from "./selguard";
@@ -86,14 +87,24 @@
   const placeH = $derived(Math.floor(baseH * effectiveScale));
 
   const wrappers: (HTMLDivElement | null)[] = [];
-  let observer: IntersectionObserver | null = null;
+  let observer: IntersectionObserver | null = null; // 描画帯（入ったら待ちへ・出たら待ちから外す）
+  let keeper: IntersectionObserver | null = null; // 保持帯（出たら打ち切って捨てる）
   /** 描いたページ。layer / geom = 文字の層とヒットの帯の幾何（文字のあるページだけ・canvas の後に付く） */
   const rendered = new Map<number, { canvas: HTMLCanvasElement; scale: number; layer?: HTMLElement; geom?: GeomIndex }>();
   /** 描いている途中の印（呼び出しごと）。帯を出ると外す = 入り直したページは古い呼び出しの終わりを待たずに頼める（同じ callback に [出た, 入った] が積まれて来る） */
   const rendering = new Map<number, symbol>();
-  /** 描いている途中のページ。worker は頼まれた順に処理する = 帯を出たページを打ち切らないと、止まったページは通り過ぎた全部の後に回る */
+  /** 描いている途中のページ。worker は頼まれた順に処理する = 保持帯を出たページを打ち切らないと、止まったページは通り過ぎた全部の後に回る */
   const tasks = new Map<number, ReturnType<pdfjs.PDFPageProxy["render"]>>();
-  const visible = new Set<number>();
+  const visible = new Set<number>(); // 描画帯の中
+  const kept = new Set<number>(); // 保持帯の中
+  const keepSeen = new Set<number>(); // 保持帯の IO が 1 度でも知らせたページ（知らせの前は外と見なさない = 最初の知らせは observe の後に遅れて来る）
+  /** 描画の待ち（挿入順 = 同じ距離のときに先に入った方）と、走っている renderPage の枠（1 呼び出しに 1 つ・同時 RENDER_CONCURRENCY 枚まで） */
+  const pending = new Set<number>();
+  /** 枠。waiting = getPage を待っている（まだ描き始めていない = 待ちと同じ）。getPage は返らないことがある（読めない区間・畳んだ文書）=
+      要らなくなったら releaseWaiting がその場で枠を返す。返した呼び出しの終わりは何もしない（Set から 2 度は消えない） */
+  type Slot = { n: number; mark?: symbol; waiting: boolean };
+  const slots = new Set<Slot>();
+  const RENDER_CONCURRENCY = 2;
   const guard = new SelectionGuard(() => untrack(() => front));
 
   // ---- 文字（検索の持ち物）・目次・検索 ----
@@ -136,9 +147,11 @@
   function pageEl(el: HTMLDivElement, n: number) {
     wrappers[n - 1] = el;
     observer?.observe(el);
+    keeper?.observe(el);
     return {
       destroy() {
         observer?.unobserve(el);
+        keeper?.unobserve(el);
         wrappers[n - 1] = null;
       },
     };
@@ -216,6 +229,10 @@
     if (paneTab !== "info") setTab("info"); // 失敗の画面で $effect.pre が戻しているはず = 念のため（目次・検索は開き直した文書で出し直す）
     observer?.disconnect();
     observer = null;
+    keeper?.disconnect();
+    keeper = null;
+    pending.clear();
+    slots.clear(); // 前の文書の描きかけ（getPage を待ったまま・打ち切った描画）の枠を、新しい文書の同時の数に残さない
     for (const n of [...tasks.keys()]) cancelRender(n);
     for (const r of rendered.values()) {
       if (r.layer) guard.forget(r.layer);
@@ -224,6 +241,8 @@
     rendered.clear();
     rendering.clear();
     visible.clear();
+    kept.clear();
+    keepSeen.clear();
     selKeep = null;
     texts.length = 0;
     textBytes = 0;
@@ -245,47 +264,133 @@
 
   function setupObserver() {
     observer?.disconnect();
+    keeper?.disconnect();
+    // 描画帯: 入ったら待ちへ・出たら待ちから外す（getPage の待ちも枠を返す。描いている途中なら打ち切らない = 保持帯を出るまで続ける）
     observer = new IntersectionObserver(
       (entries) => {
         for (const en of entries) {
           const n = Number((en.target as HTMLElement).dataset.page);
           if (en.isIntersecting) {
             visible.add(n);
-            void renderPage(n);
+            pending.add(n);
           } else {
             visible.delete(n);
+            pending.delete(n);
+            releaseWaiting(n);
+          }
+        }
+        pump();
+      },
+      { root: scroller, rootMargin: "120% 0px 120% 0px" },
+    );
+    // 保持帯: 出たら打ち切って捨てる。入ったページが描画帯の中なら待ちへ（同じ callback に [出た, 入った] = 出たで打ち切った描画を頼み直す）
+    keeper = new IntersectionObserver(
+      (entries) => {
+        for (const en of entries) {
+          const n = Number((en.target as HTMLElement).dataset.page);
+          keepSeen.add(n);
+          if (en.isIntersecting) {
+            kept.add(n);
+            if (visible.has(n)) pending.add(n);
+          } else {
+            kept.delete(n);
+            pending.delete(n);
             cancelRender(n);
             dropPage(n);
           }
         }
+        pump();
       },
-      { root: scroller, rootMargin: "120% 0px 120% 0px" },
+      { root: scroller, rootMargin: "220% 0px 220% 0px" },
     );
-    for (const w of wrappers) if (w) observer.observe(w);
+    for (const w of wrappers) {
+      if (!w) continue;
+      observer.observe(w);
+      keeper.observe(w);
+    }
   }
 
-  async function renderPage(n: number) {
+  /** 保持帯を出た（保持帯の IO が出たと知らせた。知らせの前は外と見なさない） */
+  const outOfKeep = (n: number) => keepSeen.has(n) && !kept.has(n);
+
+  /** 待ちから見えている所の中ほどに最も近いページを取り出す（同じ距離なら先に入った方。文字の層の順番待ちと同じ測り方） */
+  function dequeueClosest(): number | undefined {
+    const mid = scroller ? scroller.scrollTop + scroller.clientHeight / 2 : 0;
+    let best: number | undefined;
+    let bestD = Infinity;
+    for (const n of pending) {
+      const w = wrappers[n - 1];
+      const d = w ? Math.abs(w.offsetTop + w.offsetHeight / 2 - mid) : 0;
+      if (best === undefined || d < bestD) {
+        best = n;
+        bestD = d;
+      }
+    }
+    if (best !== undefined) pending.delete(best);
+    return best;
+  }
+
+  /** 待ちを同時 RENDER_CONCURRENCY 枚まで描く。隠れている間・開く前は何もしない（待ちは残る）。描画帯を出た・描いている途中・
+      今の倍率で描き済みのページは飛ばす。renderPage は async = 例外も Promise に畳まれる → finally で必ず枠を返して次へ（返した枠は何もしない） */
+  function pump() {
+    if (disposed || !doc || status !== "ready" || !untrack(() => front)) return;
+    while (slots.size < RENDER_CONCURRENCY && pending.size) {
+      const n = dequeueClosest();
+      if (n === undefined) break;
+      if (!visible.has(n) || rendering.has(n) || rendered.get(n)?.scale === effectiveScale) continue;
+      const slot: Slot = { n, waiting: false };
+      slots.add(slot);
+      void renderPage(n, slot).finally(() => {
+        if (slots.delete(slot)) pump();
+      });
+    }
+  }
+
+  /** getPage を待っている描きかけ（ページ n・省くと全部）の枠を返し、その印を外す = getPage が後から返っても描かない・
+      入り直したページは新しい呼び出しで頼める。pump は呼ばない（呼ぶ側が後で pump する） */
+  function releaseWaiting(n?: number) {
+    for (const s of slots) {
+      if (!s.waiting || (n !== undefined && s.n !== n)) continue;
+      slots.delete(s);
+      if (rendering.get(s.n) === s.mark) rendering.delete(s.n);
+    }
+  }
+
+  /** 描画帯の中で描いていないページを全部待ちへ（倍率の変更・前面に戻った） */
+  function queueVisible() {
+    for (const n of visible) pending.add(n);
+    pump();
+  }
+
+  async function renderPage(n: number, slot: Slot) {
     if (!doc || status !== "ready" || !untrack(() => front)) return;
     const existing = rendered.get(n);
     if (existing && existing.scale === effectiveScale) return;
     if (rendering.has(n)) return;
     const mine = Symbol();
     rendering.set(n, mine);
+    slot.mark = mine;
     const live = () => rendering.get(n) === mine;
     const scale = effectiveScale;
     let task: ReturnType<pdfjs.PDFPageProxy["render"]> | null = null;
     /** まだ枠に入っていない canvas（打ち切り・失敗のときに bitmap を返す） */
     let loose: HTMLCanvasElement | null = null;
     try {
+      slot.waiting = true;
       const page = await doc.getPage(n);
+      slot.waiting = false;
       if (!live()) return; // 待つ間に帯を出た・倍率が変わった = 描かない
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const vp = page.getViewport({ scale: scale * dpr });
+      // CSS の寸法 = dpr の viewport ÷ dpr（大判でも変えない）。描く viewport は canvas の上限まで倍率を下げる（ふだんは dpr = 同じ viewport）。
+      // ctx に変換は掛けない = pdf.js の白い下塗り（ctx の変換のまま canvas の全面）は恒等で全面を覆う
+      const css = page.getViewport({ scale: scale * dpr });
+      const px = canvasBackingScale(css.width / dpr, css.height / dpr, dpr);
+      const vp = px < dpr ? page.getViewport({ scale: scale * px }) : css;
       const canvas = (loose = document.createElement("canvas"));
       canvas.width = Math.floor(vp.width);
       canvas.height = Math.floor(vp.height);
-      canvas.style.width = `${Math.floor(vp.width / dpr)}px`;
-      canvas.style.height = `${Math.floor(vp.height / dpr)}px`;
+      canvas.style.width = `${Math.floor(css.width / dpr)}px`;
+      canvas.style.height = `${Math.floor(css.height / dpr)}px`;
       const ctx = canvas.getContext("2d", { alpha: false });
       if (!ctx) throw new Error("no 2d context");
       task = page.render({ canvasContext: ctx, viewport: vp } as Parameters<typeof page.render>[0]);
@@ -294,13 +399,13 @@
       const wrapper = wrappers[n - 1];
       if (!live() || !wrapper) return;
       // 実寸へ（基準と違う判型のページ）
-      wrapper.style.width = `${Math.floor(vp.width / dpr)}px`;
-      wrapper.style.height = `${Math.floor(vp.height / dpr)}px`;
+      wrapper.style.width = `${Math.floor(css.width / dpr)}px`;
+      wrapper.style.height = `${Math.floor(css.height / dpr)}px`;
       wrapper.replaceChildren(canvas);
       loose = null;
       wrapper.classList.remove("sh-v-failed");
       rendered.set(n, { canvas, scale });
-      if (!visible.has(n)) dropPage(n); // 安全網: 帯の外の canvas を残さない
+      if (outOfKeep(n)) dropPage(n); // 安全網: 保持帯の外の canvas を残さない
       else queueText(n, page, scale, canvas); // 文字の層は絵の後・スクロールが止まってから（開く速さとスクロールの軽さに入れない）
       askOutline();
       pullStart();
@@ -459,6 +564,7 @@
   }
 
   function cancelRender(n: number) {
+    releaseWaiting(n);
     rendering.delete(n);
     const task = tasks.get(n);
     if (!task) return;
@@ -471,6 +577,7 @@
   }
 
   function rerenderAll() {
+    releaseWaiting();
     for (const n of [...tasks.keys()]) cancelRender(n);
     for (const r of rendered.values()) {
       if (r.layer) guard.forget(r.layer);
@@ -499,7 +606,7 @@
     const w = wrappers[at.n - 1];
     if (w && scroller) scroller.scrollTop = w.offsetTop + at.f * (w.offsetHeight + 12);
     else scrollToPage(at.n);
-    for (const n of [...visible]) void renderPage(n);
+    queueVisible();
   }
 
   /** 見えている上端のページ n と、その中の割合 f（0 = ページの上端。ページの下の 12px の隙間も含む） */
@@ -870,18 +977,31 @@
     }
   }
 
+  /** 隠れたまま HIDDEN_RELEASE_MS 経ったら、描いたページを全部捨てる・待ちを空に・描きかけを止める（枠の寸法とスクロール位置は残る =
+      前面に戻ったら下の effect が帯を描き直す）。⌘1 ⌘2 の往復を描き直しで待たせないため即時ではなく遅延（PdfViewer と同じ間合い） */
+  const HIDDEN_RELEASE_MS = 30_000;
+  function releaseHidden() {
+    if (disposed) return;
+    pending.clear();
+    for (const n of [...tasks.keys()]) cancelRender(n);
+    releaseWaiting();
+    rendering.clear(); // getPage を待っている呼び出しも描かない
+    for (const n of [...rendered.keys()]) dropPage(n);
+  }
+
   // 前面に戻った = 隠れている間に描かなかった帯を描く・ページにフォーカス。隠れている間に幅が変わっていたら 1 回だけ合わせ直す
-  // （setZoom が帯を描く = 帯の描き直しを二重に頼まない）
+  // （setZoom が帯を描く = 帯の描き直しを二重に頼まない）。隠れた = 30 秒で描いたページを捨てる（戻れば effect の cleanup がタイマーを消す）
   $effect(() => {
     if (!front) {
       untrack(stopSearch); // 隠れたタブは読まない（1.5 GB を裏で読み続けない・裏の本のスクロール位置を動かさない）。Enter で続き
-      return;
+      const t = setTimeout(() => untrack(releaseHidden), HIDDEN_RELEASE_MS);
+      return () => clearTimeout(t);
     }
     untrack(() => {
       if (fitStale) {
         fitStale = false;
         void setZoom("fit");
-      } else for (const n of visible) void renderPage(n);
+      } else queueVisible();
       kickText();
       if (status === "ready") scroller?.focus({ preventScroll: true });
     });
@@ -942,10 +1062,13 @@
       pullClosed(b.root, b.id);
       if (pageCount) saveBookPos(b.id, currentPage);
       observer?.disconnect();
+      keeper?.disconnect();
+      pending.clear();
       searchAC?.abort();
       reader?.close();
       guard.destroy();
       texts.length = 0;
+      releaseWaiting();
       rendering.clear();
       for (const n of [...tasks.keys()]) cancelRender(n);
       for (const r of rendered.values()) releaseCanvas(r.canvas);
@@ -1081,12 +1204,12 @@
   .sh-v-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); }
   .sh-v-body { position: relative; min-height: 0; overflow: auto; padding: 16px 0 60px; outline: none; background: #3c4047; }
   .sh-v-page { position: relative; margin: 0 auto 12px; background: #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); }
-  /* 文字の層（pdf_viewer.css の .textLayer）の上に重ねるヒットの帯。canvas は選択に入れない（ページをまたぐ選択でページ全体が青く染まる） */
+  /* 文字の層（viewer/pdf-layers.css の .textLayer）の上に重ねるヒットの帯。canvas は選択に入れない（ページをまたぐ選択でページ全体が青く染まる） */
   .sh-v-page :global(canvas) { display: block; -webkit-user-select: none; user-select: none; }
   /* 選択の守り（selguard.ts）: .endOfContent を常にページ全面に（本家は選択中だけ）= 隙間で押したヒット先をこの div にして始点を最寄りの行に置く。
-     z-index は pdf_viewer.css のまま（0 = span の 1 より下）。隙間の上でも I ビーム */
+     z-index は viewer/pdf-layers.css のまま（0 = span の 1 より下）。隙間の上でも I ビーム */
   .sh-v-page :global(.textLayer .endOfContent) { top: 0; cursor: text; -webkit-user-select: text; user-select: text; }
-  /* 選択の色は明示する = LIBRARY の選択帯（app.css の .selband）と同じ色。pdf_viewer.css の既定（AccentColor の color-mix）には頼らない
+  /* 選択の色は明示する = LIBRARY の選択帯（app.css の .selband）と同じ色。pdf.js の CSS の既定（AccentColor の color-mix）には頼らない
      （画面の外の WKWebView の snapshot は素の文字の選択も塗らない = 選択の見え方は実機で見る） */
   .sh-v-page :global(.textLayer ::selection) { background: rgba(26, 115, 232, 0.32); color: transparent; }
   .sh-v-page :global(.sh-v-hits) { position: absolute; inset: 0; z-index: 2; pointer-events: none; }

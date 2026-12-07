@@ -18,7 +18,6 @@ use crate::wiki::{self, paths, workspaces};
 use crate::{CoreError, Db, Result};
 use scan::{ScanOpts, ShelfFolder};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,7 +42,7 @@ fn bad(msg: impl Into<String>) -> CoreError {
 /// NFC に揃えてから（readdir は実ディスクの綴り・find の fallback は NFC = 同じ本が別の id にならない）
 pub fn id_for(path: &Path) -> String {
     let s: String = path.to_string_lossy().nfc().collect();
-    Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    crate::util::sha256_hex(s.as_bytes())[..16].to_string()
 }
 
 /// `shelf_workspaces` の 1 項目の表示の設定
@@ -326,6 +325,7 @@ pub fn book_path(ctx: &Ctx, cache: &Cache, root: &str, id: &str) -> Result<(Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     /// 試験の場（home の下に教科書の root・app_dir）
     pub(crate) struct Fix {

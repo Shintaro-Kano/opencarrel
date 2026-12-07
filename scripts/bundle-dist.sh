@@ -71,11 +71,22 @@ PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ST
 if [ "$PLIST_VER" != "$VER" ]; then
   fail "Info.plist CFBundleShortVersionString($PLIST_VER) != $VER"
 fi
+JIT_PLIST=crates/openref-connectd/entitlements.plist
 for bin in openref openref-mcp openref-connectd; do
   cp "target/release/$bin" "$STAGE/bundle/bin/$bin"
-  codesign --force -s - "$STAGE/bundle/bin/$bin"
+  # connectd だけ JIT を許す(Word の整形 = JavaScriptCore の citeproc。Apple Silicon のシステムの JavaScriptCore は
+  # allow-jit の entitlement が無いプロセスでは JIT を切る = 整形が数倍遅い)。hardened runtime は付けない
+  if [ "$bin" = openref-connectd ]; then
+    codesign --force -s - --entitlements "$JIT_PLIST" "$STAGE/bundle/bin/$bin"
+  else
+    codesign --force -s - "$STAGE/bundle/bin/$bin"
+  fi
   codesign -v "$STAGE/bundle/bin/$bin"
 done
+# 安全網: connectd の署名に allow-jit が載っていること(載らなくても動くが黙って遅くなる)
+codesign -d --entitlements - --xml "$STAGE/bundle/bin/openref-connectd" 2>/dev/null \
+  | python3 -c 'import plistlib, sys; sys.exit(0 if plistlib.loads(sys.stdin.buffer.read() or b"<plist><dict/></plist>").get("com.apple.security.cs.allow-jit") is True else 1)' \
+  || fail "openref-connectd の署名に com.apple.security.cs.allow-jit が無い($JIT_PLIST)"
 # 安全網: 4 つのバイナリに build した人のホームのパスが無いこと(--no-build で普段の build を組み立てたときもここで止まる)
 for bin in "$STAGE/bundle/OpenCarrel.app/Contents/MacOS/openref-app" "$STAGE/bundle/bin/openref" "$STAGE/bundle/bin/openref-mcp" "$STAGE/bundle/bin/openref-connectd"; do
   [ -f "$bin" ] || fail "検査するバイナリが無い: $bin"

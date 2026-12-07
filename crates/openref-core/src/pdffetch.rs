@@ -460,7 +460,7 @@ fn fetch_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
 // 照合し、採否（添付するか・`doi_check` の印）は所在の種類 `LocationKind` ごとに **`verdict` 1 箇所**で決める（表はそこ・
 // 全組合せは `verdict_table` テスト）。合本 `10.11152/mu-4311` の実例（p.1 は mu-4292）= Mismatch → どの経路でも添付しない。
 // 連鎖の順序規則（`verdict` の外・この関数）: 経路 3 / 4 の宣言所在で Match が出なかった候補は保留し、後の段に Match が出ればそちらを採る。
-// `/capture/attachment`（宣言所在 = meta / self / atypon・ヒューリスティック = source=link → Mismatch 409 / Unverified 422）も
+// `/capture/attachment`（宣言所在 = link 以外の meta / self / atypon / thieme・ヒューリスティック = source=link → Mismatch 409 / Unverified 422）も
 // 同じ `verdict` を通す。
 //
 // **安全**: 取得先 URL は https のみ（Unpaywall が返す URL だけ http も可）・loopback / private / link-local / CGNAT /
@@ -547,7 +547,7 @@ pub enum LocationKind {
     /// PMC AWS Open Data（PMCID + 収載 json の pmcid / doi 照合で同一性が担保済み）
     Pmc,
     /// 出版社 / 文書化 API が宣言した所在（Unpaywall・Crossref `link[]`・`citation_pdf_url` / `link[type=application/pdf]`・
-    /// `/capture/attachment` の meta / self / atypon）
+    /// `/capture/attachment` の link 以外 = meta / self / atypon / thieme）
     Declared,
     /// ヒューリスティックで選んだ所在（同一ホストの `.pdf` リンク 1 本規則・`/capture/attachment` の `source=link`）
     Heuristic,
@@ -1245,7 +1245,7 @@ fn scan_tags(html: &str) -> Vec<(String, Vec<(String, String)>)> {
                 k = m;
             }
             if !aname.is_empty() && wanted {
-                attrs.push((aname, decode_entities(&val)));
+                attrs.push((aname, model::decode_xml_entities(&val)));
             }
         }
         if wanted {
@@ -1262,49 +1262,6 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
         .filter(|v| !v.is_empty())
-}
-
-/// 文字実体参照（名前付きの基本形 + 数値 `&#NN;` / `&#xHH;`）を復号する
-fn decode_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let Some(end) = tail.find(';').filter(|&e| e <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let ent = &tail[1..end];
-        let decoded = match ent {
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            _ => ent
-                .strip_prefix('#')
-                .and_then(|n| {
-                    if let Some(h) = n.strip_prefix(['x', 'X']) {
-                        u32::from_str_radix(h, 16).ok()
-                    } else {
-                        n.parse::<u32>().ok()
-                    }
-                })
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => out.push(c),
-            None => out.push_str(&tail[..=end]),
-        }
-        rest = &tail[end + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// 相対 URL を base に対して解決する（http/https のみ・絶対 URL はスキームの大小を問わない）。
@@ -1716,7 +1673,16 @@ mod doi_tests {
             "10.1002/(SICI)1097-0142(19960415)77%3A8%3C1498%3A%3AAID-CNCR11%3E3.0.CO%3B2-7"
         );
         assert_eq!(encode_doi_path("10.1000/a#b c"), "10.1000/a%23b%20c");
-        assert_eq!(decode_entities("a&amp;b&#39;c&#x2F;d&lt;&unknown;"), "a&b'c/d<&unknown;");
+        assert_eq!(model::decode_xml_entities("a&amp;b&#39;c&#x2F;d&lt;&unknown;"), "a&b'c/d<&unknown;");
+    }
+
+    #[test]
+    fn decode_entities_resumes_after_unknown_ampersand() {
+        // 表に無い `&` の後ろの実体も復号する（クエリ文字列の素の `&` で `;` まで読み飛ばさない）
+        assert_eq!(model::decode_xml_entities("a=1&b=2&amp;c=3"), "a=1&b=2&c=3");
+        assert_eq!(model::decode_xml_entities("x&y&#38;z"), "x&y&z");
+        // 属性の値は nbsp なしの入口で復号する（`&nbsp;` はそのまま・`&amp;` は復号）
+        assert_eq!(scan_tags(r#"<meta content="a&nbsp;b&amp;c">"#)[0].1[0].1, "a&nbsp;b&c");
     }
 
     #[test]

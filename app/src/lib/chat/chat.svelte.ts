@@ -19,7 +19,7 @@ import { invoke } from "../wiki/ipc";
 import { listen } from "@tauri-apps/api/event";
 import { t } from "../i18n.svelte";
 import { api } from "../api";
-import { app, covered, toast } from "../state.svelte";
+import { addModalGuard, app, covered, toast } from "../state.svelte";
 import { clampDockW, clipSelection, DOCK_W, emptyConv, parseDockPref, reduceChat, type ChatDockPref, type ChatInput, type Conv } from "./chat";
 import { clearViewingSelection, setViewingSelection, setViewingWanted, viewing, viewingKey, viewingSource } from "../viewing.svelte";
 import type {
@@ -32,7 +32,7 @@ import type {
   WikiChatStatus,
   WikiChatUndoResult,
 } from "../wiki/types";
-import { shownRoot, tellUnset, wikiUnset } from "../wiki/wiki.svelte";
+import { addRootUser, shownRoot, tellUnset, wikiUnset } from "../wiki/wiki.svelte";
 import { errText } from "../err";
 
 /** 診断（stderr）に持つ行数・1 行の長さの上限（古い行から捨てる・長い行は切る） */
@@ -83,6 +83,9 @@ export const chat = $state({
   /** 説明をタブ列のボタンから開いた = 同意したら柱を開く（Settings のメニューから開いたときは開かない）。 */
   consentOpensDock: false,
 });
+// チャットの説明（ChatConsent）はモーダル = タブの操作を止める。子の root は [外す] を出さない（wiki.svelte は chat を import しない = ここから登録する）
+addModalGuard(() => chat.consent);
+addRootUser((root) => chat.status?.root === root);
 
 function saveDock() {
   api.setUiPref("ui_chat_dock", JSON.stringify(chat.dock)).catch((e) => toast(`✗ ${t("表示設定を保存できません")}: ${errText(e, 160)}`));

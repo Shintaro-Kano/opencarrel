@@ -3,19 +3,21 @@
 //   - readTextContent: WKWebView の JSC は ReadableStream の async iteration を持たない = page.getTextContent() が全ページ throw する
 //   - calibrateTextLayer: WebKit の DOM と canvas が別の代替フォントを引く = span の幅を PDF の字送りへ引き直す（無いと選択の端が行の中でずれる）
 //   - glyphMeasure: item の中の文字境界を実グリフ幅の比で按分する（fragmentRects に渡す・ヒットや帯の横ずれを断つ）
+import type { PDFPageProxy } from "pdfjs-dist";
+import type { TextContent } from "pdfjs-dist/types/src/display/api";
 import { applyReadingOrder, type GeomIndex } from "./util";
 
 /** WKWebView(JSC) は ReadableStream の async iteration（for await...of）を実装しない。
    そのため pdf.js v6 の page.getTextContent() は内部の for await で全ページ throw する。
    streamTextContent() の getReader() を手動 pump し getTextContent と同一構造を組み立てて回避する。
    items は読み順へ並べ替える（applyReadingOrder = 全消費者が同じ順序を共有する単一適用点） */
-export async function readTextContent(page: any): Promise<any> {
+export async function readTextContent(page: PDFPageProxy): Promise<TextContent> {
   const stream = page.streamTextContent({
     includeMarkedContent: false,
     disableNormalization: false,
   });
   const reader = stream.getReader();
-  const textContent: any = { items: [], styles: Object.create(null), lang: null };
+  const textContent: TextContent = { items: [], styles: Object.create(null), lang: null };
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;

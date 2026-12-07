@@ -29,9 +29,11 @@ Private Function BaseUrl() As String
     If Len(gBase) > 0 Then BaseUrl = gBase Else BaseUrl = OR_BASE
 End Function
 
+#If OPENREF_E2E Then
 Public Sub OR_TestSetBase(ByVal url As String)
     gBase = url
 End Sub
+#End If
 
 Public Sub Fail(ByVal message As String, Optional ByVal detail As String = "")
     gErrDetail = detail
@@ -47,9 +49,11 @@ Private Function TmpDir() As String
     TmpDir = p
 End Function
 
+#If OPENREF_E2E Then
 Public Sub OR_TestSetTmp(ByVal dirPath As String)
     gTmp = dirPath
 End Sub
+#End If
 
 ' シェルの 1 引数（単一引用符で包む）。中の ' は '"'"' にする（バックスラッシュを使わない = popen の引数では 0x80 に化ける）。
 ' popen の引数は MacJapanese に変換される = ASCII の印字可能文字以外（改行・NUL・制御文字・非 ASCII）と、
@@ -112,6 +116,10 @@ End Function
 ' ASCII の文字列をそのままのバイト列でファイルへ（Print # は MacJapanese に変換するので使わない）
 Private Sub WriteAscii(ByVal path As String, ByVal text As String)
     Dim u() As Byte, b() As Byte, i As Long, n As Long, fh As Integer
+    ' 先に消す（Binary の Open は切り詰めない = 前の回の長い残骸に短い本文を重ねると末尾に残る）。無くてもよい
+    On Error Resume Next
+    Kill path
+    On Error GoTo 0
     u = text
     n = Int((UBound(u) + 1) / 2)
     If n = 0 Then Exit Sub

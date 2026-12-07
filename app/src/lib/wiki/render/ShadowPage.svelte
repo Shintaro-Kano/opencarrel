@@ -222,8 +222,8 @@
       box.className = "wk-root";
       box.append(frag);
       sr.replaceChildren(box);
-      void host!.offsetHeight; // 配置まで（初回描画の計測に入れる）
       if (measuring()) {
+        void host!.offsetHeight; // 配置まで（初回描画の計測に入れる）
         const t1 = performance.now();
         const name = `${p.path}`;
         performance.measure(`wk-render ${name}`, { start: t0, end: t1 });

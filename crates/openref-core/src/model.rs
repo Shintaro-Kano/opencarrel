@@ -105,40 +105,46 @@ pub fn strip_markup(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 名前付き実体参照（基本 7 種）と数値参照を復号する
+/// 名前付き実体参照（`amp`・`lt`・`gt`・`quot`・`apos`・`nbsp` → 空白）と数値参照を復号する
 pub fn decode_entities(s: &str) -> String {
+    decode_refs(s, true)
+}
+
+/// XML / HTML の属性の値の復号: [`decode_entities`] から `&nbsp;` を除いた物（`&nbsp;` はそのまま残る）
+pub fn decode_xml_entities(s: &str) -> String {
+    decode_refs(s, false)
+}
+
+/// 実体参照の復号の本体。`;` を探すのは `&` から 11 バイトの中だけ（`;` は ASCII = バイトで探しても字の途中で切らない）=
+/// `;` の無い `&` が並んでも入力の長さに比例した時間で終わる。表に無い物・数にならない物は `&` を 1 つ出して次の字から読む
+fn decode_refs(s: &str, nbsp: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let Some(semi) = tail.find(';').filter(|&k| k <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let ent = &tail[1..semi];
-        let decoded: Option<String> = match ent {
-            "amp" => Some("&".into()),
-            "lt" => Some("<".into()),
-            "gt" => Some(">".into()),
-            "quot" => Some("\"".into()),
-            "apos" | "#39" => Some("'".into()),
-            "nbsp" => Some(" ".into()),
-            _ => ent
-                .strip_prefix('#')
-                .and_then(|n| {
-                    n.strip_prefix('x')
-                        .or_else(|| n.strip_prefix('X'))
-                        .map(|h| u32::from_str_radix(h, 16).ok())
-                        .unwrap_or_else(|| n.parse::<u32>().ok())
-                })
-                .and_then(char::from_u32)
-                .map(|c| c.to_string()),
-        };
+        let window = &tail.as_bytes()[..tail.len().min(11)];
+        let decoded = window.iter().position(|&b| b == b';').and_then(|semi| {
+            let c = match &tail[1..semi] {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" if nbsp => ' ',
+                ent => ent
+                    .strip_prefix('#')
+                    .and_then(|n| match n.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok(),
+                        None => n.parse::<u32>().ok(),
+                    })
+                    .and_then(char::from_u32)?,
+            };
+            Some((c, semi))
+        });
         match decoded {
-            Some(d) => {
-                out.push_str(&d);
+            Some((c, semi)) => {
+                out.push(c);
                 rest = &tail[semi + 1..];
             }
             None => {
@@ -327,6 +333,210 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `;` の無い `&` が並んでも（末尾にだけ `;` があっても）入力の長さに比例した時間で終わる（結果は入力のまま）。
+    /// 1 回の呼び出しごとに測る（`;` を残り全部から探すと 1 回で数秒かかる大きさ）
+    #[test]
+    fn decode_refs_is_linear_in_bare_ampersands() {
+        let bare = "&".repeat(500_000);
+        let semi = format!("{bare};");
+        let entrances: [(&str, fn(&str) -> String); 2] = [("decode_entities", decode_entities), ("decode_xml_entities", decode_xml_entities)];
+        for s in [&bare, &semi] {
+            for (name, f) in entrances {
+                let t = std::time::Instant::now();
+                let out = f(s);
+                let took = t.elapsed();
+                assert_eq!(out, *s, "{name}");
+                assert!(took < std::time::Duration::from_secs(1), "{name} 末尾の ; {}: {took:?}", s.ends_with(';'));
+            }
+        }
+    }
+
+    /// 2 つの入口の表: 違うのは `&nbsp;` だけ。`;` は `&` を 0 として位置 10 まで（11 は見ない）・窓の端が字の途中でも panic しない
+    #[test]
+    fn decode_refs_table_for_both_entrances() {
+        for (input, want) in [
+            ("a=1&b=2&amp;c=3", "a=1&b=2&c=3"),
+            ("&unknown;&amp;", "&unknown;&"),
+            ("&amp", "&amp"),
+            ("&#39;", "'"),
+            ("&#x2F;", "/"),
+            ("&#x0000041;", "A"),
+            ("&#x00000041;", "&#x00000041;"),
+            ("&#xD800;", "&#xD800;"),
+            ("&日本語;&amp;", "&日本語;&"),
+            ("&あいうえお", "&あいうえお"),
+            ("&#x41;日本", "A日本"),
+            ("&lt;&gt;&quot;&apos;", "<>\"'"),
+            ("&#+65;", "A"),
+        ] {
+            assert_eq!(decode_entities(input), want, "decode_entities {input:?}");
+            assert_eq!(decode_xml_entities(input), want, "decode_xml_entities {input:?}");
+        }
+        assert_eq!(decode_entities("a&nbsp;b"), "a b");
+        assert_eq!(decode_xml_entities("a&nbsp;b"), "a&nbsp;b");
+    }
+
+    /// 突き合わせの正: 以前の `decode_entities`（strip_markup の入口）の写し
+    fn reference_model(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let Some(semi) = tail.find(';').filter(|&k| k <= 10) else {
+                out.push('&');
+                rest = &tail[1..];
+                continue;
+            };
+            let ent = &tail[1..semi];
+            let decoded: Option<String> = match ent {
+                "amp" => Some("&".into()),
+                "lt" => Some("<".into()),
+                "gt" => Some(">".into()),
+                "quot" => Some("\"".into()),
+                "apos" | "#39" => Some("'".into()),
+                "nbsp" => Some(" ".into()),
+                _ => ent
+                    .strip_prefix('#')
+                    .and_then(|n| {
+                        n.strip_prefix('x')
+                            .or_else(|| n.strip_prefix('X'))
+                            .map(|h| u32::from_str_radix(h, 16).ok())
+                            .unwrap_or_else(|| n.parse::<u32>().ok())
+                    })
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+            };
+            match decoded {
+                Some(d) => {
+                    out.push_str(&d);
+                    rest = &tail[semi + 1..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// 突き合わせの正: 以前の pdffetch の属性の値の復号（`nbsp` なし）の写し
+    fn reference_pdffetch(s: &str) -> String {
+        if !s.contains('&') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let Some(end) = tail.find(';').filter(|&e| e <= 10) else {
+                out.push('&');
+                rest = &tail[1..];
+                continue;
+            };
+            let ent = &tail[1..end];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                _ => ent
+                    .strip_prefix('#')
+                    .and_then(|n| {
+                        if let Some(h) = n.strip_prefix(['x', 'X']) {
+                            u32::from_str_radix(h, 16).ok()
+                        } else {
+                            n.parse::<u32>().ok()
+                        }
+                    })
+                    .and_then(char::from_u32),
+            };
+            match decoded {
+                Some(c) => {
+                    out.push(c);
+                    rest = &tail[end + 1..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn assert_same_as_reference(s: &str) {
+        assert_eq!(decode_entities(s), reference_model(s), "decode_entities {s:?}");
+        assert_eq!(decode_xml_entities(s), reference_pdffetch(s), "decode_xml_entities {s:?}");
+    }
+
+    /// 短い字の列の全数: `&` `;` `#` `x` `X` `+` 数字・英字・和字から長さ 0〜6
+    #[test]
+    fn decode_refs_matches_reference_on_all_short_strings() {
+        const ALPHABET: [char; 10] = ['&', ';', '#', 'x', 'X', '+', '4', '1', 'a', '日'];
+        let mut count = 0usize;
+        let mut s = String::new();
+        fn walk(s: &mut String, left: usize, count: &mut usize) {
+            assert_same_as_reference(s);
+            *count += 1;
+            if left == 0 {
+                return;
+            }
+            for c in ALPHABET {
+                s.push(c);
+                walk(s, left - 1, count);
+                s.pop();
+            }
+        }
+        walk(&mut s, 6, &mut count);
+        assert_eq!(count, (0..=6).map(|k| 10usize.pow(k)).sum::<usize>());
+    }
+
+    /// 11 バイトの窓の境目: `&` + 頭（`#`・`#x` ほか）+ 詰め物（ASCII・2 / 3 / 4 バイトの字・0 埋めの数字）+ `;` の有無 + 後ろの字
+    #[test]
+    fn decode_refs_matches_reference_at_window_edge() {
+        let heads = ["", "#", "#x", "#X", "#+", "amp", "nbsp"];
+        let pieces = ["a", "0", "é", "日", "𝄞"];
+        let digits = ["", "41", "65", "D800", "10FFFF", "110000", "1F600"];
+        let tails = ["", "x", "&amp;", "日", ";"];
+        let mut pads: Vec<String> = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..5 {
+            let next: Vec<String> = frontier.iter().flat_map(|p| pieces.iter().map(move |c| format!("{p}{c}"))).collect();
+            pads.extend(next.iter().cloned());
+            frontier = next;
+        }
+        for k in 0..=14 {
+            for d in digits {
+                pads.push(format!("{}{d}", "0".repeat(k)));
+            }
+        }
+        let (mut count, mut semi_at, mut cut_mid_char) = (0usize, std::collections::BTreeSet::new(), false);
+        for h in heads {
+            for p in &pads {
+                for semi in ["", ";"] {
+                    for t in tails {
+                        let s = format!("&{h}{p}{semi}{t}");
+                        assert_same_as_reference(&s);
+                        count += 1;
+                        if let Some(k) = s.find(';') {
+                            semi_at.insert(k);
+                        }
+                        cut_mid_char |= s.len() > 11 && !s.is_char_boundary(11);
+                    }
+                }
+            }
+        }
+        assert!([9, 10, 11, 12].iter().all(|k| semi_at.contains(k)), "{semi_at:?}");
+        assert!(cut_mid_char);
+        assert!(count > 100_000, "{count}");
+    }
 
     #[test]
     fn normalize_doi_strips_one_prefix_case_and_whitespace() {

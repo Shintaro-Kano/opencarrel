@@ -82,7 +82,7 @@ export interface WikiHist {
   scrollTop: number;
 }
 
-/** タブ 1 枚 = 一覧の状態一式。不活性のタブはここに snapshot（値の複製）で眠る。
+/** タブ 1 枚 = 一覧の状態一式。不活性のタブはここに snapshot（値の複製）で眠る（一覧の行だけは $state の外の sleeping）。
     前面のタブの中身は app.view / search / filters / items / checked / checkAnchor / selected / detail が正で、
     ここは切替の時に書く（前面の view は tabView() で読む）。
     viewer（PDF タブ = 一覧の上にビューアを重ねる）だけは前面も含めて常にここが正（snapshot / restore しない。
@@ -92,7 +92,6 @@ export interface Tab {
   view: View;
   search: string;
   filters: Filters;
-  items: ItemSummary[];
   checked: string[];
   checkAnchor: string | null;
   selected: string | null;
@@ -113,9 +112,22 @@ export interface Tab {
 
 let nextTabId = 1;
 function blankTab(view: View = { kind: "all" }, search = "", filters: Filters = { author: null, journal: null }): Tab {
-  return { id: nextTabId++, view, search, filters, items: [], checked: [], checkAnchor: null, selected: null, detail: null, scrollTop: 0, viewer: null, wiki: null, shelf: null, shelfBook: null, shelfAway: null };
+  return { id: nextTabId++, view, search, filters, checked: [], checkAnchor: null, selected: null, detail: null, scrollTop: 0, viewer: null, wiki: null, shelf: null, shelfBook: null, shelfAway: null };
 }
 const firstTab = blankTab();
+
+/** 眠っているタブの一覧の行（タブ id → 行）。$state の外 = 切替のたびに最大 500 行を深く複製しない・proxy に包まない。
+    入れるのは $state.snapshot の素の配列で、1 つの配列は 1 つのタブだけが持つ。前面のタブの行は app.items（ここには無い）。
+    タブを除く所（閉じる・開けなかった・起動時の差し替え）で消す */
+const sleeping = new Map<number, ItemSummary[]>();
+/** 眠っているタブの一覧の表（読むだけ） */
+export function sleepingLists(): ReadonlyMap<number, readonly ItemSummary[]> {
+  return sleeping;
+}
+/** id のタブの眠っている一覧を捨てる（ビューが変わった = 次に前面にした時は空から取り直す） */
+export function forgetTabItems(id: number) {
+  sleeping.delete(id);
+}
 
 export const app = $state({
   view: { kind: "all" } as View,
@@ -414,6 +426,7 @@ export async function resumeList(t: Tab) {
   if (app.tab !== t.id) return;
   if (!viewLive(app.view)) {
     await setView({ kind: "all" });
+    if (app.tab === t.id && frontKind() === "list") await reloadDetail(); // 一覧は setView が取り直す・詳細も古い
     return;
   }
   // 戻した一覧の描画を待ってスクロール位置を戻す（app.items は Note の間も持ったまま = 同じ行が並ぶ）
@@ -444,8 +457,8 @@ function keepOnlyDetailChecked() {
 
 // ---------- タブ（ブラウザ型・ヘッダーの上に 1 段） ----------
 // 入替方式: app.view / search / filters / items / selected / checked / checkAnchor / detail は常に前面のタブを指し
-// （コンポーネントはタブを知らない）、不活性のタブは app.tabs[i] の snapshot に眠る。切り替えるときに前面を snapshot へ
-// 複製し、行き先の snapshot を app.* へ複製して戻す（参照を共有すると、その場で書き換える app.filters 等が眠っているタブを書き換える）
+// （コンポーネントはタブを知らない）、不活性のタブは app.tabs[i] の snapshot（一覧の行は sleeping）に眠る。切り替えるときに前面を snapshot へ
+// 複製し、行き先の snapshot を app.* へ複製して戻す（一覧の行は複製済みの配列を渡すだけ。参照を共有すると、その場で書き換える app.filters 等が眠っているタブを書き換える）
 
 /** タブのビュー（前面は app.view が正） */
 export function tabView(t: Tab): View {
@@ -588,16 +601,17 @@ export async function maybeOpenCarrelFirstRun() {
   }
 }
 
-/** モーダルが開いているか = 本体の app.modal か、Wiki のダイアログ（wiki.svelte が登録する guard）。タブの操作と ⌘⌥I が見る */
+/** モーダルが開いているか = 本体の app.modal か、Wiki・チャットの窓（wiki.svelte・chat.svelte が登録する guard）。タブの操作と ⌘⌥I が見る */
 export function modalOpen(): boolean {
-  return !!app.modal || !!modalGuard?.();
+  return !!app.modal || modalGuards.some((g) => g());
 }
 
-/** Wiki のモーダル（新規・改名・ゴミ箱・破棄の確認・conflict・チャットの説明・救出）が開いているか（wiki.svelte が登録）。
-    開いている間はタブの切替・開く・閉じるを受け付けない（ダイアログは Wiki のタブの中に居る = 外れると消え、戻ると蘇る） */
-let modalGuard: (() => boolean) | null = null;
-export function setModalGuard(f: (() => boolean) | null) {
-  modalGuard = f;
+/** Wiki のモーダル（新規・改名・ゴミ箱・破棄の確認・conflict・救出）・チャットの説明が開いているか（wiki.svelte・chat.svelte が登録）。
+    開いている間はタブの切替・開く・閉じるを受け付けない（ダイアログは Wiki のタブの中に居る = 外れると消え、戻ると蘇る）。
+    登録はモジュールの評価の時だけ（配列は reactive でない = 後から足した guard は先に評価された式が追わない） */
+const modalGuards: (() => boolean)[] = [];
+export function addModalGuard(f: () => boolean) {
+  modalGuards.push(f);
 }
 
 /** 切替の世代。各 await の後で比べ、追い越された（連打・切替の途中の切替）切替はそこで降りる */
@@ -630,7 +644,7 @@ function snapshotInto(t: Tab) {
   t.view = $state.snapshot(app.view) as View;
   t.search = app.search;
   t.filters = $state.snapshot(app.filters) as Filters;
-  t.items = $state.snapshot(app.items) as ItemSummary[];
+  sleeping.set(t.id, $state.snapshot(app.items) as ItemSummary[]);
   t.checked = [...app.checked];
   t.checkAnchor = app.checkAnchor;
   t.selected = app.selected;
@@ -639,22 +653,22 @@ function snapshotInto(t: Tab) {
   t.scrollTop = rowsEl()?.scrollTop ?? t.scrollTop;
 }
 
-/** t の snapshot を app.* へ複製して戻す。前面の間は t の一覧と詳細を使わないので空にする（二重に持たない） */
+/** t の snapshot を app.* へ複製して戻す（一覧の行は表の配列をそのまま渡す）。前面の間は t の一覧と詳細を持たない（二重に持たない） */
 function restoreFrom(t: Tab) {
   app.view = $state.snapshot(t.view) as View;
   app.search = t.search;
   app.filters = $state.snapshot(t.filters) as Filters;
-  app.items = $state.snapshot(t.items) as ItemSummary[];
+  app.items = sleeping.get(t.id) ?? [];
+  sleeping.delete(t.id);
   app.checked.clear();
   for (const k of t.checked) app.checked.add(k);
   app.checkAnchor = t.checkAnchor;
   app.selected = t.selected;
   app.detail = $state.snapshot(t.detail) as ItemDetail | null;
-  t.items = [];
   t.detail = null;
 }
 
-/** id のタブを前面にする（クリック・⌘1〜9・巡回）。前面を snapshot に眠らせて id の snapshot を戻し、一覧と詳細を
+/** id のタブを前面にする（クリック・⌘1〜9・巡回）。前面を snapshot に眠らせて id の snapshot を戻し、一覧のタブなら一覧と詳細を
     取り直す（他のタブでゴミ箱へ移した item・付けた PDF・改名を反映。一覧から消えた item は refreshList がチェックと
     詳細から外す = 詳細の item は常にチェック中）。スクロール位置は戻した一覧の描画の後に戻す */
 export async function activateTab(id: number) {
@@ -681,7 +695,7 @@ async function switchTab(id: number, closeFront: boolean): Promise<boolean> {
   app.newMenu = false;
   const fi = app.tabs.findIndex((t) => t.id === app.tab);
   if (fi >= 0) {
-    if (closeFront) app.tabs.splice(fi, 1);
+    if (closeFront) sleeping.delete(app.tabs.splice(fi, 1)[0].id);
     else snapshotInto(app.tabs[fi]);
   }
   listSeq++; // 進行中の list_items（前のタブのもの）の応答を捨てる
@@ -696,6 +710,8 @@ async function switchTab(id: number, closeFront: boolean): Promise<boolean> {
   await tick();
   const el = rowsEl();
   if (el && gen === tabGen) el.scrollTop = top;
+  // 行き先が一覧でない（PDF・Note・本棚・本）= 見えない一覧と詳細は取り直さない（一覧が見えるようになる道 = resumeList・最後の 1 枚の closeTab・本棚を外した後が取り直す）
+  if (frontKind() !== "list") return true;
   await refreshList();
   if (gen !== tabGen) return true;
   // refreshList は一覧とチェックしか取り直さない。詳細は snapshot のまま古い（消えたフォルダのチップ・付けた PDF）ので読み直す
@@ -724,6 +740,7 @@ async function pushTab(t: Tab) {
   if (!(await switchTab(t.id, false)) && app.tab !== t.id) {
     const i = app.tabs.findIndex((x) => x.id === t.id);
     if (i >= 0) app.tabs.splice(i, 1);
+    sleeping.delete(t.id);
   }
 }
 
@@ -755,15 +772,21 @@ export async function closeTab(id: number) {
     if (lv !== true && !(await lv)) return;
     const only = app.tabs.find((t) => t.id === id);
     if (!only) return;
+    const had = !!(only.viewer || only.wiki || only.shelf || only.shelfBook);
     only.viewer = null;
     only.wiki = null; // Wiki タブ・本棚も中身を外して一覧に戻す
     only.shelf = null;
     only.shelfAway = null;
     only.shelfBook = null;
+    // 下の一覧が見えるようになった = 中身の間は取り直していない一覧と詳細を読み直す（待つ間に前面が変わったらそこでやめる）
+    if (!had || app.tab !== id) return;
+    await refreshList();
+    if (app.tab === id && frontKind() === "list") await reloadDetail();
     return;
   }
   if (id !== app.tab) {
     app.tabs.splice(i, 1);
+    sleeping.delete(id);
     return;
   }
   await autoSaveAndCloseNote();
@@ -820,7 +843,7 @@ export async function patchViews(f: (v: View) => View | null): Promise<boolean> 
     if (!sameTarget(nv, t.view)) {
       t.checked = t.selected ? t.checked.filter((k) => k === t.selected) : [];
       t.checkAnchor = t.selected;
-      t.items = [];
+      sleeping.delete(t.id);
       t.scrollTop = 0;
     }
     t.view = nv;
@@ -1150,6 +1173,7 @@ export async function restoreTabs() {
   if (shelfLost) notes.push(`${t("本棚のタブ")} ${shelfLost} ${t("枚を開けません（履歴に無い本棚・保存値が壊れている）")}`);
   if (notes.length) toast("✗ " + notes.join(" / "));
   if (tabs.length) {
+    sleeping.clear(); // 差し替える前のタブの一覧
     app.tabs = tabs;
     const front = app.tabs[active];
     app.tab = front.id;
@@ -1743,17 +1767,17 @@ export async function openViewer(itemKey: string, attachmentId: number, title: s
   await autoSaveAndCloseNote();
   if (app.noteEditor || app.tab !== tab || !tabOpsAllowed() || app.tabs.some(same)) return;
   const t = blankTab($state.snapshot(app.view) as View, app.search, $state.snapshot(app.filters) as Filters);
-  t.items = $state.snapshot(app.items) as ItemSummary[];
+  const rows = $state.snapshot(app.items) as ItemSummary[]; // このタブだけの写し（前面のタブは切替で自分の写しを眠らせる）
+  sleeping.set(t.id, rows);
   t.scrollTop = rowsEl()?.scrollTop ?? 0;
-  if (t.items.some((i) => i.key === itemKey)) {
+  if (rows.some((i) => i.key === itemKey)) {
     t.checked = [itemKey];
     t.checkAnchor = itemKey;
     t.selected = itemKey;
     t.detail = app.detail?.key === itemKey ? ($state.snapshot(app.detail) as ItemDetail) : null;
   }
   t.viewer = { itemKey, attachmentId, title };
-  app.tabs.push(t);
-  await switchTab(t.id, false);
+  await pushTab(t);
 }
 
 /** 一覧の行の「PDF」= 主 PDF（ItemDetail と同じ = 実在する最初の添付）を開く。行の選択は変えない（開くのは新しいタブ・同じ PDF のタブがあればそこへ = openViewer）。
@@ -2222,11 +2246,19 @@ function trackDrag(e: PointerEvent, ghost: { kind: "rows" | "label"; label: stri
   const move = (ev: PointerEvent) => {
     if (!(ev.buttons & 1)) return cancel();
     if (!started && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return;
+    const over = dropTarget(ev, kinds);
     if (!started) {
       started = true;
       document.body.classList.add("dragging");
+      app.drag = { ...ghost, x: ev.clientX, y: ev.clientY, over };
+      return;
     }
-    app.drag = { ...ghost, x: ev.clientX, y: ev.clientY, over: dropTarget(ev, kinds) };
+    // 2 回目からは同じ幽霊の欄だけを書く（差し替えると行と左バーの class の式が全部走る）。代入した生の物でなく app.drag（proxy）を読み直して書く
+    const d = app.drag;
+    if (!d) return;
+    d.x = ev.clientX;
+    d.y = ev.clientY;
+    d.over = over;
   };
   /** リスナーを外して幽霊を消す。ドラッグになっていなければ undefined・なっていれば落とし先（null = 落とし先の外） */
   const stop = (): string | null | undefined => {

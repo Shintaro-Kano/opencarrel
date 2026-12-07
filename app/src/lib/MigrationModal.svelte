@@ -50,11 +50,24 @@
     } catch (e) { if (alive) error = String(e); }
     finally { pollBusy = false;if(pollAgain && alive){pollAgain=false;void poll();} }
   }
+  // 部品は起動時に作られ、窓を閉じている間も生きている。起動時に job を 1 回読む（再読込の後に走っている移行を拾う）
   onMount(() => {
     void poll();
-    void migrationApi.history().then(h=>history=h).catch(e=>error=String(e));
-    const timer = setInterval(()=>{if(active || pending) void poll();},600);
-    return ()=>{alive=false;clearInterval(timer);};
+    return ()=>{alive=false;};
+  });
+  // 進み具合を知る口は poll だけ = 進行中か操作の待ちの間だけ 600ms ごとに読む。effect が読むのはその真偽だけ（進み具合が変わっても張り直さない）
+  const polling = $derived(active || pending);
+  $effect(() => {
+    if (!polling) return;
+    const timer = setInterval(()=>void poll(),600);
+    return ()=>clearInterval(timer);
+  });
+  // 履歴は窓を初めて開いたときに読む（読めなければ次に開いたときに読み直す）。済んだ移行の後は poll が読み直す
+  let historyAsked = false;
+  $effect(() => {
+    if (app.modal !== "migration" || historyAsked) return;
+    historyAsked = true;
+    void migrationApi.history().then(h=>{if(alive)history=h;}).catch(e=>{historyAsked=false;if(alive)error=String(e);});
   });
   async function chooseFile() {
     try {

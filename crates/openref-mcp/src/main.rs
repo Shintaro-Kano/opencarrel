@@ -66,9 +66,12 @@ fn main() {
         eprintln!("openref-mcp: wiki_* のワークスペースを {r} に固定（OPENREF_WIKI_ROOT）");
     }
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
+    serve(&mut srv, std::io::stdin().lock(), &mut std::io::stdout());
+}
+
+/// 読み書きの輪（改行区切り JSON-RPC）。応答を書けない（読み手がいない）なら抜ける = 届かない要求を実行し続けない
+fn serve(srv: &mut Server, input: impl BufRead, out: &mut impl Write) {
+    for line in input.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
@@ -77,9 +80,10 @@ fn main() {
             continue; // parse 不能な行は黙って捨てる（stdio ノイズ耐性）
         };
         if let Some(resp) = srv.handle_message(&msg) {
-            let mut out = stdout.lock();
-            let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap());
-            let _ = out.flush();
+            if let Err(e) = writeln!(out, "{}", serde_json::to_string(&resp).unwrap()).and_then(|_| out.flush()) {
+                eprintln!("openref-mcp: 応答を書けないので終了します: {e}");
+                break;
+            }
         }
     }
 }
@@ -220,7 +224,7 @@ impl Server {
             "schema" => Ok(vec![text_content(schema_text(&self.db, &self.allow))]),
             "sql" => {
                 check_tool_args("sql", args, &["sql", "params", "max_rows"])?;
-                self.run_sql(args).map(|v| vec![text_content(serde_json::to_string_pretty(&v).unwrap())])
+                self.run_sql(args).map(|v| vec![text_content(sql_text(&v))])
             }
             "call" => {
                 check_tool_args("call", args, &["name", "args"])?;
@@ -259,6 +263,12 @@ impl Server {
             }
             None => args,
         };
+        // commands::call と同じ入口の検査を写しの前に済ませる（断る呼び出しのために写しを作らない・最初の 1 回を使わない）
+        let empty = json!({});
+        let checked = commands::validate(name, if args.is_null() { &empty } else { args }).map_err(|e| e.to_string())?;
+        if commands::writes_library(checked) {
+            openref_core::dbsync::ensure_writable(&self.db).map_err(|e| e.to_string())?;
+        }
         let mut note = None;
         if commands::writes_db(cmd) && !self.snapshotted {
             match backup::snapshot(&self.db, self.allow.snapshot_prefix(), backup::AGENT_KEEP) {
@@ -479,6 +489,26 @@ fn collect_rows(
         out["truncated_by"] = json!(by);
     }
     Ok(out)
+}
+
+/// `sql` の結果 → 応答の文字列。全体は 1 つの JSON のまま、頭の 1 行・1 レコード 1 行・閉じの `]}`
+/// （整形で 1 セル 1 行にすると、文脈もチャットの結果欄も空白で食う。文字列の中の改行は `\n` に逃がされる）
+fn sql_text(v: &Value) -> String {
+    let mut out = format!("{{\"columns\":{},\"row_count\":{},\"truncated\":{}", v["columns"], v["row_count"], v["truncated"]);
+    if let Some(by) = v.get("truncated_by") {
+        out.push_str(&format!(",\"truncated_by\":{by}"));
+    }
+    out.push_str(",\"rows\":[");
+    let rows = v["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for (i, r) in rows.iter().enumerate() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" });
+        out.push_str(&r.to_string());
+    }
+    if !rows.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("]}");
+    out
 }
 
 /// コマンドの結果 → MCP の content: 予約キー `_mcp_images` を抜いて image に・残りの JSON を text に・最後に安全網の知らせ
@@ -915,6 +945,137 @@ mod tests {
         // 読みは通る
         let r = tool(&mut srv, "call", json!({"name": "get_item", "args": {"key": key}}));
         assert_eq!(r["isError"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 入口の検査（未知の引数・読むだけの蔵書）で断る書込は写しを作らない・安全網の行も付かない。その次の正しい書込で写しが 1 つ
+    #[test]
+    fn refused_write_takes_no_snapshot() {
+        let (mut srv, dir) = file_server("refused");
+        let key: String = srv.db.conn.query_row("SELECT key FROM items", [], |r| r.get(0)).unwrap();
+        let bdir = dir.join("backup");
+        let count = || -> usize {
+            std::fs::read_dir(&bdir).map(|rd| rd.filter_map(|e| e.ok()).count()).unwrap_or(0)
+        };
+        // ① 未知の引数
+        let r = tool(&mut srv, "call", json!({"name": "set_star", "args": {"key": key, "starred": true, "stared": true}}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text(&r).contains("stared") && !text(&r).contains("安全網"), "{}", text(&r));
+        assert_eq!(count(), 0, "未知の引数で写しを作った");
+        assert!(!srv.snapshotted);
+        // ② 読むだけの蔵書
+        srv.db.conn.execute_batch("UPDATE sync_gate SET enabled = 1, readonly = 1 WHERE id = 1").unwrap();
+        let r = tool(&mut srv, "call", json!({"name": "set_star", "args": {"key": key, "starred": true}}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            text(&r).contains(openref_core::dbsync::READONLY_MSG) && !text(&r).contains("安全網"),
+            "{}",
+            text(&r)
+        );
+        assert_eq!(count(), 0, "読むだけの蔵書で写しを作った");
+        assert!(!srv.snapshotted);
+        // 読むだけを解けば、次の正しい書込の前に写しが 1 つ
+        srv.db.conn.execute_batch("UPDATE sync_gate SET enabled = 0, readonly = 0 WHERE id = 1").unwrap();
+        let r = tool(&mut srv, "call", json!({"name": "set_star", "args": {"key": key, "starred": true}}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(text(&json!({"content": [r["content"][1]]})).contains("安全網"), "{r}");
+        assert_eq!(count(), 1);
+        assert!(srv.snapshotted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 入口の検査は args を省いた・null の呼び出しを {} として通す（args の無い読みを断らない）
+    #[test]
+    fn call_without_args_passes_entry_check() {
+        let (mut srv, dir) = file_server("noargs");
+        for args in [json!({"name": "list_tags"}), json!({"name": "list_tags", "args": null})] {
+            let r = tool(&mut srv, "call", args.clone());
+            assert_eq!(r["isError"], false, "{args}: {}", text(&r));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 読み書きの輪: 応答を書けなければ抜け、後の要求（書込）を実行しない。書ければ空行・壊れた JSON・通知を飛ばして 1 要求 1 行
+    #[test]
+    fn serve_stops_when_output_fails() {
+        struct Broken(usize);
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut srv, dir) = file_server("serve");
+        let key: String = srv.db.conn.query_row("SELECT key FROM items", [], |r| r.get(0)).unwrap();
+        let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "call", "arguments": {"name": "get_item", "args": {"key": key}}}});
+        let star = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "call", "arguments": {"name": "set_star", "args": {"key": key, "starred": true}}}});
+        let input = format!("{read}\n{star}\n");
+        let starred = |srv: &Server| -> i64 { srv.db.conn.query_row("SELECT starred FROM items", [], |r| r.get(0)).unwrap() };
+        let mut out = Broken(0);
+        serve(&mut srv, input.as_bytes(), &mut out);
+        assert_eq!(out.0, 1, "1 回目の書き込みで抜ける");
+        assert_eq!(starred(&srv), 0, "2 行目の書込が走った");
+        assert!(!dir.join("backup").exists());
+        // write は通り flush だけが失敗する場合も抜ける
+        struct NoFlush(usize);
+        impl Write for NoFlush {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0 += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        let mut out = NoFlush(0);
+        serve(&mut srv, input.as_bytes(), &mut out);
+        assert_eq!(out.0, 1, "1 回目の flush で抜ける");
+        assert_eq!(starred(&srv), 0, "flush の失敗の後に 2 行目の書込が走った");
+        assert!(!dir.join("backup").exists());
+        // 書ければ今どおり（空行・壊れた JSON・id の無い通知は応答なし）
+        let input = format!("\n{{broken\n{}\n{read}\n{star}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let mut out = Vec::new();
+        serve(&mut srv, input.as_bytes(), &mut out);
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!((lines[0]["id"].clone(), lines[1]["id"].clone()), (json!(1), json!(2)));
+        assert_eq!(lines[1]["result"]["isError"], false, "{out}");
+        assert_eq!(starred(&srv), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// sql の応答は 1 つの JSON のまま、頭の 1 行 + 1 レコード 1 行 + 閉じの `]}`（改行の数 = レコード数 + 1）・0 件は 1 行
+    #[test]
+    fn sql_rows_one_per_line() {
+        let (mut srv, dir) = file_server("sqllines");
+        let raw = |srv: &mut Server, args: Value| -> String {
+            let r = tool(srv, "sql", args);
+            assert_eq!(r["isError"], false, "{r}");
+            text(&r)
+        };
+        let q = "SELECT 1 AS n, 'a' || char(10) || 'b' AS s, NULL AS z UNION ALL SELECT 2, 'c', 3.5 UNION ALL SELECT 3, '和文', zeroblob(2)";
+        let t = raw(&mut srv, json!({"sql": q}));
+        assert_eq!(t.matches('\n').count(), 4, "{t}");
+        let lines: Vec<&str> = t.split('\n').collect();
+        assert_eq!(lines[0], r#"{"columns":["n","s","z"],"row_count":3,"truncated":false,"rows":["#, "{t}");
+        assert_eq!(lines[1], r#"[1,"a\nb",null],"#, "{t}");
+        assert_eq!(lines[2], r#"[2,"c",3.5],"#, "{t}");
+        assert_eq!(lines[3], r#"[3,"和文",{"blob_bytes":2}]"#, "{t}");
+        assert_eq!(lines[4], "]}", "{t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["rows"][0][1], "a\nb");
+        // 打ち切りの印は rows の前
+        let t = raw(&mut srv, json!({"sql": "SELECT 1 UNION ALL SELECT 2", "max_rows": 1}));
+        assert_eq!(t.matches('\n').count(), 2, "{t}");
+        assert!(t.starts_with(r#"{"columns":["1"],"row_count":1,"truncated":true,"truncated_by":"max_rows","rows":["#), "{t}");
+        assert_eq!(serde_json::from_str::<Value>(&t).unwrap()["rows"], json!([[1]]));
+        // 0 件
+        let t = raw(&mut srv, json!({"sql": "SELECT key FROM items WHERE 0"}));
+        assert_eq!(t, r#"{"columns":["key"],"row_count":0,"truncated":false,"rows":[]}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

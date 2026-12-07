@@ -10,7 +10,7 @@ import { fakeInvoke } from "./test-invoke.mjs";
 const { calls, emit, sleep, waitFor } = setupHarness({
   fakes: {
     "@tauri-apps/api/webview": "export const getCurrentWebview = () => ({ onDragDropEvent: async (f) => { globalThis.__drop = f; return () => {}; } });",
-    "@tauri-apps/plugin-dialog": "export const open = async (o) => { (globalThis.__dialogs ??= []).push(o ?? null); return null; }; export const save = async () => null; export const confirm = async () => false; export const message = async () => {};",
+    "@tauri-apps/plugin-dialog": "export const open = async (o) => { (globalThis.__dialogs ??= []).push(o ?? null); return globalThis.__dialogPick ?? null; }; export const save = async () => null; export const confirm = async () => false; export const message = async () => {};",
     // App の中の PdfViewer / ShelfViewer は偽物 = 作った・外したを globalThis.__viewerLife に書くだけ（作り直さない節）
     "./lib/PdfViewer.svelte":
       "import { onMount } from 'svelte'; export default function PdfViewer(_a, p) { const id = 'pdf' + p.viewer.attachmentId; (globalThis.__viewerLife ??= []).push('+' + id); onMount(() => () => globalThis.__viewerLife.push('-' + id)); }",
@@ -20,7 +20,6 @@ const { calls, emit, sleep, waitFor } = setupHarness({
     "pdfjs-dist": "export const GlobalWorkerOptions = {}; export const getDocument = (o) => globalThis.__pdf(o); export class TextLayer {} export class AnnotationLayer {}",
     "pdfjs-dist/build/pdf.worker.mjs?url": "export default 'worker.js';",
     "pdfjs-dist/web/images/annotation-note.svg?url": "export default 'note.svg';",
-    "pdfjs-dist/web/pdf_viewer.css": "export default '';",
   },
 });
 globalThis.__BUILD_ID__ = "test"; // vite の define（実部品の PdfViewer が読む）
@@ -54,6 +53,10 @@ const detail = (key) => ({ key, csl: { title: `題名 ${key}` }, attachments: fi
 let failItem = false;
 let holdItem = null; // Promise = get_item の応答を止める
 let holdList = null; // Promise = list_items の応答を止める
+let listRows = null; // (args) => 行 = list_items の応答を引数で分ける（null = いつも items）
+let shelvesNow = null; // shelf_status の本棚の表を差し替える（null = 本 1 冊の棚 /books）
+let editorTypes = null; // item_types の応答（null = 空 = 参照エディタの欄なし）
+const styleGate = {}; // スタイルの id → Promise = cite_style_xml の応答を止める
 let dockGate = null; // Promise = ui_chat_dock の読みを止める（読みの間に開いた柱を、読んだ値で上書きしない = 門が開く節）
 let failPrefKey = null; // この鍵の get_ui_pref を失敗させる（ui_viewer_side の読みの節）
 let failSetPrefKey = null; // この鍵の set_ui_pref を失敗させる（表示設定の読み書きの列の節）
@@ -127,6 +130,8 @@ let syncReplaceFail = null;
 let syncReplaceStopped = null;
 let syncReplaceRun = { outcome: "ok", reason: null, applied: 10, published: 0, log: null, state: "ok" };
 let migJob = { id: "J1", phase: "running", progress: { phase: "copy", completed: 3, total: 10, bytes: 0 }, config: null, plan: null, report: null, error: null };
+let migHistoryFail = 0; // migration_history を失敗させる残りの回数
+let migPreviewGate = null; // Promise = migration_preview の応答を止める
 // 場面の応答だけを上書き（ほかは test-invoke.mjs の既定 = 本物と同じ形の空。表に無い command は投げ、最後の inv.done() で落ちる）
 const inv = fakeInvoke(calls, {
   get_ui_pref: async (a) => {
@@ -140,10 +145,18 @@ const inv = fakeInvoke(calls, {
     prefs[a.key] = a.value;
     return null;
   },
-  list_items: async () => {
+  list_items: async (a) => {
     await holdList;
-    return items;
+    return listRows ? listRows(a) : items;
   },
+  item_types: () => editorTypes ?? [],
+  // 引用のスタイルの XML（止めておける・中身は id）と言語の XML（参照エディタのプレビューの節）
+  cite_style_xml: async (a) => {
+    await styleGate[a.id];
+    if (a.id === "pv-bad") throw new Error("スタイルを読めない");
+    return `XML:${a.id}`;
+  },
+  cite_locale_xml: () => "<locale/>",
   get_item: async (a) => {
     if (failItem) throw new Error("読めない");
     await holdItem;
@@ -157,6 +170,17 @@ const inv = fakeInvoke(calls, {
       : { enabled: true, root: null, workspaces: [], error: "ワークスペースのフォルダが未設定です（OpenCarrel の NOTE でフォルダを選ぶ）" },
   wiki_pick_root: () => pickRoot(),
   migration_status: () => migJob,
+  migration_history: () => {
+    if (migHistoryFail > 0) {
+      migHistoryFail--;
+      throw new Error("履歴を読めない");
+    }
+    return [];
+  },
+  migration_preview: async () => {
+    await migPreviewGate;
+    return "J3";
+  },
   carrel_status: () => {
     if (carrelStFail) throw new Error(carrelStFail);
     return carrelSt;
@@ -258,7 +282,7 @@ const inv = fakeInvoke(calls, {
     return { ...items[0], warnings: [] };
   },
   // 本棚のタブ（柱がタブの種類を切り替えても作り直されないことを見る節）= 本 1 冊の棚
-  shelf_status: () => ({ shelves: [{ root: "/books", name: "books", last_used: 1, exists: true, collapse_single: false, issue_titles: false, aliases: {} }] }),
+  shelf_status: () => ({ shelves: shelvesNow ?? [{ root: "/books", name: "books", last_used: 1, exists: true, collapse_single: false, issue_titles: false, aliases: {} }] }),
   shelf_tree: (a) => ({ root: a.root, dir: null, tree: { id: "f-/books/", name: "books", path: "/books", books: [{ id: "b1", title: "本 1", path: "/books/b1.pdf", size: 1, mtime: 0, folder: "books" }], children: shelfKids, totalBooks: 1 }, unreadable: 0, used_find: false, thumbs_dir: "/thumbs" }),
 });
 globalThis.__invoke = inv.invoke;
@@ -319,7 +343,7 @@ prefs.ui_detail = "0";
 await S.loadDetailPref();
 const target = document.createElement("div");
 document.body.append(target);
-mount(App, { target });
+const appView = mount(App, { target });
 flushSync();
 assert.equal($("aside.detail"), null, "ui_detail = 0 なのに最初の描画に右ペインが出た");
 assert.equal(mainCls(), "lib-nodetail", "ui_detail = 0 で 2 列にならない");
@@ -757,7 +781,7 @@ tests++;
   badge("K1").click();
   await settle();
   assert.deepEqual([S.frontViewer()?.itemKey, S.frontViewer()?.attachmentId, S.app.detailOpen], ["K1", 11, false], "閉じたまま開かない");
-  assert.equal(nGet(), g2 + 1, "詳細に出している行を読み直した（+1 は新しいタブの reloadDetail）");
+  assert.equal(nGet(), g2, "詳細に出している行を読み直した（PDF のタブへ移っても見えない詳細は読み直さない）");
   await S.closeTab(S.app.tab);
   await settle();
   optI();
@@ -1227,7 +1251,7 @@ tests++;
   assert.match($(".mg-modal [role=status]")?.textContent ?? "", /3 \/ 10/, "進行中の job が出ない");
   assert.deepEqual([S.app.newMenu, W.wk.menu, SH.sh.menu], [false, null, null], "開いていたメニューが移行の窓の上に残った");
   assert.notEqual(document.activeElement, $("#searchbox"), "フォーカスが裏の検索欄に残った");
-  // バックグラウンドで続行 → 閉じる（job は動き続け、窓の部品は 600ms ごとに読み直す）
+  // バックグラウンドで続行 → 閉じる（job は動き続け、窓の部品は進行中の間だけ 600ms ごとに読み直す）
   const bg = [...document.querySelectorAll(".mg-modal .modal-foot button")].find((b) => b.textContent.trim() === "バックグラウンドで続行");
   assert.ok(bg, "バックグラウンドで続行 のボタンが無い");
   bg.click();
@@ -1252,6 +1276,137 @@ tests++;
   await settle();
   S.app.modal = null;
   await settle();
+  tests++;
+}
+
+// 移行の窓の部品（App が起動時に作り、閉じている間も生きている）の読み方: 起動時は job を 1 回だけ読む・履歴は窓を初めて開いたときに読む
+// （開き直しでは読み直さない = 済んだ移行の後に読み直す）・600ms の読み直しは進行中か操作の待ちの間だけ張る（待機中はタイマーも無い）・
+// 進み具合が変わっても張り直さない・済んだら外す・履歴を読めなかったら次に開いたときに読み直す。App の中の部品は前の節で開いた後なので、
+// 部品を単独で mount して起動の時から数える（invoke の記録は App の中の部品と共有 = 節の頭で、そちらが読まないことを先に確かめる）
+{
+  const { default: MigrationModal } = await import("./MigrationModal.svelte");
+  const realSet = globalThis.setInterval;
+  const realClear = globalThis.clearInterval;
+  const live = new Set(); // 張られている 600ms のタイマー
+  let made = 0;
+  globalThis.setInterval = (f, ms, ...a) => {
+    const id = realSet(f, ms, ...a);
+    if (ms === 600) {
+      live.add(id);
+      made++;
+    }
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    live.delete(id);
+    return realClear(id);
+  };
+  const count = (name, from) => calls.slice(from).filter((c) => c.name === name).length;
+  const host = document.createElement("div");
+  document.body.append(host);
+  let v;
+  try {
+    // 前提: App の中の部品は静か（窓は閉じている・待機中にも、窓の開け閉めでも job と履歴を読まない）。崩れると以下の数に混ざる
+    migJob = null;
+    assert.equal(S.app.modal, null, "前提が崩れた: 窓が開いたまま節に入った");
+    let base = calls.length;
+    S.app.modal = "migration";
+    await settle();
+    S.app.modal = null;
+    await settle();
+    await sleep(1300);
+    assert.deepEqual(
+      [count("migration_status", base), count("migration_history", base)],
+      [0, 0],
+      "前提が崩れた: App の中の移行の部品が、待機中か窓の開け閉めで job か履歴を読んだ（前の節で窓を開いていない・job が進行中のまま・開き直しで読み直す、のどれか）= この節は単独の部品の呼び出しだけを数える前提",
+    );
+
+    // 待機中（job なし）に起動
+    base = calls.length;
+    v = mount(MigrationModal, { target: host });
+    await settle();
+    assert.equal(count("migration_status", base), 1, "起動時に job を 1 回だけ読まない");
+    assert.equal(count("migration_history", base), 0, "窓を開く前に履歴を読んだ");
+    assert.equal(live.size, 0, "待機中に読み直しのタイマーを張った");
+    await sleep(1300);
+    assert.equal(count("migration_status", base), 1, "待機中に job を読み直した");
+    const reopen = async () => {
+      S.app.modal = null;
+      await settle();
+      S.app.modal = "migration";
+      await settle();
+      await sleep(10);
+    };
+    // 初めて開く = 読む（1 回目は失敗させる）→ 開き直す = 読み直す → 読めた後の開き直しでは読まない
+    migHistoryFail = 1;
+    S.app.modal = "migration";
+    await settle();
+    await sleep(10);
+    assert.equal(count("migration_history", base), 1, "窓を初めて開いたときに履歴を 1 回だけ読まない");
+    assert.match(host.textContent, /履歴を読めない/, "履歴を読めなかった理由を出さない");
+    await reopen();
+    assert.equal(count("migration_history", base), 2, "読めなかった履歴を、開き直したときに読み直さない");
+    await reopen();
+    assert.equal(count("migration_history", base), 2, "読めた後も開き直すたびに履歴を読んだ");
+    S.app.modal = null;
+    await settle();
+    assert.deepEqual([count("migration_status", base), live.size], [1, 0], "窓の開け閉めで job を読み直した / タイマーを張った");
+
+    // 操作の待ち（事前確認の応答待ち = job はまだ無い）の間も読み直す・応答が来たら外す
+    S.app.modal = "migration";
+    await settle();
+    globalThis.__dialogPick = "/tmp/paperpile.json";
+    [...host.querySelectorAll("button")].find((b) => b.textContent.trim() === "書誌ファイルを選択…").click();
+    await settle();
+    let go;
+    migPreviewGate = new Promise((r) => (go = r));
+    const pickBase = calls.length;
+    [...host.querySelectorAll("button")].find((b) => b.textContent.trim() === "事前確認").click();
+    await settle();
+    assert.ok(await waitFor(() => live.size === 1, 1000), "事前確認の応答を待つ間に読み直しのタイマーを張らない");
+    assert.ok(await waitFor(() => count("migration_status", pickBase) >= 2, 2000), "事前確認の応答を待つ間に job を読み直さない");
+    go();
+    migPreviewGate = null;
+    assert.ok(await waitFor(() => live.size === 0, 2000), "事前確認の応答の後も読み直しのタイマーが残った");
+    delete globalThis.__dialogPick;
+    S.app.modal = null;
+    await settle();
+    unmount(v);
+    v = null;
+    await settle();
+
+    // 進行中の job がある所へ起動（WebView の読み直し）= 窓を開かなくても読み直す・進み具合で張り直さない・済んだら外す
+    migJob = { id: "J2", phase: "running", progress: { phase: "copy", completed: 1, total: 10, bytes: 0 }, config: null, plan: null, report: null, error: null };
+    base = calls.length;
+    made = 0;
+    v = mount(MigrationModal, { target: host });
+    await settle();
+    assert.ok(await waitFor(() => live.size === 1, 1000), "進行中の job があるのに読み直しのタイマーを張らない");
+    assert.ok(await waitFor(() => count("migration_status", base) >= 3, 2000), "進行中の job を読み直さない");
+    migJob = { ...migJob, progress: { ...migJob.progress, completed: 5 } };
+    await sleep(700);
+    migJob = { ...migJob, progress: { ...migJob.progress, completed: 8 } };
+    await sleep(700);
+    assert.equal(made, 1, "進み具合が変わるたびに読み直しのタイマーを張り直した");
+    assert.equal(count("migration_history", base), 0, "窓を開かない間に履歴を読んだ（済む前）");
+    migJob = { ...migJob, phase: "done", progress: null };
+    assert.ok(await waitFor(() => live.size === 0, 2000), "済んだのに読み直しのタイマーが残った");
+    await settle();
+    const after = count("migration_status", base);
+    await sleep(1300);
+    assert.equal(count("migration_status", base), after, "済んだ後も job を読み直した");
+    assert.equal(count("migration_history", base), 1, "済んだ移行の後に履歴を読み直さない");
+  } finally {
+    if (v) unmount(v);
+    host.remove();
+    delete globalThis.__dialogPick;
+    migHistoryFail = 0;
+    migPreviewGate = null;
+    globalThis.setInterval = realSet;
+    globalThis.clearInterval = realClear;
+    S.app.modal = null;
+    await settle();
+  }
   tests++;
 }
 
@@ -3504,6 +3659,351 @@ tests++;
   const others = { overlay: zOf(css, ".overlay"), lmenu: zOf(css, ".lmenu"), dropzone: zOf(css, ".dropzone"), lightbox: zOf(lb, ".wk-lb"), cite: zOf(ci, ".wk-cite-back") };
   for (const [k, z] of Object.entries(others)) assert.ok(Number.isFinite(z) && toastZ > z, `toast（z ${toastZ}）が ${k}（z ${z}）の下`);
   assert.match(/\.toast \{([^}]*)\}/.exec(css)?.[1] ?? "", /pointer-events: none;/, "toast が下の押下を奪う");
+  tests++;
+}
+
+// ---- タブの切替・ドラッグ・窓に戻ったとき・参照エディタのプレビュー（ここから下は前面を一覧のタブ 1 枚に揃えてから） ----
+const M = await import("./mode.svelte.ts");
+/** 覆いを外し、タブを前面の一覧のタブ 1 枚にする（中身のあるタブは最後の 1 枚の × で一覧へ戻す） */
+const oneListTab = async () => {
+  S.app.modal = null;
+  S.app.editorOpen = false;
+  S.app.importJob = null;
+  await settle();
+  for (const t of [...S.app.tabs]) if (t.id !== S.app.tab) await S.closeTab(t.id);
+  if (S.frontKind() !== "list") await S.closeTab(S.app.tab);
+  await settle();
+  assert.deepEqual([S.app.tabs.length, S.frontKind()], [1, "list"], "前面を一覧のタブ 1 枚にできない");
+};
+
+// ドラッグ: 最初の move で幽霊（app.drag）を作り、2 回目からは同じ物の x / y / over を書く（差し替えない = 行と左バーの class の式を毎回走らせない）・離すと null
+{
+  await oneListTab();
+  const drop = document.createElement("div");
+  drop.setAttribute("data-drop", "col:5");
+  document.body.append(drop);
+  const fromPoint = document.elementFromPoint;
+  document.elementFromPoint = (x) => (x >= 300 ? drop : null);
+  const pm = (x, y, buttons = 1) => window.dispatchEvent(new PointerEvent("pointermove", { clientX: x, clientY: y, buttons, bubbles: true }));
+  rows()[0].dispatchEvent(new PointerEvent("pointerdown", { button: 0, buttons: 1, isPrimary: true, clientX: 10, clientY: 10, bubbles: true }));
+  pm(12, 11);
+  assert.equal(S.app.drag, null, "6px 動く前に幽霊が出た");
+  pm(40, 20);
+  const d = S.app.drag;
+  assert.ok(d, "6px 動いても幽霊が出ない");
+  assert.deepEqual([d.kind, d.x, d.y, d.over], ["rows", 40, 20, null]);
+  pm(60, 30);
+  assert.equal(S.app.drag, d, "2 回目の move で幽霊を差し替えた");
+  assert.deepEqual([S.app.drag.x, S.app.drag.y, S.app.drag.over], [60, 30, null], "2 回目の move で x / y が進まない");
+  pm(320, 40);
+  assert.equal(S.app.drag, d, "落とし先の上の move で幽霊を差し替えた");
+  assert.deepEqual([S.app.drag.x, S.app.drag.y, S.app.drag.over], [320, 40, "col:5"], "落とし先の上で over が変わらない");
+  pm(100, 50);
+  assert.equal(S.app.drag, d);
+  assert.equal(S.app.drag.over, null, "落とし先を出ても over が残る");
+  window.dispatchEvent(new PointerEvent("pointerup", { clientX: 100, clientY: 50, bubbles: true }));
+  assert.equal(S.app.drag, null, "離しても幽霊が残る");
+  S.consumeDragClick(); // 直後の click の抑止を解く（次の節の行のクリックに効かせない）
+  document.elementFromPoint = fromPoint;
+  drop.remove();
+  tests++;
+}
+
+// タブの切替: 行き先が一覧でない（PDF・Note・本棚・本）= 見えない一覧と詳細を取り直さない・一覧のタブへ戻ると取り直す・
+// 最後の 1 枚でビューアを閉じると 1 回・消えたフォルダのタブを NOTE から戻すと詳細も・本棚を履歴から外すと一覧と詳細を。
+// 眠っているタブの一覧は $state の外の表（タブ id → 素の配列）: 戻すときは複製せずにそのまま app.items へ・前面と閉じたタブの物は持たない・2 つのタブで共有しない
+const { STATE_SYMBOL } = await import(new URL("../../node_modules/svelte/src/internal/client/constants.js", import.meta.url).href);
+/** app.items の中の素の配列（$state の proxy の中身） */
+const rawItems = () => S.app.items[STATE_SYMBOL];
+const nList = () => calls.filter((c) => c.name === "list_items").length;
+const nGet = () => calls.filter((c) => c.name === "get_item").length;
+/** 眠っているタブの一覧の表: 今あるタブの物だけ・前面の物は無い・素の配列・同じ配列を 2 か所に持たない */
+const sleepOk = (label) => {
+  assert.equal(typeof S.sleepingLists, "function", "眠っているタブの一覧の表を読めない");
+  const m = S.sleepingLists();
+  const ids = new Set(S.app.tabs.map((t) => t.id));
+  for (const [id, a] of m) {
+    assert.ok(ids.has(id), `${label}: 閉じたタブ（${id}）の一覧が残る`);
+    assert.notEqual(id, S.app.tab, `${label}: 前面のタブの一覧が表に残る`);
+    assert.ok(Array.isArray(a) && !(STATE_SYMBOL in a), `${label}: 表に $state の proxy が入っている`);
+  }
+  const arrs = [...m.values(), rawItems()];
+  assert.equal(new Set(arrs).size, arrs.length, `${label}: 2 つのタブで一覧の配列を共有している`);
+  for (const t of S.app.tabs) assert.ok(!("items" in t), `${label}: タブ（${t.id}）が一覧を持っている`);
+};
+{
+  await oneListTab();
+  assert.ok(Array.isArray(rawItems()), "app.items の中の配列を読めない（svelte の内部の印が変わった？）");
+  const list = S.app.tab;
+  await S.select("K1");
+  assert.ok(await waitFor(() => S.app.selected === "K1" && S.app.detail?.key === "K1"), "K1 を選べない");
+  sleepOk("一覧 1 枚");
+  const quiet = async (label, f) => {
+    const l0 = nList();
+    const g0 = nGet();
+    await f();
+    await settle();
+    assert.deepEqual([nList() - l0, nGet() - g0], [0, 0], `${label}: 見えない一覧 / 詳細を取り直した（list_items, get_item の回数）`);
+    sleepOk(label);
+  };
+  const refetch = async (label, f, want = [1, 1]) => {
+    const l0 = nList();
+    const g0 = nGet();
+    await f();
+    await settle();
+    assert.deepEqual([nList() - l0, nGet() - g0], want, `${label}: 一覧 / 詳細を取り直さない（list_items, get_item の回数）`);
+    sleepOk(label);
+  };
+  await quiet("PDF のタブを開く", () => S.openViewer("K2", 1, "T"));
+  const pdf = S.app.tab;
+  assert.equal(S.frontKind(), "viewer");
+  await refetch("一覧のタブへ戻る", () => S.activateTab(list));
+  await quiet("PDF のタブへ戻る", () => S.activateTab(pdf));
+  await quiet("Note のタブを開く", () => S.openTab({ kind: "all" }, { path: null, root: wikiRoot, scrollTop: 0, editing: false }));
+  const note = S.app.tab;
+  assert.equal(S.frontKind(), "wiki");
+  await quiet("本棚のタブを開く", () => S.openTab({ kind: "all" }, null, S.shelfHome("/books")));
+  const shelf = S.app.tab;
+  assert.equal(S.frontKind(), "shelf");
+  await quiet("本のタブを開く", () => S.openShelfBookTab({ root: "/books", id: "b1", path: "/books/b1.pdf", title: "本 1", size: 1, mtime: 0 }));
+  assert.equal(S.frontKind(), "book");
+  for (const [label, id] of [["PDF", pdf], ["Note", note], ["本棚", shelf]]) await quiet(`${label}のタブへ切り替える`, () => S.activateTab(id));
+  await refetch("一覧のタブへ戻る（2 度目）", () => S.activateTab(list));
+  assert.equal(S.app.selected, "K1");
+  // 最後の 1 枚でビューアを閉じる = 下の一覧が見えるようになる = 一覧と詳細（PDF の文献）を 1 回ずつ
+  await S.activateTab(pdf);
+  for (const t of [...S.app.tabs]) if (t.id !== pdf) await S.closeTab(t.id);
+  await settle();
+  sleepOk("ほかのタブを閉じる");
+  assert.equal(S.app.tabs.length, 1);
+  await refetch("最後の 1 枚でビューアを閉じる", () => S.closeTab(pdf));
+  assert.deepEqual([S.frontKind(), S.app.selected], ["list", "K2"]);
+  // 中身の無い最後の 1 枚の × は今までどおり何もしない
+  await quiet("中身の無い最後の 1 枚を閉じる", () => S.closeTab(S.app.tab));
+  tests++;
+}
+
+// 消えたフォルダのタブを NOTE から LIBRARY へ戻す = 「すべて」へ落ちて、一覧と詳細を取り直す
+{
+  await oneListTab();
+  S.app.collections = [{ id: 901, key: "F901", name: "消えるフォルダ", parentId: null, nItems: 0 }];
+  await S.setView({ kind: "collection", id: 901, name: "消えるフォルダ" });
+  await settle();
+  await S.select("K1");
+  assert.ok(await waitFor(() => S.app.selected === "K1" && S.app.detail?.key === "K1"), "K1 を選べない");
+  await M.switchMode("wiki");
+  await settle();
+  assert.equal(S.frontKind(), "wiki");
+  S.app.collections = []; // Note の間にフォルダが消えた
+  const l0 = nList();
+  const g0 = nGet();
+  await M.switchMode("library");
+  await settle();
+  assert.deepEqual([S.frontKind(), S.app.view.kind], ["list", "all"], "消えたフォルダのタブが「すべて」へ落ちない");
+  assert.deepEqual([nList() - l0, nGet() - g0], [1, 1], "消えたフォルダのタブを NOTE から戻しても一覧 / 詳細を取り直さない（list_items, get_item の回数）");
+  sleepOk("NOTE から戻す");
+  tests++;
+}
+
+// 本棚を履歴から外す（読み直しで消えた）= 前面の本棚のタブは文献の「すべて」へ・一覧と詳細を取り直す・眠っているタブの一覧は捨てる
+{
+  await oneListTab();
+  await S.openTab(); // 眠る一覧のタブ（本棚のタブの後ろで「すべて」へ戻る）
+  await S.openTab({ kind: "all" }, null, S.shelfHome("/books"));
+  await settle();
+  const away = S.app.tabs.find((t) => t.id !== S.app.tab && !t.shelf);
+  const sleeper = S.app.tabs.find((t) => t.id !== S.app.tab && t.id !== away.id);
+  // 眠っているタブの一つを本棚のタブにする（前面でない本棚のタブ = 一覧を捨てて「すべて」へ）
+  sleeper.shelf = S.shelfHome("/books");
+  assert.ok(S.sleepingLists().has(sleeper.id), "眠っているタブの一覧が表に無い（前提）");
+  S.app.selected = "K3"; // 本棚のタブの下の詳細（読み直しを数える）
+  S.app.checked.add("K3");
+  shelvesNow = [];
+  const l0 = nList();
+  const g0 = nGet();
+  await SH.loadShelves();
+  await settle();
+  shelvesNow = null;
+  assert.equal(S.frontKind(), "list", "履歴から外した本棚のタブが一覧に戻らない");
+  assert.deepEqual([nList() - l0, nGet() - g0], [1, 1], "本棚を外した後に一覧 / 詳細を取り直さない（list_items, get_item の回数）");
+  assert.ok(!sleeper.shelf && !S.sleepingLists().has(sleeper.id), "前面でない本棚のタブの一覧を捨てない");
+  sleepOk("本棚を外す");
+  tests++;
+}
+
+// 眠っている一覧を戻す = 応答の前に前の行が出る（表の配列をそのまま = 複製しない）・追い越された応答は捨てる（別のタブの行が混ざらない）
+{
+  await oneListTab();
+  const a = S.app.tab;
+  listRows = (q) => (q.filter.search === "only2" ? items.filter((i) => i.key === "K2") : items);
+  await S.openTab();
+  await S.doSearch("only2");
+  await settle();
+  const b = S.app.tab;
+  assert.deepEqual(rows().map((r) => r.dataset.drop), ["row:K2"], "検索の一覧が出ない（前提）");
+  const rA = S.sleepingLists().get(a);
+  assert.equal(rA?.length, 3, "眠っている一覧のタブの行が表に無い（前提）");
+  let open;
+  holdList = new Promise((r) => (open = r));
+  const toA = S.activateTab(a);
+  await settle();
+  assert.equal(rawItems(), rA, "戻した一覧を複製した（表の配列をそのまま app.items へ渡さない）");
+  assert.deepEqual(rows().map((r) => r.dataset.drop), ["row:K1", "row:K2", "row:K3"], "応答の前に前の行が出ない");
+  assert.ok(!S.sleepingLists().has(a), "前面に戻したタブの一覧が表に残る");
+  sleepOk("応答待ちで戻す");
+  const toB = S.activateTab(b); // a の応答を待つ間に b へ
+  await settle();
+  assert.deepEqual(rows().map((r) => r.dataset.drop), ["row:K2"], "応答の前に b の前の行が出ない");
+  open();
+  holdList = null;
+  await Promise.all([toA, toB]);
+  await settle();
+  assert.deepEqual(rows().map((r) => r.dataset.drop), ["row:K2"], "追い越された a の応答で b の一覧を上書きした（別のタブの行が混ざった）");
+  sleepOk("応答の後");
+  listRows = null;
+  await S.doSearch("");
+  await settle();
+  tests++;
+}
+
+// タブを除く所: 眠っているタブの一覧も表から消す（閉じる・畳む・ビューが変わる・起動時の戻し・開けなかったタブ）
+{
+  await oneListTab();
+  const a = S.app.tab;
+  await S.openTab();
+  await S.openTab();
+  const c = S.app.tab;
+  const b = S.app.tabs.find((t) => t.id !== a && t.id !== c).id;
+  assert.ok(S.sleepingLists().has(a) && S.sleepingLists().has(b), "眠っているタブの一覧が表に無い（前提）");
+  await S.closeTab(b); // 前面でないタブを閉じる
+  sleepOk("前面でないタブを閉じる");
+  // ビューが変わった（フォルダが消えた）眠っているタブ = 旧ビューの一覧を捨てる
+  S.app.collections = [{ id: 902, key: "F902", name: "畳むフォルダ", parentId: null, nItems: 0 }];
+  await S.activateTab(a);
+  await S.setView({ kind: "collection", id: 902, name: "畳むフォルダ" });
+  await S.activateTab(c);
+  assert.ok(S.sleepingLists().has(a));
+  await S.patchViews((v) => (v.kind === "collection" && v.id === 902 ? null : v));
+  assert.ok(!S.sleepingLists().has(a), "ビューが変わった眠っているタブの旧ビューの一覧を捨てない");
+  await S.activateTab(a); // c が眠る
+  await S.closeTab(a); // 前面を閉じる = c へ
+  sleepOk("前面を閉じる");
+  // 起動時の戻し（タブを差し替える）= 前のタブの一覧を持たない
+  await S.openTab();
+  assert.ok(S.sleepingLists().size > 0, "眠っているタブの一覧が表に無い（前提）");
+  prefs.ui_tabs = S.tabsPref();
+  await S.restoreTabs();
+  await settle();
+  sleepOk("起動時の戻し");
+  // 開けなかった PDF のタブ（Note の保存ができない等 = 切り替えられない）は残さない・その一覧も持たない
+  await oneListTab();
+  const n = S.app.tabs.length;
+  S.setLeaveGuard(() => Promise.resolve(false));
+  await S.openViewer("K3", 2, "X");
+  S.setLeaveGuard(() => ED.leave());
+  await settle();
+  assert.equal(S.app.tabs.length, n, "切り替えられなかった PDF のタブが残った");
+  assert.equal(S.frontKind(), "list");
+  sleepOk("開けなかった PDF のタブ");
+  tests++;
+}
+
+// 参照エディタのプレビュー: 遅いスタイルの応答が後から届いても、後から選んだスタイルのプレビューを上書きしない（偽の citeproc = 整形の結果はスタイルの XML）
+{
+  await oneListTab();
+  const prevCSL = globalThis.CSL;
+  globalThis.CSL = {
+    Engine: class {
+      constructor(_sys, xml) {
+        this.xml = xml;
+      }
+      updateItems() {}
+      makeBibliography() {
+        return [{ entry_ids: [["ITEM"]] }, [`<div>${this.xml}</div>`]];
+      }
+    },
+  };
+  editorTypes = [{ id: "article-journal", label: "論文", desc: "", fields: [{ key: "title", label: "題名", kind: "text", core: true }] }];
+  const installed0 = S.app.cite.installed;
+  const style0 = S.app.cite.style;
+  S.app.cite.installed = [
+    { id: "pv-fast", title: "Fast" },
+    { id: "pv-slow", title: "Slow" },
+  ];
+  S.app.cite.style = "pv-fast";
+  S.openEditorFor("K1", { type: "article-journal", title: "題名 K1" });
+  const body = () => $(".modal.editor .pv-body")?.textContent;
+  assert.ok(await waitFor(() => body() === "XML:pv-fast"), `プレビューが出ない: ${body()}`);
+  let release;
+  styleGate["pv-slow"] = new Promise((r) => (release = r));
+  const sel = $(".modal.editor .pv-head select");
+  sel.value = "pv-slow";
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  sel.value = "pv-fast";
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  assert.ok(await waitFor(() => body() === "XML:pv-fast"));
+  release();
+  await sleep(30);
+  await settle();
+  assert.equal(body(), "XML:pv-fast", "遅いスタイルの応答が後から選んだスタイルのプレビューを上書きした");
+  // 遅れて失敗した古い頼みも、後から選んだスタイルのプレビューを消さない
+  styleGate["pv-bad"] = new Promise((r) => (release = r));
+  S.app.cite.installed = [...S.app.cite.installed, { id: "pv-bad", title: "Bad" }];
+  await settle();
+  sel.value = "pv-bad";
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  sel.value = "pv-fast";
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  release();
+  await sleep(30);
+  await settle();
+  assert.equal(body(), "XML:pv-fast", "遅れて失敗した古いスタイルの頼みが、後から選んだスタイルのプレビューを消した");
+  S.closeEditor();
+  await settle();
+  S.app.cite.installed = installed0;
+  S.app.cite.style = style0;
+  editorTypes = null;
+  if (prevCSL === undefined) delete globalThis.CSL;
+  else globalThis.CSL = prevCSL;
+  tests++;
+}
+
+// Note の木の名前順（WikiSidebar の byName = 数字は数の順・大小と全角半角は同じ = 入れた順のまま）。引数を変えると並びが変わる
+{
+  const { byName } = await import("./wiki/WikiSidebar.svelte");
+  assert.equal(typeof byName, "function", "WikiSidebar の名前順を読めない");
+  const names = ["note 10.md", "note 2.md", "Note 1.md", "ｎｏｔｅ 3.md", "b.md", "B.md", "a10", "a9", "A1", "2026-12-06.md", "2026-1-07.md", "Zeta.md", "alpha.md", "ＡＢＣ.md", "abc.md"];
+  assert.deepEqual(
+    [...names].sort(byName),
+    ["2026-1-07.md", "2026-12-06.md", "A1", "a9", "a10", "ＡＢＣ.md", "abc.md", "alpha.md", "b.md", "B.md", "Note 1.md", "note 2.md", "ｎｏｔｅ 3.md", "note 10.md", "Zeta.md"],
+    "Note の木の名前順が変わった"
+  );
+  tests++;
+}
+
+// 窓に戻ったら（window の focus・document が見えた）2 秒を待たずに data_version を 1 回・App を外したら受け口も外す
+{
+  await oneListTab();
+  const nVer = () => calls.filter((c) => c.name === "data_version").length;
+  await sleep(20); // 2 秒ごとの読みが走っていれば終わらせる
+  let v0 = nVer();
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(nVer() - v0, 1, "窓の focus ですぐ data_version を読まない");
+  await sleep(20);
+  v0 = nVer();
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(nVer() - v0, 1, "窓が見えたときにすぐ data_version を読まない");
+  await sleep(20);
+  unmount(appView);
+  await settle();
+  v0 = nVer();
+  window.dispatchEvent(new Event("focus"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await sleep(20);
+  assert.equal(nVer() - v0, 0, "App を外した後も窓の focus / visibilitychange で data_version を読む");
   tests++;
 }
 

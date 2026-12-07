@@ -2,7 +2,7 @@
    使い方: 部品を import する**前に** `const H = setupHarness()` を呼ぶ（registerHooks は呼んだ後の import にだけ効く = 部品は await import で読む）。
    中身:
    - loader（node:module の registerHooks・同期）: .svelte / .svelte.ts を svelte/compiler で client 向けに compile・svelte は browser 条件で解く・
-     拡張子なしの相対 import に .ts を補う・素の .ts は TypeScript で変換（node の型の削除だけでは読めない構文 = parameter property・enum 等が来ても読めるように）
+     拡張子なしの相対 import に .ts を補う・素の .ts は TypeScript で変換（node の型の削除だけでは読めない構文 = parameter property・enum 等が来ても読めるように）・.css は空の module
    - Tauri の偽物（data: URL の module）: invoke は globalThis.__invoke（= H.calls に記録・応答は H.handlers[command]）・
      listen は globalThis.__listeners に登録（H.emit(name, payload) で流す）・plugin-dialog の open は globalThis.__dialogOpen（無ければ null）
    - jsdom の global 化（window / document と大文字の型を全部・CodeMirror の測定の矩形は 0・scrollIntoView は no-op）
@@ -69,6 +69,8 @@ export function installLoader(fakes = DEFAULT_FAKES) {
           : compileModule(stripTypeScriptTypes(src), { filename: file, generate: "client" });
         return { format: "module", source: js.code, shortCircuit: true };
       }
+      // CSS の import（PdfViewer / ShelfViewer の層の CSS ほか）は空の module（jsdom は配置しない = 読まなくてよい）
+      if (url.startsWith("file:") && new URL(url).pathname.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
       if (url.endsWith(".ts") && url.startsWith(APP) && !url.includes("/node_modules/")) {
         const out = ts.transpileModule(readFileSync(fileURLToPath(url), "utf8"), {
           compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, verbatimModuleSyntax: false },

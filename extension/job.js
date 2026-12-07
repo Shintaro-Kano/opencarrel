@@ -7,9 +7,12 @@
    ②識別子なし・PDF タブ（or citation_pdf_url あり）: PDF のバイト列を取って /capture/pdf へ。connectd が本文から
      DOI/PMID を抽出 → 書誌確定 → 既存 item に添付 or 新規登録（識別子が無ければ要確認 stub）。識別子も PDF も無ければ
      /capture/save にページの書誌メタ（evidence = 照合の証拠だけ）を添える（結べなければ題名のみ + 要確認。捏造しない）
-   ③層 2（実験的・全サイト許可が要る）: DOI ページを背景タブで開いて取得（viaDoiTab）。
+   ③層 2（実験的・全サイト許可が要る）: DOI ページを背景タブで開いて取得（viaDoiTab）。Elsevier の論文で届かなければ、
+     着いた URL の論文番号で ScienceDirect の論文ページを開き直して 1 回だけ取る（viaDoiPage）
    識別子のある経路では、宣言された PDF の URL が HTML（中継ページ）を返したら、その URL を背景タブで開いてサイト自身の処理
-   （PMC の proof-of-work・ScienceDirect の pdfft → 署名付き URL 等）を走らせてから取り直す（fetchPdfViaNavigation）
+   （PMC の proof-of-work・ScienceDirect の pdfft → 署名付き URL 等）を走らせてから取り直す（fetchPdfViaNavigation）。
+   ページ内 / タブ内の fetch が応答を見ずに失敗した（CORS ヘッダの無い別オリジンの署名付き URL への転送）・確認ページの印が出たときも
+   同じく開き直す（navRetryable。1 つの段につき 1 回）
    ④大学プロキシの前置き（実験的）: 層 2 の DOI ページを前置き経由で開く・ホスト名で分岐する規則は EZproxy のホスト名方式を戻して見る
    ⑤確認の窓（全サイト許可が要る）: 分類が challenge / stuck / login で終わった保存について、利用者が popup のボタンを押したときだけ、
      止まった段の URL を窓で開く。確認やログインは利用者がその窓で済ませる（拡張は窓のページを操作しない）。PDF が窓に届くか、
@@ -25,31 +28,42 @@
 "use strict";
 
 const { BASE, JOB_KEY, JOB_LIMIT_MS, RETRY_CLASSES, withTimeout } = OpenRefShared;
-const DOI_TAB_TIMEOUT_MS = 20000;
+/* DOI ページの背景タブの着地の連鎖（doi.org → 転送 → 着地ページ）全体の上限。遅い出版社（1 接続あたり十数 KB/s で配るサイト）は、
+   着いてから DOMContentLoaded まで数十秒かかる = 読込の完了は待たずに読む（EARLY_READ_MS） */
+const DOI_TAB_TIMEOUT_MS = 40000;
+/* 着地ページが最後の読込の始まりから EARLY_READ_MS たっても完了しないときは、その時点の DOM（読込中の文書に injectImmediately で
+   入れる）で解析を試み、以後は完了か期限まで EARLY_EVERY_MS ごとに試す。先へ進むのは通常の解析と同じ受け入れの条件
+   （landingVerdict = accept）を満たしたときだけ。満たさなければ何も結論せず、読込の完了を待ち続ける */
+const EARLY_READ_MS = 4000;
+const EARLY_EVERY_MS = 2000;
+const NAV_TAB_TIMEOUT_MS = 20000; // 宣言された PDF の URL を開いた背景タブ（fetchPdfViaNavigation）の全体の上限
 const STEP_TIMEOUT_MS = 10000; // executeScript / sendMessage 1 回あたり
 const NAV_QUIET_MS = 10000; // PDF タブが HTML のまま次へ移らなければ「中継ではない（ログイン・購入頁）」とみなす
 const RELAY_WAIT_MS = 8000; // 識別子の無い着地ページ（ブラウザ確認・JS の転送）が次へ移るのを待つ上限
+/* PDF の取得（ページ内 / タブ内 fetch・拡張 fetch）は全体の時間ではなく「進まない時間」で切る: バイトが届かない時間（応答ヘッダを
+   待つ間を含む）が FETCH_STALL_MS 続いたら止める。全体の上限は別に FETCH_MAX_MS。止めるのは AbortController（fetch を実際に止める =
+   タブ内 fetch が走ったまま拡張 fetch に移らない）。時間切れは印 timeout で次の経路へ進む。進み具合は記録の行に出す（PROGRESS_WRITE_MS に 1 回まで） */
+const FETCH_STALL_MS = 30000;
+const FETCH_MAX_MS = 600000;
+const PROGRESS_WRITE_MS = 1000;
 /* 延命: service worker は 30 秒の無活動で止まる（connectd の応答を待つ間も）。拡張 API の呼び出しは無活動のタイマーを戻す
    （Chrome 110 以降）ので、工程が走っている間だけ 20 秒ごとに 1 回呼ぶ。止まる条件の 1 つ「fetch の応答が 30 秒届かない」も、
    この延命があれば 45 秒・75 秒の応答を待てた（Chrome for Testing 156 での実測）
-   JOB_LIMIT（OpenRefShared.JOB_LIMIT_MS = 15 分）の根拠: 拡張の側の上限を最も長い経路で足すと、論文ページの PDF
-   （ページ内 fetch 60 秒 + 拡張 fetch 60 秒 + PDF タブ = DOI_TAB_TIMEOUT 20 秒 + 最後の取り直しの「タブ内 60 秒 + 拡張 60 秒」
-   = 約 260 秒）+ 添付（API_TIMEOUT 120 秒）+ PMC 本文経由（着地の読込 20 秒 + 1 段の注入・解析・中継判定 各 10 秒 +
-   取り直し 120 秒 + PDF タブ 140 秒 = 約 310 秒）+ /capture/fetch-oa（300 秒）+ DOI ページ経由（約 310 秒）= 約 1300 秒。
-   すべてが上限まで待つことは無いとみなして 15 分にした（超えたら中断と記録する。利用者は popup の「中断」でいつでも止められる） */
+   JOB_LIMIT（OpenRefShared.JOB_LIMIT_MS = 15 分）の根拠: PDF の取得は進んでいる限り FETCH_MAX_MS（10 分）まで続くので、拡張の側の上限の
+   足し算では決まらない。取得が進まない場合の最も長い経路を足すと、論文ページの PDF（ページ内 fetch 30 秒 + 拡張 fetch 30 秒 +
+   PDF タブ = NAV_TAB_TIMEOUT 20 秒 + 最後の取り直しの「タブ内 30 秒 + 拡張 30 秒」= 約 140 秒）+ 添付（API_TIMEOUT 120 秒）+
+   PMC 本文経由（着地の連鎖 40 秒 + 1 段の注入・解析・中継判定 各 10 秒 + 取り直し 60 秒 + PDF タブ 80 秒 = 約 210 秒）+
+   /capture/fetch-oa（300 秒）+ DOI ページ経由（約 210 秒）= 約 980 秒（Elsevier の論文は ScienceDirect への開き直しの約 210 秒が足されうる）。
+   すべてが上限まで待つことは無いとみなして 15 分にした（超えたら中断と記録する = 進んでいる遅い取得もここで止まる。利用者は popup の
+   「中断」でいつでも止められる） */
 const KEEPALIVE_MS = 20000;
-/* 上限の無かった待ちの時間制限。ページ内 fetch・拡張 fetch は背景タブの取り直し（fetchPdfViaTabThenBg）と同じ 60 秒。
-   connectd への要求はパスごと（実測で 75 秒の応答を待てた = それより十分長く）: 既定 120 秒（/capture/save・/capture/pdf は
+/* 上限の無かった待ちの時間制限。connectd への要求はパスごと（実測で 75 秒の応答を待てた = それより十分長く）: 既定 120 秒（/capture/save・/capture/pdf は
    書誌の確定で PubMed / Crossref へ 30 秒上限の要求を数回・/capture/attachment は手元の処理だけ）。/capture/fetch-oa は
    connectd の連鎖（PMC・Unpaywall・Crossref・doi.org の 4 段。要求 1 回の上限は 60 秒だが、転送の追従・候補の数で回数が決まらない =
    最悪値は 15 分を超える）なので、4 段が上限の要求を 1 回ずつ待つ 240 秒に 60 秒を足して 300 秒。時間切れは失敗として記録の行と
    分類（timeout）に出す。connectd 側では処理が続くことがある（後から書誌が登録される・PDF が付くことがある）ので、文でそう言う。
    connectd が時間切れになったら、その工程は先の経路へ進まない（応えない connectd に次の要求を重ねない・後から付く PDF と合わせて
-   2 本付かないように）。出版社への fetch の時間切れは次の経路へ進む。
-   最初の取得（論文ページの PDF のページ内 fetch と拡張 fetch）だけは 180 秒: 大きな PDF（数十 MB）を遅い回線で取る時間を残す
-   （固まったら popup の「中断」で止められる） */
-const FETCH_TIMEOUT_MS = 60000;
-const FIRST_FETCH_TIMEOUT_MS = 180000;
+   2 本付かないように）。出版社への fetch の時間切れ（FETCH_STALL_MS・FETCH_MAX_MS）は次の経路へ進む */
 const API_TIMEOUT_DEFAULT_MS = 120000;
 const API_TIMEOUT_MS = { "/capture/fetch-oa": 300000 };
 const JOB_ALARM = "openref-job-limit"; // 工程の上限の alarm（service worker が止まっていても起こして記録を中断に直す）
@@ -188,6 +202,7 @@ function makeJob(input, allSites) {
     savedDoi: null, // /capture/save が確定した DOI（応答に doi キーがあればそれ。無い旧 connectd だけページ抽出の DOI）。層 2 が使う
     failClass: null, // この保存の失敗の分類（classLine が記録する。popup の「プロキシ経由で開く」・確認の窓のボタンを出すかに使う）
     retryStage: null, // 分類が止まった段（pdf | pmc | doi・classLine が決める）。確認の窓で開く先とやり直す段
+    doiWindowUrl: null, // DOI ページの段の確認の窓で開く先が DOI ページでないとき（Elsevier の ScienceDirect の開き直しで止まった = viaDoiPage）
     itemKey: null, // 保存した item の key（確認の窓のやり直しは、この item に添付する）
     pdfPosted: false, // PDF タブの道で PDF を /capture/pdf へ送った（書誌の前に落ちたときの結果の印 = errorResult）
     retry: null, // 確認の窓の工程だけ: 前の保存の記録が持つやり直しの材料（startRetry）
@@ -210,6 +225,11 @@ function stopJob(job) {
   job.cancelled = true;
   if (job.stop) job.stop();
   if (job.wake) job.wake(); // 確認の窓を待っている工程は、待ちをすぐ終える（窓は下の closeAllRegistered が閉じる）
+  for (const f of Array.from(job.fetchStops || [])) { // 走っている PDF の取得（タブ内の Port・拡張 fetch）を止める（trackFetch）
+    try {
+      f();
+    } catch (e) { /* 止める側の失敗は中断に持ち込まない */ }
+  }
   clearTimeout(job.limitTimer); // 上限のタイマーも止める（中断した工程の上限が後から来て、もう一度止めにかからない）
   if (liveJob === job) {
     liveJob = null;
@@ -375,19 +395,181 @@ function sendToTab(msg, tabId) {
   return reply((cb) => chrome.tabs.sendMessage(tabId, msg, cb));
 }
 
-/* 利用者のタブ（保存を押したときの文書）へのメッセージ。popup が content script を入れた文書の documentId があれば、その文書に
-   固定して送る（chrome.tabs.sendMessage の options.documentId・Chrome 106 以降）。同じ文書の中の移動（pushState・断片）では文書は
-   変わらず、別のページへ移ると文書が無くなって送れない = 移ったとみなす。documentId が無い（古い Chrome・解析が URL だけ）ときは
-   URL で確かめる（userTabUnchanged）。取りに行く URL は工程が持つ値で固定（タブの今の URL からは決めない） */
-async function sendToUserTab(job, msg) {
-  if (job.tab.documentId) {
-    const r = await reply((cb) => chrome.tabs.sendMessage(job.tab.id, msg, { documentId: job.tab.documentId }, cb));
-    if (r.lost) return { ok: false, error: NOT_REACHED + "（" + r.error + "）", lost: true };
-    return r;
-  }
-  if (!(await userTabUnchanged(job))) return { ok: false, error: MOVED, lost: true };
-  return sendToTab(msg, job.tab.id);
+/* ===== PDF の取得をタブの content script に頼む（Port）=====
+   service worker の側から chrome.tabs.connect で Port を開き（OpenRefShared.FETCH_PORT）、要求（openref-fetch-pdf）を 1 回送る。
+   content script は進み具合（{type: "progress", received, total}）と結果（{type: "result", ...}）をこの Port で返す。
+   取れた PDF は分けて受ける（引き取り型）: {type: "begin", size} を 1 回 → 大きさ size の Uint8Array を 1 つ用意して {type: "next"} を返す →
+   {type: "chunk", data}（base64）ごとに解いて続きを埋め、見張りを延ばして next を返す → {type: "result", ok: true} で埋めた量が size と同じなら成功。
+   begin が 2 回・size が正の整数でない・受け皿を用意できない・begin の前の chunk・文字列でない data・解けない base64・size を超える chunk・
+   result の時点の不足 = 失敗の答え。
+   size が上限（MAX_PDF_BYTES）を超えたら切って印 tooLarge。送信（要求と next）が投げたら lost の答え（listener の外へ例外を出さない）。
+   （content script から始める経路・background.js の onMessage の受け口は増やさない）
+   進まない時間（FETCH_STALL_MS = 進み具合の知らせが来ない時間。応答ヘッダの到着も 1 回知らせが来る）か全体の上限（FETCH_MAX_MS）で
+   Port を切る = content script が fetch を止める（AbortController）。工程の中断でも切る（trackFetch）。
+   戻り値 = 拡張 fetch（background.js の bgFetchPdf）と同じ形 {ok: true, bytes, cached?} か {ok: false, error, html, httpStatus, url, challenge,
+   noResponse?（content.js の fetch() 自体が reject した）, timeout?（止めた）, lost?（届かない・切れた・送れない）, tooLarge?（上限を超えた）} */
+function portFetch(job, tabId, info, msg, onBytes) {
+  // 中断した工程は Port を開かない（呼び手が job.cancelled を見て staleError にする）
+  if (job.cancelled) return Promise.resolve({ ok: false, error: fetchStopText("stopped", false, 0, 0) });
+  return new Promise((resolve) => {
+    let port = null;
+    let done = false;
+    let heard = false;
+    let got = 0;
+    let total = 0;
+    let buf = null; // begin で用意した受け皿
+    let filled = 0;
+    const end = (res) => {
+      if (done) return;
+      done = true;
+      guard.stop();
+      untrack();
+      if (port) {
+        try {
+          port.disconnect(); // content script の onDisconnect = fetch を止める
+        } catch (e) { /* 既に切れている */ }
+      }
+      resolve(res);
+    };
+    const stopped = (why) => end({ ok: false, error: fetchStopText(why, heard, got, total), timeout: why !== "stopped" });
+    const broken = (why) => end({ ok: false, error: BROKEN_HANDOVER + "（" + why + "）" });
+    // 要求と next の送信。投げたら（文書が無くなった・切れた）lost の答えで終える
+    const send = (m) => {
+      try {
+        port.postMessage(m);
+        return true;
+      } catch (e) {
+        end({ ok: false, error: NOT_SENT + "（" + String((e && e.message) || e) + "）", lost: true });
+        return false;
+      }
+    };
+    const guard = fetchGuard(() => stopped("stall"), () => stopped("max"));
+    const untrack = trackFetch(job, () => stopped("stopped"));
+    try {
+      port = chrome.tabs.connect(tabId, Object.assign({ name: OpenRefShared.FETCH_PORT }, info));
+    } catch (e) {
+      end({ ok: false, error: String((e && e.message) || e), lost: true });
+      return;
+    }
+    port.onMessage.addListener((m) => {
+      if (done || !m || typeof m !== "object") return;
+      if (m.type === "progress") {
+        heard = true;
+        got = Number(m.received) || 0;
+        total = Number(m.total) || 0;
+        guard.poke();
+        if (onBytes) onBytes(got, total);
+        return;
+      }
+      if (m.type === "begin") {
+        const size = m.size;
+        if (buf) return broken("begin が 2 回");
+        if (!Number.isInteger(size) || size <= 0) return broken("大きさ " + JSON.stringify(size));
+        if (size > OpenRefShared.MAX_PDF_BYTES) {
+          const e = OpenRefShared.tooLargeError(size, OpenRefShared.MAX_PDF_BYTES);
+          return end({ ok: false, error: e.message, tooLarge: true });
+        }
+        try {
+          buf = new Uint8Array(size);
+        } catch (e) {
+          return broken("受け皿を用意できません: " + String((e && e.message) || e)); // メモリ不足（listener の外へ投げない）
+        }
+        guard.poke();
+        send({ type: "next" });
+        return;
+      }
+      if (m.type === "chunk") {
+        if (!buf) return broken("begin の前の chunk");
+        if (typeof m.data !== "string") return broken("chunk が文字列ではありません");
+        let part;
+        try {
+          part = b64ToBytes(m.data);
+        } catch (e) {
+          return broken("base64 を解けません");
+        }
+        if (filled + part.length > buf.length) return broken("大きさ " + buf.length + " を超えました");
+        buf.set(part, filled);
+        filled += part.length;
+        guard.poke();
+        send({ type: "next" });
+        return;
+      }
+      if (m.type !== "result") return;
+      const res = Object.assign({}, m);
+      delete res.type;
+      if (!res.ok) return end(res);
+      if (!buf || filled !== buf.length) return broken("受けた量 " + filled + " / " + (buf ? buf.length : 0));
+      end(res.cached ? { ok: true, bytes: buf, cached: true } : { ok: true, bytes: buf });
+    });
+    port.onDisconnect.addListener(() => {
+      // 先に切れた（文書が無い = 別のページへ移った・タブを閉じた・受け手の無いページ）。lastError は読んでおく（読まないと警告になる）
+      const le = chrome.runtime.lastError;
+      const why = (le && le.message) || "タブとの接続が切れました";
+      end({ ok: false, error: info.documentId ? NOT_REACHED + "（" + why + "）" : why, lost: true });
+    });
+    send(msg);
+  });
 }
+
+/* 利用者のタブ（保存を押したときの文書）の content script に取らせる。popup が content script を入れた文書の documentId があれば、
+   その文書に固定して Port を開く（chrome.tabs.connect の documentId・Chrome 106 以降）。同じ文書の中の移動（pushState・断片）では文書は
+   変わらず、別のページへ移ると文書が無くなって届かない = 移ったとみなす。documentId が無い（古い Chrome・解析が URL だけ）ときは
+   URL で確かめる（userTabUnchanged）。取りに行く URL は工程が持つ値で固定（タブの今の URL からは決めない） */
+async function sendToUserTab(job, msg, onBytes) {
+  if (job.tab.documentId) return portFetch(job, job.tab.id, { documentId: job.tab.documentId }, msg, onBytes);
+  if (!(await userTabUnchanged(job))) return { ok: false, error: MOVED, lost: true };
+  if (job.cancelled) throw staleError(); // タブを確かめる間に中断された
+  return portFetch(job, job.tab.id, { frameId: 0 }, msg, onBytes);
+}
+/* 工程が開いた背景タブの content script に取らせる（最上位のフレームだけ） */
+function fetchInBgTab(job, tabId, msg, onBytes) {
+  return portFetch(job, tabId, { frameId: 0 }, msg, onBytes);
+}
+
+/* 取得の見張り（ページ内 / タブ内 fetch = portFetch・拡張 fetch = background.js の fetchPdf が同じ 1 つを使う）: poke() = バイトが届いた
+   （応答ヘッダの到着を含む）= 進まない時間を数え直す・stop() = 外す。onStall = FETCH_STALL_MS 進まない・onMax = FETCH_MAX_MS を超えた */
+function fetchGuard(onStall, onMax) {
+  let stall = setTimeout(onStall, FETCH_STALL_MS);
+  const max = setTimeout(onMax, FETCH_MAX_MS);
+  return {
+    poke() {
+      clearTimeout(stall);
+      stall = setTimeout(onStall, FETCH_STALL_MS);
+    },
+    stop() {
+      clearTimeout(stall);
+      clearTimeout(max);
+    },
+  };
+}
+/* 届いた量の言い方（312 / 708 KB。全体が分からない・全体を超えた = 届いた量だけ） */
+const amount = (got, total) => (total > 0 && got <= total ? Math.round(got / 1024) + " / " + kb(total) : kb(got));
+/* 取得を止めた理由の文（why = stall | max | stopped・heard = 応答ヘッダが届いた） */
+function fetchStopText(why, heard, got, total) {
+  if (why === "stopped") return "保存の中断で止めました";
+  if (why === "max") return "PDF の取得が " + waitText(FETCH_MAX_MS) + "を超えたため止めました（" + amount(got, total) + " まで受信）";
+  const s = Math.round(FETCH_STALL_MS / 1000);
+  return heard ? "PDF の受信が " + s + " 秒止まったため止めました（" + amount(got, total) + " まで受信）"
+    : "応答が " + s + " 秒届かないため止めました";
+}
+/* 走っている取得を工程に登録する（stopJob が止める）。戻り値 = 登録を外す関数 */
+function trackFetch(job, stop) {
+  const set = job.fetchStops || (job.fetchStops = new Set());
+  set.add(stop);
+  return () => set.delete(stop);
+}
+/* 進み具合を記録の行に書く関数（text + 届いた量。PROGRESS_WRITE_MS に 1 回まで = chrome.storage.session に書きすぎない） */
+function bytesMeter(job, text) {
+  let last = -Infinity;
+  return (got, total) => {
+    const t = Date.now();
+    if (t - last < PROGRESS_WRITE_MS) return;
+    last = t;
+    progress(job, text + amount(got, total));
+  };
+}
+/* 拡張 fetch（bgFetchPdf）に渡す物: 進み具合の行と、工程の中断で止める登録 */
+const bgFetchOpts = (job, text) => ({ onBytes: bytesMeter(job, text), hook: (stop) => trackFetch(job, stop) });
 
 /* 利用者のタブがまだ保存を押したページにあるか（断片 # は見ない・規則は pdfbytes.js の samePage）。別のページへ移っていたら、そのタブからは取らない
    （別の論文のページの session で取らない）。別オリジンへ移ると activeTab が外れて URL が読めない = 移ったとみなす */
@@ -402,9 +584,9 @@ async function userTabUnchanged(job) {
 const MOVED = "利用者のタブが別のページへ移ったため未試行";
 /* documentId で送って届かなかった（別のページへ移った・タブを閉じた・ページの側の失敗のどれか。Chrome のエラーの文で分けない） */
 const NOT_REACHED = "保存を押したページへ届きませんでした";
-/* 時間制限の付いた待ちの失敗を、ほかの失敗と同じ応答の形にする（timeout = 分類の印） */
-const timedOut = (e) => ({ ok: false, error: String((e && e.message) || e), timeout: true });
-
+/* タブへの送信（要求・next）が投げた / タブから受けた PDF が形の外だった（portFetch） */
+const NOT_SENT = "タブへ送れませんでした";
+const BROKEN_HANDOVER = "タブから受けた PDF が壊れています";
 function b64ToBytes(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
@@ -412,32 +594,42 @@ function b64ToBytes(b64) {
   return bytes;
 }
 
-/* PDF バイト列の取得: ページ内 fetch（認証済み session・正しい referrer）→ 拡張（service worker）fetch。
-   戻り値 {bytes, how} か {bytes: null, error, html, kind}（html = どれかが PDF の代わりに HTML を受けた・kind = 失敗の印） */
+/* PDF バイト列の取得: ページ内 fetch（認証済み session・正しい referrer）→ 拡張（service worker）fetch。どちらも進まない時間で切る
+   （FETCH_STALL_MS・止めた取得は印 timeout）。ページ内が上限を超えた（印 too_large）なら、同じ URL を拡張 fetch で取り直さない。
+   進み具合は記録の行に出す（bytesMeter）。
+   戻り値 {bytes, how} か {bytes: null, error, html, kind, navRetry}（html = どれかが PDF の代わりに HTML を受けた・kind = 失敗の印・
+   navRetry = HTML のほかの理由で中継の取り直しへ回してよい = navRetryable。html か navRetry が真なら回す） */
 async function fetchPdfBytes(job, url) {
   const errors = [];
   let html = false;
+  let noResponse = false;
   let kind = null;
   if (job.cancelled) throw staleError(); // 中断した工程は利用者のタブから取らない
   if (job.contentScriptOk) {
-    progress(job, "PDF を取得中…（ページ内 fetch）");
-    const r1 = await withTimeout(sendToUserTab(job, { type: "openref-fetch-pdf", url }), FIRST_FETCH_TIMEOUT_MS, "ページ内 fetch").catch(timedOut);
-    if (r1.ok) return { bytes: b64ToBytes(r1.b64), how: "ページ内" };
+    const text = "PDF を取得中…（ページ内 fetch）";
+    progress(job, text);
+    const r1 = await sendToUserTab(job, { type: "openref-fetch-pdf", url }, bytesMeter(job, text));
+    if (r1.ok) return { bytes: r1.bytes, how: r1.cached ? "ページ内・ブラウザの控え" : "ページ内" };
     errors.push("ページ内 fetch: " + r1.error);
     html = html || !!r1.html;
+    noResponse = noAnswer(r1);
     kind = r1.timeout ? "timeout" : fetchKind(job, r1);
+    if (kind === "too_large") return { bytes: null, error: errors.join(" / "), html, kind, navRetry: false };
   }
   if (job.cancelled) throw staleError(); // ページ内 fetch を待つ間に中断された
-  progress(job, "PDF を取得中…（拡張から fetch）");
-  const r2 = await withTimeout(bgFetchPdf(url, false), FIRST_FETCH_TIMEOUT_MS, "拡張 fetch").catch(timedOut);
-  if (r2.ok) return { bytes: b64ToBytes(r2.b64), how: "拡張" };
+  const text2 = "PDF を取得中…（拡張から fetch）";
+  progress(job, text2);
+  const r2 = await bgFetchPdf(url, false, bgFetchOpts(job, text2));
+  if (r2.ok) return { bytes: r2.bytes, how: "拡張" };
   errors.push("拡張 fetch: " + r2.error);
-  return { bytes: null, error: errors.join(" / "), html: html || !!r2.html, kind: kind || (r2.timeout ? "timeout" : fetchKind(job, r2)) };
+  html = html || !!r2.html;
+  kind = pickKind(kind, r2.timeout ? "timeout" : fetchKind(job, r2));
+  return { bytes: null, error: errors.join(" / "), html, kind, navRetry: navRetryable(noResponse, kind) };
 }
 
 /* ================= 失敗の分類 =================
    段ごとの理由（今の表示）はそのまま見せ、分類が確かなときだけ「分類と次の一手」を 1 行足す（迷ったら出さない =
-   誤った分類より無いほうがよい）。印（kind）は失敗を作った所で付ける: mismatch / login / challenge / stuck / no_pdf。
+   誤った分類より無いほうがよい）。印（kind）は失敗を作った所で付ける: mismatch / too_large / login / challenge / stuck / no_pdf。
    後の段（取り直し）で取れたら、前の段の印は消す（成功した段の印を最終の分類に持ち込まない） */
 const NEXT_STEP = {
   mismatch: "分類: 別の論文の PDF だった → 意図した PDF なら DL して OpenCarrel へドロップ",
@@ -446,6 +638,7 @@ const NEXT_STEP = {
   stuck: "分類: PDF の URL がログイン・購入・確認などのページで止まった → ブラウザで PDF を開いてから、その PDF タブで Capture",
   no_pdf: "分類: ページと DOI ページに PDF の宣言が見つからない → ブラウザで PDF を開ければその PDF タブで Capture、無ければ DL して OpenCarrel へドロップ",
   timeout: "分類: サイトの応答が時間内に来なかった → 時間を置いてもう一度 Capture するか、ブラウザで PDF を開いてその PDF タブで Capture",
+  too_large: "分類: PDF が大きすぎる（上限 200 MB）→ DL して OpenCarrel へドロップ",
 };
 /* connectd の時間切れで工程を止めたときの次の一手（どの要求かで言い分ける。分類は timeout のまま） */
 const CONNECTD_TIMEOUT_NEXT = {
@@ -468,6 +661,7 @@ const PDF_WHY = {
   stuck: "途中のページで止まった",
   no_pdf: "PDF が見つからない",
   timeout: "時間切れ",
+  too_large: "大きすぎる",
 };
 const PDF_REFUSED = "書誌は保存済み。PDF は添付しませんでした — ";
 const PDF_FAILED = "書誌は保存済み。PDF は取得できませんでした — ";
@@ -523,14 +717,51 @@ function errorResult(job, e, text) {
 /* この工程を先へ進めない失敗: 中断・追い越し（stale）か、connectd の時間切れ */
 const halts = (e) => !!e && (!!e.stale || !!e.connectdTimeout);
 
-/* ページ内 / 拡張の fetch の失敗応答（content.js・background.js の httpStatus と転送の着き先 url）の印:
-   401 か、着き先がログイン画面 → login。403 は bot 対策でも返るので印を付けない */
+/* ページ内 / 拡張の fetch の失敗応答（content.js・background.js の httpStatus と転送の着き先 url と challenge）の印:
+   応答ヘッダに確認ページの印（AWS WAF の x-amzn-waf-action・Cloudflare の cf-mitigated = pdfbytes.js の challengeHeaders）か、
+   着き先が確認ページの URL（Elsevier = pdfbytes.js の isChallengeUrl）→ challenge。
+   401 か、着き先がログイン画面 → login。印の無い 403 は bot 対策でも購読なしでも返るので印を付けない。
+   上限（MAX_PDF_BYTES）を超えた PDF（印 tooLarge）→ too_large（ほかの印より先） */
 function fetchKind(job, res) {
   if (!res) return null;
+  if (res.tooLarge) return "too_large";
   if (res.httpStatus === 401) return "login";
   if (res.url && OpenRefShared.isLoginUrl(res.url, job.proxyTemplate)) return "login";
+  if (res.challenge || (res.url && OpenRefShared.isChallengeUrl(res.url))) return "challenge";
   return null;
 }
+/* 2 つの取得（ページ内 / タブ内 → 拡張）の印を 1 つに。片方が止めた取得（timeout）でもう片方に印があれば、そちらの印
+   （止めた = 何も分からない・もう片方は応答を見た）。ほかで challenge が絡まないときは前と同じ = 先の印。
+   challenge が絡むときは分類の優先（classifyFailure と同じ順）で選ぶ（ページ内が確認ページ・拡張がログイン画面 → login）。
+   too_large はどちらの側でもほかに勝つ（大きさは取り直しても変わらない） */
+const KIND_ORDER = ["mismatch", "too_large", "login", "challenge", "stuck", "timeout"];
+function pickKind(a, b) {
+  if (a === "too_large" || b === "too_large") return "too_large";
+  if (a === "timeout" && b) return b; // 後が timeout のときは下の「先の印」と同じ
+  if (a !== "challenge" && b !== "challenge") return a || b;
+  return KIND_ORDER.find((k) => k === a || k === b) || null;
+}
+/* ページ内 / タブ内 fetch の答えが「応答を 1 つも見ずに失敗した」か: content.js が fetch() 自体の reject（ネットワーク・CORS の拒否。
+   Cookie なしの取り直しの reject も）に付ける印 noResponse。工程の側で止めた取得（timeout）・Port が切れた / 届かない（lost）は
+   応答を見ていなくても数えない（止めた理由が分かっている = サイトの答えではない）。文（TypeError 等）は読まない */
+const noAnswer = (r) => !!r && !!r.noResponse && !r.timeout && !r.lost;
+/* 失敗した取得（ページ内 / タブ内 → 拡張）を、HTML のほかの理由で中継の取り直し（fetchPdfViaNavigation = 宣言 URL をブラウザの読込として
+   開く）へ回すか。どちらかが HTML を受けた（印 html）なら今までどおり印にかかわらず回す（呼び手が html と合わせて見る = 印 navRetry）。
+   noResponse = noAnswer・kind = 2 つの印（pickKind）。回すのは、ページ内 / タブ内が応答を見ずに失敗した（宣言 URL が CORS ヘッダの無い
+   別オリジンの署名付き URL へ転送する型 = credentials: include の fetch は転送先で拒否されるが、読込なら着く）か、印が challenge
+   （拡張 fetch に確認ページの印 = 読込では出ないことがある）のとき。印が login（401・ログイン画面）・timeout なら回さない
+   （開き直しても同じ所で止まる・待ちを重ねない）。too_large も回さない（開き直しても同じ大きさ）。印の無い 403 / 404 / 5xx をタブ内が
+   受けた物も回さない（応答を見た = サイトの答え）。出版社名・ホスト名では分けない */
+function navRetryable(noResponse, kind) {
+  if (kind === "login" || kind === "timeout" || kind === "too_large") return false;
+  return !!noResponse || kind === "challenge";
+}
+// 注: 宣言 URL が別オリジンで CORS ヘッダを返さないと、HTTP エラー（403 / 404）でもページ内 / タブ内からは応答なしに見えて回る（受け入れる =
+// 取り直しは読込 1 回で終わる）。「応答を見た」になるのは同一オリジンの URL の HTTP エラーだけ
+/* navRetry で回した取り直し（fetchPdfViaNavigation）が失敗したときの印: 取り直しの印があればそれ・無ければ最初の取得の印。ただし取り直しの印が
+   timeout（止めた取得 = 何も分からない）で最初の取得に印があれば最初の印を残す（pickKind と同じ考え方。challenge で回して取り直しが
+   止まったときに分類を timeout にして確認の窓のボタンを消さない）。HTML で回した経路の印の決め方は変えない（呼び手が使い分ける） */
+const retryKind = (retry, first) => (retry === "timeout" && first ? first : retry || first || null);
 
 /* 工程の中の失敗（Error）の印: 作った所で付けた kind か、connectd の 409（/capture/attachment の同一性照合 = 別論文） */
 const kindOf = (e) => (e && (e.kind || (e.status === 409 ? "mismatch" : null))) || null;
@@ -554,12 +785,12 @@ function oaKind(e) {
 }
 
 /* 段ごとの印（page = 論文ページの PDF・pmc = PMC 本文経由・server = /capture/fetch-oa・doiTab = DOI ページ経由）から分類を 1 つ。
-   mismatch > login > challenge > stuck > timeout。no_pdf は、PMC 本文経由が走っておらず（PMC には宣言された PDF がありうる）、
+   mismatch > too_large > login > challenge > stuck > timeout。no_pdf は、PMC 本文経由が走っておらず（PMC には宣言された PDF がありうる）、
    ページ・サーバ側の連鎖・DOI ページ（ブラウザで開いた着地ページ）の 3 つとも宣言が無いと言ったときだけ
    （どれかが走っていない・別の理由なら分類しない。「PDF が存在しない」とは言わない） */
 function classifyFailure(k) {
   const all = [k.page, k.pmc, k.server, k.doiTab];
-  for (const c of ["mismatch", "login", "challenge", "stuck", "timeout"]) if (all.includes(c)) return c;
+  for (const c of ["mismatch", "too_large", "login", "challenge", "stuck", "timeout"]) if (all.includes(c)) return c;
   if (k.pmc === undefined && k.page === "no_pdf" && k.server === "no_pdf" && k.doiTab === "no_pdf") return "no_pdf";
   return null;
 }
@@ -618,27 +849,33 @@ async function runStages(job, key, stages, footer = "") {
       return PDF_REFUSED + String(r.refused.message || r.refused) + classLine(job, { [st.kind]: kindOf(r.refused) });
     }
     if (r.line !== undefined) return r.line;
+    // 中断された工程の段の失敗（閉じられた背景タブ等）は行にせず、次の段を始めない
+    if (job.cancelled) throw staleError();
     failed += (failed ? st.sep : "") + r.fail;
     kinds[st.kind] = r.kind;
   }
   return PDF_FAILED + failed + footer + classLine(job, kinds);
 }
 
-/* 取得（ページ内 fetch → 拡張 fetch）→ HTML が返り nav が真なら PDF タブで開き直す。{got（fetchPdfBytes の形）, kind, source}。
-   PDF タブで取れたら最初の取得の印（ログイン画面への転送など）は持ち込まない・別オリジンに着いたら source = link */
+/* 取得（ページ内 fetch → 拡張 fetch）→ 取り直しへ回してよい失敗（got.html = HTML が返った・got.navRetry = ページ内が応答を見ずに
+   失敗した・印が challenge = navRetryable）で nav が真なら PDF タブで開き直す（1 回だけ）。{got（fetchPdfBytes の形）, kind, source}。
+   PDF タブで取れたら最初の取得の印（ログイン画面への転送など）は持ち込まない・別オリジンに着いたら source = link。
+   PDF タブも失敗したら、最初の取得の文に「 / PDF タブ: …」を足す（印は PDF タブの印、無ければ最初の取得の印。navRetry で回したときは
+   retryKind = PDF タブの印が timeout なら最初の取得の印を残す）。印が too_large なら HTML を受けていても PDF タブで開き直さない */
 async function fetchWithPdfTab(job, url, source, nav) {
   let got = await fetchPdfBytes(job, url);
   let kind = got.kind;
-  if (!got.bytes && got.html && nav) {
+  const byHtml = !!got.html; // HTML で回した（今までの経路 = 印の決め方を変えない）
+  if (!got.bytes && (got.html || got.navRetry) && nav && kind !== "too_large") {
     try {
       const t = await fetchPdfViaNavigation(job, url, job.tab.id, job.contentScriptOk);
-      got = { bytes: b64ToBytes(t.b64), how: t.how };
+      got = { bytes: t.bytes, how: t.how };
       kind = null;
       if (t.moved) source = "link";
     } catch (e) {
       if (halts(e)) throw e;
       got.error += " / PDF タブ: " + String(e.message || e);
-      kind = kindOf(e) || kind;
+      kind = byHtml ? kindOf(e) || kind : retryKind(kindOf(e), kind);
     }
   }
   return { got, kind, source };
@@ -706,14 +943,22 @@ const serverStage = () => ({
     return { line: "PDF 添付 ✓（取得元: " + oa.source + "）" };
   },
 });
-/* DOI ページ（背景タブ・前置きがあれば前置き経由 = viaDoiTab）。skip = 走らせないときの行（保存の道の saveStages が決める） */
+/* DOI ページ（背景タブ・前置きがあれば前置き経由 = viaDoiTab。Elsevier は ScienceDirect への開き直しつき = viaDoiPage）。
+   skip = 走らせないときの行（保存の道の saveStages が決める） */
 const doiTabStage = ({ stopOnRefuse, skip = null }) => ({
   kind: "doiTab",
   sep: "\n",
   stopOnRefuse,
   skip,
   failText: (e) => "DOI ページ経由: " + String(e.message || e),
-  run: async (job, key) => ({ line: await viaDoiTab(job, key, job.savedDoi) }),
+  run: async (job, key) => {
+    try {
+      return { line: await viaDoiPage(job, key, job.savedDoi) };
+    } catch (e) {
+      job.doiWindowUrl = (e && e.windowUrl) || null; // 確認の窓で開く先（重い方の印が ScienceDirect の開き直しの物なら そこ）
+      throw e;
+    }
+  },
 });
 const SAVE_FOOTER = "\n誌面で PDF を開いた状態でもう一度 Capture するか、DL して OpenCarrel へドロップしてください";
 
@@ -1055,14 +1300,12 @@ async function sendPdf(job, key, bytes, source, via, progressText) {
     return await postAttachment(job, key, bytes, source, via);
   } catch (e) {
     if (refused(e) || halts(e)) throw e;
-    throw new Error("転送失敗（" + String(e.message || e) + "・" + kb(bytes.length) + "）");
+    // sent = connectd へ送った後の失敗（入っているかもしれない = DOI ページ経由の開き直しで 2 本目を足さない）
+    throw Object.assign(new Error("転送失敗（" + String(e.message || e) + "・" + kb(bytes.length) + "）"), { sent: true });
   }
 }
 
-/* base64 の PDF を /capture/attachment へ（背景タブ = via doi-tab）。成功なら表示用メッセージ、失敗なら throw（拒否は connectd の error 文のまま） */
-function postPdf(job, key, b64, how, source) {
-  return postBytes(job, key, b64ToBytes(b64), how, source, "doi-tab");
-}
+/* PDF のバイト列を /capture/attachment へ（via = 取った経路 page / doi-tab）。成功なら表示用メッセージ、失敗なら throw（拒否は connectd の error 文のまま） */
 async function postBytes(job, key, bytes, how, source, via) {
   const res = await sendPdf(job, key, bytes, source, via, how);
   return attachedLine(job, res, how, true) || unknownAttach(res);
@@ -1071,12 +1314,20 @@ async function postBytes(job, key, bytes, how, source, via) {
 /* タブの読込完了を待つ。complete の後も meta refresh の連鎖で再び loading になることがあるので、
    complete から少し静かな時間が続いたら解決する（中継ページのままかどうかは呼び出し側が content script に聞く）。
    watch（応答ヘッダの見張り）を渡すと、PDF の到着の検出とも競わせ、先に来た方で解決する（規則の無い Chrome では、行き先が
-   ダウンロードに回るとタブは about:blank のまま complete が来ない = 検出で進む） */
-function waitForTabLoad(tabId, timeoutMs, watch = NO_WATCH) {
+   ダウンロードに回るとタブは about:blank のまま complete が来ない = 検出で進む）。
+   early（DOI ページの背景タブ = viaDoiTab）を渡すと、http(s) のページの読込が始まって（early.since() = 最後の読込の始まりの時刻）
+   EARLY_READ_MS たっても完了しないとき、early.probe(タブの URL) で読込中の文書を解析させ、以後は完了か期限まで EARLY_EVERY_MS ごとに
+   試す（試すのは 1 回ずつ順に・完了したら試さない）。probe が受け入れた結果を返したら early.hit に入れて解決する（呼び手はそれで先へ進む）。
+   返さなければ何も結論せず待ちを続ける。期限で終わるときの Error には loadTimeout = true（呼び手が、読めた範囲で何が起きたかの文に直す） */
+function waitForTabLoad(tabId, timeoutMs, watch = NO_WATCH, early = null) {
   return new Promise((resolve, reject) => {
     let lastUrl = null;
     let settle = null;
     let done = false;
+    let loading = false; // 最後に見た読込の状態が loading（complete の後の静かな待ちの間は false）
+    let probeTimer = null;
+    let probing = false;
+    let next = 0; // 次に読込中の文書を読んでよい時刻
     const finish = (err) => {
       if (done) return;
       done = true;
@@ -1085,18 +1336,53 @@ function waitForTabLoad(tabId, timeoutMs, watch = NO_WATCH) {
       chrome.tabs.onRemoved.removeListener(onRem);
       clearTimeout(timer);
       clearTimeout(settle);
+      clearTimeout(probeTimer);
       if (err) reject(err);
       else resolve(lastUrl);
+    };
+    // 読込中の文書を読む時期を決める（読込の始まりから EARLY_READ_MS・前の回から EARLY_EVERY_MS）
+    const schedule = () => {
+      if (!early || done || probing || !loading) return;
+      clearTimeout(probeTimer);
+      probeTimer = setTimeout(tryEarly, Math.max(0, early.since() + EARLY_READ_MS - Date.now(), next - Date.now()));
+    };
+    const tryEarly = async () => {
+      probeTimer = null;
+      if (done || probing || !loading) return;
+      if (!/^https?:/i.test(lastUrl || "")) { // まだ http(s) のページに移っていない（読込の知らせが続かないこともある）→ 少し後に見直す
+        probeTimer = setTimeout(tryEarly, EARLY_EVERY_MS);
+        return;
+      }
+      if (Date.now() - early.since() < EARLY_READ_MS || Date.now() < next) return schedule(); // 新しい読込が始まった
+      probing = true;
+      next = Date.now() + EARLY_EVERY_MS;
+      let hit = null;
+      try {
+        hit = await early.probe(lastUrl);
+      } catch (e) { /* 読めない = 結論しない */ }
+      probing = false;
+      if (done) return;
+      if (hit) {
+        early.hit = hit;
+        finish();
+        return;
+      }
+      schedule();
     };
     const onUpd = (id, info, t) => {
       if (id !== tabId) return;
       if (t && t.url) lastUrl = t.url;
       if (info.status === "loading") {
+        loading = true;
         clearTimeout(settle);
         settle = null;
+        // 同じ turn の後続の知らせ（すぐ complete になる等）を見てから決める
+        if (early) Promise.resolve().then(schedule);
       }
       // 見張りを付ける間の空のタブ（about:blank → 目的の URL へ移す = createBackgroundTab）の読込は着地として待たない
       if (info.status === "complete" && !(t && t.url === "about:blank")) {
+        loading = false;
+        clearTimeout(probeTimer);
         clearTimeout(settle);
         settle = setTimeout(() => finish(), 800);
       }
@@ -1108,7 +1394,7 @@ function waitForTabLoad(tabId, timeoutMs, watch = NO_WATCH) {
     chrome.tabs.onUpdated.addListener(onUpd);
     chrome.tabs.onRemoved.addListener(onRem);
     const timer = setTimeout(
-      () => finish(new Error("DOI ページの読込が " + Math.round(timeoutMs / 1000) + " 秒以内に終わりません")),
+      () => finish(Object.assign(new Error("DOI ページの読込が " + Math.round(timeoutMs / 1000) + " 秒以内に終わりません"), { loadTimeout: true })),
       timeoutMs
     );
     chrome.tabs
@@ -1116,39 +1402,53 @@ function waitForTabLoad(tabId, timeoutMs, watch = NO_WATCH) {
       .then((t) => {
         if (t.url) lastUrl = t.url;
         if (t.status === "complete") onUpd(tabId, { status: "complete" }, t);
+        else if (t.status === "loading") {
+          loading = true;
+          schedule();
+        }
       })
-      .catch(() => {});
+      .catch(() => finish(new Error("タブが閉じられました"))); // もう無いタブ（onRemoved と同じ文）= 期限まで待たない
   });
 }
 
-/* PDF バイト列（base64）をタブ内 fetch → 失敗なら service worker の fetch で取る。
+/* PDF バイト列をタブ内 fetch → 失敗なら service worker の fetch で取る（タブ内が上限を超えた = 印 too_large なら拡張 fetch へ進まない）。
    content script の fetch はページオリジンの CORS を受ける（別オリジンの配信ホスト = AIC の storage. 等。
    `ACAO: *` の署名付き URL は content.js が Cookie なしで再試行する）ので、
    全サイト権限を持つ SW の fetch（CORS を受けない）へ必ず fallback する。「HTML なら 1 回だけ追従」は
    タブ内 = meta refresh か同一オリジンの .pdf パスがちょうど 1 つ / SW = meta refresh のみ（規則差は background.js に明記）。
    注意: 追従先（meta refresh の飛び先 = 任意ホスト）へも user の cookie 付きで fetch する。
    タブが利用者のタブなら、保存を押したときの文書に固定して送る（sendToUserTab。移っていたら送れない = 拡張 fetch へ）。
-   失敗の Error は、どちらかが PDF の代わりに HTML を受けていれば `html = true`（fetchPdfViaNavigation へ回す目印）。 */
-async function fetchPdfViaTabThenBg(job, tabId, url, injected) {
+   どちらも進まない時間で切り（FETCH_STALL_MS）、タブ内で止めた取得は止まってから拡張 fetch へ移る（同じ PDF を 2 本並べて取らない）。
+   進み具合は記録の行に出す（where = 行に出す取得元。既定はホスト）。
+   失敗の Error は、どちらかが PDF の代わりに HTML を受けていれば `html = true`。印は止めた取得 = timeout・ほかは fetchKind（2 つを pickKind で 1 つに）。
+   `navRetry` = HTML のほかの理由で中継の取り直し（fetchPdfViaNavigation）へ回してよい（navRetryable = タブ内が応答を見ずに失敗した・
+   印が challenge）。最初の取得の呼び手（viaDoiTab）は html か navRetry で回す。取り直しの中（fetchPdfViaNavigation）は今までどおり html だけを見る */
+async function fetchPdfViaTabThenBg(job, tabId, url, injected, where = hostOf(url)) {
   const errors = [];
   let html = false;
-  let f = null;
+  let noResponse = false; // タブ内 fetch が応答を 1 つも見ずに失敗した（navRetryable）
+  let k1 = null;
   if (job.cancelled) throw staleError(); // 中断した工程は利用者のタブから取らない
   if (injected) {
     const msg = { type: "openref-fetch-pdf", url, follow: true };
+    const meter = bytesMeter(job, "PDF を取得中…（" + where + "）");
     // 利用者のタブなら保存を押したときの文書に固定する（sendToUserTab）。背景タブは工程が開いた物
-    f = await withTimeout(tabId === job.tab.id ? sendToUserTab(job, msg) : sendToTab(msg, tabId), FETCH_TIMEOUT_MS, "タブ内 fetch");
-    if (f.ok) return { b64: f.b64, how: "タブ内" };
+    const f = await (tabId === job.tab.id ? sendToUserTab(job, msg, meter) : fetchInBgTab(job, tabId, msg, meter));
+    if (f.ok) return { bytes: f.bytes, how: f.cached ? "タブ内・ブラウザの控え" : "タブ内" };
     errors.push("タブ内: " + f.error);
     html = html || !!f.html;
+    noResponse = noAnswer(f);
+    k1 = f.timeout ? "timeout" : fetchKind(job, f);
+    if (k1 === "too_large") throw Object.assign(new Error(errors.join(" / ")), { html, kind: k1, navRetry: false });
   }
   if (job.cancelled) throw staleError(); // タブ内 fetch を待つ間に中断された
-  const g = await withTimeout(bgFetchPdf(url, true), FETCH_TIMEOUT_MS, "拡張 fetch");
-  if (g.ok) return { b64: g.b64, how: "拡張" };
+  const g = await bgFetchPdf(url, true, bgFetchOpts(job, "PDF を取得中…（" + hostOf(url) + "・拡張から fetch）"));
+  if (g.ok) return { bytes: g.bytes, how: "拡張" };
   errors.push("拡張: " + g.error);
   const err = new Error(errors.join(" / "));
   err.html = html || !!g.html;
-  err.kind = (injected && fetchKind(job, f)) || fetchKind(job, g);
+  err.kind = pickKind(k1, g.timeout ? "timeout" : fetchKind(job, g));
+  err.navRetry = navRetryable(noResponse, err.kind);
   throw err;
 }
 
@@ -1156,19 +1456,24 @@ async function fetchPdfViaTabThenBg(job, tabId, url, injected) {
    （同じ URL の reload = PMC の proof-of-work の後も拾う。解析の往復中に始まった遷移も取りこぼさない） */
 function watchTab(tabId) {
   let gen = 0;
+  let since = Date.now(); // 最後の読込の始まり（loading）の時刻。まだ見ていなければ見張りを付けた時刻（読込中の文書を読む時期 = waitForTabLoad の early）
   const onUpd = (id, info) => {
-    if (id === tabId && info.status) gen++;
+    if (id !== tabId || !info.status) return;
+    gen++;
+    if (info.status === "loading") since = Date.now();
   };
   chrome.tabs.onUpdated.addListener(onUpd);
-  return { gen: () => gen, stop: () => chrome.tabs.onUpdated.removeListener(onUpd) };
+  return { gen: () => gen, since: () => since, stop: () => chrome.tabs.onUpdated.removeListener(onUpd) };
 }
 
-/* cond() が ms 以内に真になるか（250 ms ごとに見る） */
-async function waitUntil(cond, ms) {
+/* cond() が ms 以内に真になるか（250 ms ごとに見る）。中断された工程（job.cancelled）は待ちを続けず staleError を投げる */
+async function waitUntil(job, cond, ms) {
   const end = Date.now() + ms;
   while (!cond()) {
+    if (job.cancelled) throw staleError();
     if (Date.now() >= end) return false;
     await sleep(250);
+    if (job.cancelled) throw staleError();
   }
   return true;
 }
@@ -1177,6 +1482,9 @@ async function waitUntil(cond, ms) {
    サイト自身の JS を走らせてから取り直す。中継ページの例 = PMC の「Preparing to download …」（proof-of-work を計算して
    cookie `cloudpmc-viewer-pow`（5 時間）を立て reload。cookie が無い間は fetch に HTML しか返らない）・
    ScienceDirect の pdfft（JS で pdf.sciencedirectassets.com の署名付き URL へ転送）。出版社名では分岐しない。
+   HTML のほかに、最初の取得でタブ内 / ページ内が応答を見ずに失敗した（宣言 URL が CORS ヘッダの無い別オリジンの署名付き URL へ
+   302 する型 = fetch は転送先で拒否されるが、読込なら着く）・2 つの取得の印が challenge のときも呼び手がここへ回す（navRetryable）。
+   ここの中では今までどおり HTML の失敗だけを待ち、HTTP エラー・確認ページの印・応答なしはすぐ投げる（取り直しを重ねない・確認は解かない）。
    取り直しはタブの**新しい読込が完了するたびに 1 回**、タブの今の URL を元の論文タブ（cookie・referrer。別オリジンの
    署名 URL は content.js が Cookie なしで再試行）→ 拡張の順で fetch し、%PDF が返った時点で終える。
    HTML のまま NAV_QUIET_MS 次へ移らなければ中継ではない（ログイン・購入頁）とみなして早めに諦める。HTTP エラー等はすぐ投げる。
@@ -1196,7 +1504,7 @@ async function fetchPdfViaNavigation(job, url, contextTabId, contextInjected) {
   try {
     await hiddenTab(t.id, true);
     hw = await openWatch(job, t.id, url);
-    const deadline = Date.now() + DOI_TAB_TIMEOUT_MS;
+    const deadline = Date.now() + NAV_TAB_TIMEOUT_MS;
     let tried = -1; // 最後に取り直した読込の世代
     let quietSince = 0;
     let lastError = "";
@@ -1205,15 +1513,18 @@ async function fetchPdfViaNavigation(job, url, contextTabId, contextInjected) {
     let lastKind = null;
     let usedHit = null; // 取り直した検出の URL（同じ URL を 2 回取りに行かない）
     while (Date.now() < deadline) {
+      // 中断された工程は取り直しを続けない（try の中 = 下の finally がタブ・見張り・規則を片付ける）
+      if (job.cancelled) throw staleError();
       await sleep(500);
+      if (job.cancelled) throw staleError();
       const hit = hw.found();
       if (hit && hit !== usedHit) {
         usedHit = hit;
         try {
           const got = await fetchPdfViaTabThenBg(job, contextTabId, hit, contextInjected);
-          return { b64: got.b64, how: "PDF タブ経由・" + got.how, moved: new URL(hit).origin !== new URL(url).origin };
+          return { bytes: got.bytes, how: "PDF タブ経由・" + got.how, moved: new URL(hit).origin !== new URL(url).origin };
         } catch (e) {
-          if (!e.html) throw e;
+          if (!e.html || e.kind === "too_large") throw e;
           // PDF ではなかった（attachment の別のファイル・HTML）。タブは止めた後なので、今の取り直しで待って終える
           lastError = String(e.message || e);
           lastUrl = hit;
@@ -1243,21 +1554,23 @@ async function fetchPdfViaNavigation(job, url, contextTabId, contextInjected) {
       tried = w.gen();
       try {
         const got = await fetchPdfViaTabThenBg(job, contextTabId, current.url, contextInjected);
-        return { b64: got.b64, how: "PDF タブ経由・" + got.how, moved: new URL(current.url).origin !== new URL(url).origin };
+        return { bytes: got.bytes, how: "PDF タブ経由・" + got.how, moved: new URL(current.url).origin !== new URL(url).origin };
       } catch (e) {
-        if (!e.html) throw e;
+        if (!e.html || e.kind === "too_large") throw e;
         lastError = String(e.message || e);
         lastUrl = current.url;
         lastKind = e.kind;
         quietSince = Date.now();
       }
     }
-    // 失敗の分類: タブや取得の着き先がログイン画面・401 → login（証拠があるときだけ）。HTML のまま動かない → stuck
-    // （ログイン・購入・確認のどれかは分からない）。期限切れ（読込を繰り返す）だけなら分類しない
+    // 失敗の分類: タブや取得の着き先がログイン画面・401 → login（証拠があるときだけ）。最後の取り直しの応答ヘッダに確認ページの印か、
+    // タブが確認ページの URL（isChallengeUrl）→ challenge。HTML のまま動かない → stuck（ログイン・購入・確認のどれかは分からない）。
+    // 期限切れ（読込を繰り返す）だけなら分類しない
     throw kinded(new Error(
       "PDF タブが PDF へ届きませんでした（中継ページのまま・ログイン / アクセス確認が要る場合はブラウザで PDF を開いてください）" +
         (lastError ? " — " + lastError : "")
-    ), OpenRefShared.isLoginUrl(lastUrl, job.proxyTemplate) || lastKind === "login" ? "login" : quiet ? "stuck" : null);
+    ), OpenRefShared.isLoginUrl(lastUrl, job.proxyTemplate) || lastKind === "login" ? "login" :
+      lastKind === "challenge" || OpenRefShared.isChallengeUrl(lastUrl) ? "challenge" : quiet ? "stuck" : null);
   } finally {
     w.stop();
     try { await chrome.tabs.remove(t.id); } catch (e) { /* already closed */ }
@@ -1266,11 +1579,46 @@ async function fetchPdfViaNavigation(job, url, contextTabId, contextInjected) {
   }
 }
 
+/* 着地ページの解析の結果 d を受けるか（通常の解析と、読込の途中の早い解析が同じ 1 つを使う）。url = 解析したタブの URL:
+   relay = 識別子も PDF の宣言も無い・Thieme の DOI の入口で宣言なし（転送の途中 = pdfbytes.js の isThiemeEntryUrl）/
+   mismatch = PMC 本文経由で、着地（タブの URL）が PMC でない・PMID が違う・両方に DOI があって違う /
+   accept = 宣言された所在がある（OpenRefShared.declaredPdf）/ none = 着いたが宣言が無い */
+function landingVerdict(d, url, pmc, doi, proxy) {
+  const S = OpenRefShared;
+  if ((!d.pmid && !d.doi && !d.pdfUrl) || (!S.declaredPdf(d) && S.isThiemeEntryUrl(d.url || url || "", proxy))) return "relay";
+  const PMC = "pmc.ncbi.nlm.nih.gov";
+  if (pmc && (hostOf(url || "") !== PMC || d.pmid !== pmc.pmid ||
+      (doi && d.doi && d.doi.toLowerCase() !== doi.toLowerCase()))) return "mismatch";
+  return S.declaredPdf(d) ? "accept" : "none";
+}
+
+/* 着地の連鎖が期限（DOI_TAB_TIMEOUT_MS）で終わったときの文。seen = 読込中の文書を読んだ結果（最後の 1 回）: host・verdict（landingVerdict）か
+   fail（読めなかった理由）。読んでいなければ（読んだのが最後に見た http(s) の URL と別のホストの文書でも）、最後に見た http(s) の URL の
+   ホストだけ（それも無ければ前と同じ文） */
+function loadTimeoutText(seen, lastUrl) {
+  const s = Math.round(DOI_TAB_TIMEOUT_MS / 1000);
+  const cur = /^https?:/i.test(lastUrl || "") ? hostOf(lastUrl) : "";
+  if (cur && seen.host && seen.host !== cur) seen = {}; // 読んだのは前のページ = 今のページの文にしない
+  const host = seen.host || cur;
+  if (!host) return "DOI ページの読込が " + s + " 秒以内に終わりません";
+  const head = "着地ページ（" + host + "）の読込が " + s + " 秒で終わらず、";
+  if (seen.verdict === "mismatch") return head + "読めた範囲の識別子が保存対象と一致しません";
+  if (seen.verdict) return head + "読めた範囲に PDF の宣言がありません";
+  if (seen.fail) return head + "読込中のページを読めませんでした（" + seen.fail + "）";
+  return "着地ページ（" + host + "）の読込が " + s + " 秒以内に終わりません";
+}
+
 /* DOI ページを背景タブで開き、着地ページで PDF リンクを探して取得。
    成否にかかわらずタブを閉じる。中継ページ（meta refresh・識別子も PDF の宣言も無いページ = ブラウザ確認や JS の転送）は
-   サイト自身の遷移を待って最大 4 回やり直す。宣言された PDF が HTML を返したら fetchPdfViaNavigation で取り直す。 */
-async function viaDoiTab(job, key, doi, pmc = null) {
-  const route = pmc ? "PMC 本文経由" : "DOI ページ経由";
+   サイト自身の遷移を待って最大 4 回やり直す。宣言された PDF の取得が取り直しへ回してよい失敗（HTML を返した・タブ内が応答を見ずに
+   失敗した・確認ページの印 = navRetryable）なら fetchPdfViaNavigation で 1 回だけ取り直す。
+   読込が EARLY_READ_MS たっても完了しない着地ページは、読込中の文書を読んで（waitForTabLoad の early）、受け入れの条件
+   （landingVerdict = accept）を満たせば完了を待たずに先へ進む。
+   opts.startUrl = DOI ページの代わりに開く URL（Elsevier の ScienceDirect の論文ページ = viaDoiPage）・opts.visited = 背景タブが
+   着いた URL を足していく列（呼び手が論文番号を読む） */
+async function viaDoiTab(job, key, doi, pmc = null, opts = {}) {
+  const route = pmc ? "PMC 本文経由" : opts.startUrl ? "ScienceDirect 経由" : "DOI ページ経由";
+  const visited = opts.visited || [];
   // PMC のリンクは対象 PMID の正準の URL だけ（content.js が持つ値と同じ規則 = pdfbytes.js の pmcLinkFor。別の PMID は断る）
   const pmcUrl = pmc ? OpenRefShared.pmcLinkFor(pmc.url, pmc.pmid) : null;
   if (pmc && !pmcUrl) throw new Error("対象 PMID の PMC リンクではありません");
@@ -1279,7 +1627,7 @@ async function viaDoiTab(job, key, doi, pmc = null) {
   // 前置きがあれば DOI ページは前置き経由で開く（学外から購読の PDF に届くように）。PMC 本文・順番・待ち時間・照合は変えない
   const proxyTemplate = job.proxyTemplate;
   const doiUrl = OpenRefShared.doiUrl;
-  const startUrl = pmc ? pmcUrl : (proxyTemplate && OpenRefShared.proxied(proxyTemplate, doiUrl(doi))) || doiUrl(doi);
+  const startUrl = pmc ? pmcUrl : opts.startUrl || (proxyTemplate && OpenRefShared.proxied(proxyTemplate, doiUrl(doi))) || doiUrl(doi);
   const t = await createBackgroundTab(job, startUrl);
   const w = watchTab(t.id);
   const started = Date.now();
@@ -1288,18 +1636,68 @@ async function viaDoiTab(job, key, doi, pmc = null) {
     await hiddenTab(t.id, true);
     hw = await openWatch(job, t.id, startUrl);
     let pdfUrl = null;
-    // meta | self | atypon | sciencedirect（宣言された所在 = この論文の PDF だけを受ける。link = ページ上の .pdf リンク拾いは本体とは限らない）
+    // meta | self | atypon | sciencedirect | thieme（宣言された所在 = この論文の PDF だけを受ける。link = ページ上の .pdf リンク拾いは本体とは限らない）
     let pdfSource = null;
     let host = "";
     let refresh = null;
     let injected = false;
     let heuristicOnly = false;
     let relay = false; // 最後に見たページが中継ページのまま
+    let stalled = false; // 中継ページが待っても次へ移らなかった（RELAY_WAIT_MS）
     let landing = ""; // 最後に読み込んだ着地ページの URL（失敗の分類のログイン画面の判定に使う）
+    // 読込中の文書を読む（waitForTabLoad の early）。注入は injectImmediately（既定の document_idle は読込の完了まで待つ）。
+    // 受けるのは landingVerdict が accept のときだけ。ほか（中継・宣言なし・PMC の不一致・読めない）は earlySeen に残すだけで、待ちを続ける
+    // （中継の待ち RELAY_WAIT_MS・no_pdf などの分類には使わない = 期限で終わるときの文にだけ使う）
+    const earlySeen = {};
+    const early = {
+      since: w.since,
+      hit: null,
+      probe: async (url) => {
+        if (job.cancelled) return null;
+        const h = hostOf(url);
+        if (earlySeen.host !== h) {
+          // 別のページの結果は持ち越さない（同じページの前の回の結果は、この回が終わるまで残す = 途中で期限が来ても文に使える）
+          progress(job, route + "：着地ページ（" + h + "）の読込が終わらないため、読めた範囲で PDF の宣言を探しています…");
+          Object.assign(earlySeen, { host: h, verdict: null, fail: null });
+        }
+        try {
+          await withTimeout(chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["pdfbytes.js", "content.js"], injectImmediately: true }),
+            STEP_TIMEOUT_MS, "content script の注入");
+          const a = await withTimeout(sendToTab({ type: "openref-analyze", proxy: proxyTemplate }, t.id), STEP_TIMEOUT_MS, "着地ページの解析");
+          if (!a.ok) throw new Error(a.error);
+          // 判定は読んだ文書自身の URL で（タブの URL は次のページへ移り始めていることがある）。文書の URL が無ければ受けない
+          const du = /^https?:/i.test((a.data && a.data.url) || "") ? a.data.url : "";
+          if (!du) {
+            Object.assign(earlySeen, { verdict: null, fail: null });
+            return null;
+          }
+          let v = landingVerdict(a.data, du, pmc, doi, proxyTemplate);
+          // PMC 本文経由: 保存対象の DOI が分かっていて文書の DOI がまだ読めない = 完了を待って確かめる
+          if (v === "accept" && pmc && doi && !a.data.doi) v = null;
+          Object.assign(earlySeen, { host: hostOf(du), verdict: v, fail: null });
+          return v === "accept" ? { url: du, data: a.data } : null;
+        } catch (e) {
+          Object.assign(earlySeen, { verdict: null, fail: String((e && e.message) || e) });
+          return null;
+        }
+      },
+    };
     for (let i = 0; i < 4; i++) {
+      if (job.cancelled) throw staleError(); // 中断された工程は次の読込を待たない（try の中 = finally が片付ける）
       const remain = DOI_TAB_TIMEOUT_MS - (Date.now() - started);
-      if (remain <= 0) throw new Error("DOI ページの読込が " + Math.round(DOI_TAB_TIMEOUT_MS / 1000) + " 秒以内に終わりません");
-      const url = await waitForTabLoad(t.id, remain, pmc ? NO_WATCH : hw);
+      let url;
+      try {
+        if (remain <= 0) throw Object.assign(new Error("期限"), { loadTimeout: true });
+        url = await waitForTabLoad(t.id, remain, pmc ? NO_WATCH : hw, early);
+      } catch (e) {
+        if (!e || !e.loadTimeout) throw e;
+        let last = "";
+        try {
+          last = (await chrome.tabs.get(t.id)).url || "";
+        } catch (e2) { /* 閉じている */ }
+        throw new Error(loadTimeoutText(earlySeen, last));
+      }
+      if (url) visited.push(url);
       // DOI が直接 PDF に着いた（応答ヘッダの検出）: タブは規則で拡張内のページへ移っているので、タブの URL ではなく検出した
       // URL を PDF の所在にする（取るのは拡張 fetch = 今の「URL が .pdf」の型と同じ）。PMC 本文経由は PMC のページで識別子を
       // 確かめるまで PDF を受けない（検出は使わない）
@@ -1310,6 +1708,16 @@ async function viaDoiTab(job, key, doi, pmc = null) {
         host = hostOf(hit);
         landing = hit;
         injected = false;
+        break;
+      }
+      // 読込中の文書が受け入れの条件を満たした（content script は入っている = タブ内 fetch に使える）
+      if (early.hit) {
+        landing = early.hit.url;
+        host = hostOf(landing);
+        pdfUrl = early.hit.data.pdfUrl;
+        pdfSource = early.hit.data.pdfSource;
+        injected = true;
+        relay = false; // 前の回の中継の印を持ち越さない（PMC 本文経由の「確認ページのまま」にしない）
         break;
       }
       if (isStopPage(url)) {
@@ -1348,25 +1756,24 @@ async function viaDoiTab(job, key, doi, pmc = null) {
         throw new Error("着地ページ（" + host + "）の解析に失敗: " + a.error);
       }
       const d = a.data;
-      relay = !d.pmid && !d.doi && !d.pdfUrl;
-      if (!relay) {
-        if (pmc && (host !== "pmc.ncbi.nlm.nih.gov" || d.pmid !== pmc.pmid ||
-            (doi && d.doi && d.doi.toLowerCase() !== doi.toLowerCase()))) {
-          throw new Error("PMC の本文識別子が保存対象と一致しません");
-        }
-        if (OpenRefShared.declaredPdf(d)) {
-          pdfUrl = d.pdfUrl;
-          pdfSource = d.pdfSource;
-          break;
-        }
-        if (d.pdfUrl) heuristicOnly = true; // link 由来 = 宣言なし。使わない
+      // 受け入れの判定は早い解析と同じ 1 つ（landingVerdict）。Thieme の DOI の入口（/DOI/DOI?…）は、識別子が読めても PDF の宣言が
+      // 無ければ転送の途中（relay）として次の読込を待つ（pdfbytes.js の isThiemeEntryUrl）
+      const verdict = landingVerdict(d, url, pmc, doi, proxyTemplate);
+      relay = verdict === "relay";
+      if (verdict === "mismatch") throw new Error("PMC の本文識別子が保存対象と一致しません");
+      if (verdict === "accept") {
+        pdfUrl = d.pdfUrl;
+        pdfSource = d.pdfSource;
+        break;
       }
+      if (verdict === "none" && d.pdfUrl) heuristicOnly = true; // link 由来 = 宣言なし。使わない
       const r = await withTimeout(sendToTab({ type: "openref-refresh-url" }, t.id), STEP_TIMEOUT_MS, "中継判定");
       refresh = r.ok ? r.url : null;
       if (refresh) {
         // 中継ページ（meta refresh）: 飛び先の読込を待ってやり直す
         progress(job, "中継ページ（" + host + "）→ 着地を待っています…");
         await sleep(700); // linkinghub.elsevier.com は "2; url=…" = 2 秒後に飛ぶ
+        if (job.cancelled) throw staleError();
         continue;
       }
       // 識別子も PDF の宣言も無いページ = ブラウザ確認（PMC の reCAPTCHA の確認ページ等）や JS の転送の途中。
@@ -1374,11 +1781,16 @@ async function viaDoiTab(job, key, doi, pmc = null) {
       const left = DOI_TAB_TIMEOUT_MS - (Date.now() - started);
       if (!relay || i === 3 || left <= 0) break;
       progress(job, "中継ページ（" + host + "）→ 転送を待っています…");
-      if (!(await waitUntil(() => w.gen() > seen, Math.min(left, RELAY_WAIT_MS)))) break;
+      if (!(await waitUntil(job, () => w.gen() > seen, Math.min(left, RELAY_WAIT_MS)))) {
+        stalled = true;
+        break;
+      }
     }
-    // 失敗の分類: 着地ページがログイン画面なら login。PMC の確認ページ（reCAPTCHA）のままは challenge。
-    // DOI ページの「宣言なし」は、読み込めた着地ページ（中継ページのままではない）のときだけ no_pdf
+    // 失敗の分類: 着地ページがログイン画面なら login。PMC の確認ページ（reCAPTCHA）のままと、確認ページの URL（isChallengeUrl）は
+    // challenge。中継ページが待っても動かない → stuck（確認・ログイン・購入のどれかは分からない = 確認の窓で開ける）。
+    // DOI ページの「宣言なし」は、読み込めた着地ページ（中継ページのままではない）のときだけ no_pdf。転送が続いて着かない → 分類しない
     const loginLanding = OpenRefShared.isLoginUrl(landing, proxyTemplate);
+    const checkLanding = OpenRefShared.isChallengeUrl(landing);
     if (pmc && relay) {
       throw kinded(new Error("PMC 本文の識別子を確認できません（" + host + " が確認ページ / 中継ページのまま。PMC のページを一度ブラウザで開いてから取り込み直してください）"),
         loginLanding ? "login" : "challenge");
@@ -1388,26 +1800,86 @@ async function viaDoiTab(job, key, doi, pmc = null) {
         "着地ページ（" + host + "）に PDF の宣言（citation_pdf_url 等）がありません" +
           (heuristicOnly ? "（ページ上の .pdf リンクは本体とは限らないため使いません）" : "") +
           (refresh || relay ? "（中継ページのまま）" : "")
-      ), loginLanding ? "login" : refresh || relay ? null : "no_pdf");
+      ), loginLanding ? "login" : checkLanding ? "challenge" : stalled && relay ? "stuck" : refresh || relay ? null : "no_pdf");
     }
     progress(job, "PDF を取得中…（" + host + "・認証済み session）");
     let got;
     try {
-      got = await fetchPdfViaTabThenBg(job, t.id, pdfUrl, injected);
+      got = await fetchPdfViaTabThenBg(job, t.id, pdfUrl, injected, host + "・認証済み session");
     } catch (e) {
-      if (!e.html) throw e;
-      // 宣言された PDF の URL が中継ページを返した（PMC の proof-of-work・ScienceDirect の pdfft 等）
-      got = await fetchPdfViaNavigation(job, pdfUrl, t.id, injected);
+      if ((!e.html && !e.navRetry) || kindOf(e) === "too_large") throw e; // 大きすぎる PDF は PDF タブで開き直しても同じ
+      if (e.html) {
+        // 宣言された PDF の URL が中継ページを返した（PMC の proof-of-work・ScienceDirect の pdfft 等）。失敗の文は取り直しの文だけ（前と同じ）
+        got = await fetchPdfViaNavigation(job, pdfUrl, t.id, injected);
+      } else {
+        // タブ内が応答を見ずに失敗した（別オリジンの署名付き URL への転送が CORS で拒否される型）・確認ページの印 → 読込として開き直す。
+        // 取り直しも失敗したら、最初の取得の文も残す（論文ページの段の fetchWithPdfTab と同じ形。印は retryKind = 取り直しの印、
+        // 無ければ最初の印。取り直しが timeout なら最初の印）
+        try {
+          got = await fetchPdfViaNavigation(job, pdfUrl, t.id, injected);
+        } catch (e2) {
+          if (halts(e2)) throw e2;
+          throw kinded(new Error(String(e.message || e) + " / PDF タブ: " + String(e2.message || e2)), retryKind(kindOf(e2), kindOf(e)));
+        }
+      }
       if (got.moved) pdfSource = "link"; // 別オリジンに着いた PDF は DOI の一致を必須にする
     }
-    return await postPdf(job, key, got.b64, route + "・" + got.how + " fetch・" + host, pdfSource);
+    return await postBytes(job, key, got.bytes, route + "・" + got.how + " fetch・" + host, pdfSource, "doi-tab");
   } finally {
     w.stop();
+    try {
+      const cur = await chrome.tabs.get(t.id); // 読込が終わらないまま止まったページの URL も（呼び手が論文番号を読む）
+      if (cur && cur.url) visited.push(cur.url);
+    } catch (e) { /* 既に閉じている */ }
     try {
       await chrome.tabs.remove(t.id);
     } catch (e) { /* 既に閉じている */ }
     await hw.stop(); // タブを閉じてから規則を外す
-    hiddenTab(t.id, false);
+    await hiddenTab(t.id, false);
+  }
+}
+
+/* Elsevier の論文（DOI が 10.1016/）で DOI ページ経由が PDF に届かなかったときに開き直す、同じ論文の ScienceDirect の論文ページ。
+   論文番号（PII）は背景タブが着いた URL から読む（雑誌サイトの /article/<PII>/・linkinghub と雑誌サイトの /retrieve/pii/<PII> 等 =
+   pdfbytes.js の elsevierPii）。もう ScienceDirect に着いていた・PII が読めない・Elsevier の DOI でない → null（開き直さない）。
+   返すのは前置きの無い URL（開くときは前置き経由 = DOI ページと同じ。確認の窓の材料はこの形 = windowUrl が前置きを付ける） */
+function elsevierRetryUrl(job, doi, visited) {
+  const S = OpenRefShared;
+  if (!/^10\.1016\//i.test(doi || "")) return null;
+  const seen = visited.map((u) => S.plainUrl(u, job.proxyTemplate));
+  if (seen.some((u) => hostOf(u) === "www.sciencedirect.com")) return null;
+  const pii = seen.map(S.elsevierPii).find(Boolean);
+  return pii ? S.sciencedirectUrl(pii) : null;
+}
+/* 2 つの背景タブ（DOI ページ・ScienceDirect）の印を 1 つに: too_large はどちらの側でも勝つ・ほかは分類の順（login > challenge > stuck >
+   timeout）で重い方。どちらにも無ければ後の印（ScienceDirect の no_pdf = 着地ページは読めたが PDF の宣言が無い・null） */
+function laterKind(a, b) {
+  if (a === "too_large" || b === "too_large") return "too_large";
+  return ["login", "challenge", "stuck", "timeout"].find((k) => k === a || k === b) || b;
+}
+
+/* DOI ページ経由の段: 背景タブで DOI ページを開いて取る（viaDoiTab）。Elsevier の論文で届かなければ、背景タブが着いた雑誌サイト・
+   linkinghub の URL の論文番号で ScienceDirect の論文ページを開き直して 1 回だけ取る（雑誌サイトが確認ページや転送のまま止まる型。
+   ScienceDirect の View PDF は今の規則が拾う）。中断・connectd の時間切れ・添付の拒否（別論文・照合できない）・connectd へ送った後の
+   失敗（転送失敗 = 送った PDF が入っているかもしれない。2 本目を足さない）・大きすぎる PDF（too_large = 開き直しても同じ大きさ）は開き直さずそのまま。
+   両方失敗して重い方の印が ScienceDirect だけの物なら、確認の窓はそこを開く（windowUrl = 前置きを戻した ScienceDirect の論文ページ） */
+async function viaDoiPage(job, key, doi) {
+  const visited = [];
+  try {
+    return await viaDoiTab(job, key, doi, null, { visited });
+  } catch (e) {
+    const sd = elsevierRetryUrl(job, doi, visited);
+    if (!sd || halts(e) || refused(e) || kindOf(e) === "mismatch" || kindOf(e) === "too_large" || e.sent || job.cancelled) throw e;
+    progress(job, "DOI ページ経由で届かず（" + String(e.message || e) + "）→ ScienceDirect の論文ページを開き直します…");
+    try {
+      return await viaDoiTab(job, key, doi, null, { startUrl: (job.proxyTemplate && OpenRefShared.proxied(job.proxyTemplate, sd)) || sd });
+    } catch (e2) {
+      if (halts(e2) || refused(e2)) throw e2;
+      const k = laterKind(kindOf(e), kindOf(e2));
+      const both = kinded(new Error(String(e.message || e) + " / ScienceDirect 経由: " + String(e2.message || e2)), k);
+      if (k && k === kindOf(e2) && k !== kindOf(e)) both.windowUrl = sd;
+      throw both;
+    }
   }
 }
 
@@ -1518,7 +1990,8 @@ const INCOGNITO_RETRY = "シークレットのタブの保存は窓で確かめ�
 const STALE_RETRY = "この結果はもう新しくありません（別の保存が終わったか、やり直しを始めた後です）。popup を開き直してください";
 const WINDOW_DEFAULT = { width: 1000, height: 760 };
 
-/* 分類が止まった段: pdf = ページが宣言した PDF の URL・pmc = PMC 本文（challenge はここでしか出ない）・doi = DOI ページ。
+/* 分類が止まった段: pdf = ページが宣言した PDF の URL・pmc = PMC 本文（PMC の reCAPTCHA の challenge）・doi = DOI ページ。
+   challenge は応答ヘッダの印（fetchKind）でも pdf / pmc / doi の段に出る。
    分類を作った段を先に見て、どれでもなければ（サーバ側の連鎖の 401 など）宣言された PDF → DOI ページの順。開ける所が無ければ null */
 function retryStageOf(job, k, c) {
   const page = job.page;
@@ -1546,16 +2019,18 @@ function retryInfo(job) {
     url: page.url || null,
     documentId: job.tab.documentId,
     contentScriptOk: job.contentScriptOk,
+    ...(job.retryStage === "doi" && job.doiWindowUrl ? { doiUrl: job.doiWindowUrl } : {}),
   };
 }
 
-/* 窓で開く URL（止まった段の URL。前置きがあれば前置き経由。PMC は前置きを付けない = 層 2 と同じ） */
+/* 窓で開く URL（止まった段の URL。前置きがあれば前置き経由。PMC は前置きを付けない = 層 2 と同じ）。
+   DOI ページの段は DOI ページ、止まったのが ScienceDirect の開き直しならその論文ページ（retry.doiUrl） */
 function windowUrl(job) {
   const S = OpenRefShared;
   const tpl = job.proxyTemplate;
   const stage = job.retry.stage;
   if (stage === "pmc") return job.page.pmcUrl;
-  const target = stage === "pdf" ? S.plainUrl(job.page.pdfUrl, tpl) : S.doiUrl(job.savedDoi);
+  const target = stage === "pdf" ? S.plainUrl(job.page.pdfUrl, tpl) : job.retry.doiUrl || S.doiUrl(job.savedDoi);
   return (tpl && S.proxied(tpl, target)) || (stage === "pdf" ? job.page.pdfUrl : target);
 }
 
@@ -1711,7 +2186,7 @@ async function takeWindowPdf(job, key, hit) {
     return "書誌は保存済み。窓に届いた PDF を取り込めませんでした — " + String(e.message || e) + classLine(job, { [kind]: kindOf(e) });
   }
   try {
-    return await postBytes(job, key, b64ToBytes(got.b64), "窓で確認・" + got.how + " fetch・" + hostOf(hit), windowSource(job, hit),
+    return await postBytes(job, key, got.bytes, "窓で確認・" + got.how + " fetch・" + hostOf(hit), windowSource(job, hit),
       job.retry.stage === "pdf" ? "page" : "doi-tab");
   } catch (e) {
     if (halts(e)) throw e;

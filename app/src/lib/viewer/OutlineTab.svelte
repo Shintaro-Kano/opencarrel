@@ -4,9 +4,10 @@
      doc.getOutline() の木を flattenOutline で平坦化して描画。折りたたみ可。
      dest（string / 配列）→ getDestination/getPageIndex でページ解決 → onJump。
      ※ getOutline/getDestination/getPageIndex は素の Promise（for await なし）なので JSC 問題は無い。 */
+  import type { PDFDocumentProxy } from "pdfjs-dist";
   import { flattenOutline, type RawOutlineNode, type FlatOutlineRow } from "./util";
 
-  let { doc, onJump }: { doc: any; onJump: (page: number) => void } = $props();
+  let { doc, onJump }: { doc: PDFDocumentProxy | null; onJump: (page: number) => void } = $props();
 
   let loaded = false; // getOutline は 1 回だけ（raw が null の間は「読み込み中」）
   let raw = $state<RawOutlineNode[] | null>(null);
@@ -38,14 +39,14 @@
   }
 
   /** dest（string なら getDestination で解決）→ 先頭 RefProxy → getPageIndex → 1-indexed page */
-  async function resolveDest(dest: any): Promise<number | null> {
+  async function resolveDest(dest: Awaited<ReturnType<PDFDocumentProxy["getOutline"]>>[number]["dest"]): Promise<number | null> {
     try {
       let explicit = dest;
-      if (typeof dest === "string") explicit = await doc.getDestination(dest);
+      if (typeof dest === "string") explicit = await doc!.getDestination(dest);
       if (!Array.isArray(explicit) || !explicit.length) return null;
       const ref = explicit[0];
       if (ref && typeof ref === "object" && "num" in ref) {
-        const idx = await doc.getPageIndex(ref);
+        const idx = await doc!.getPageIndex(ref);
         return idx + 1;
       }
       if (typeof ref === "number") return ref + 1;

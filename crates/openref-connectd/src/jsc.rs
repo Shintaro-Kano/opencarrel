@@ -56,19 +56,24 @@ mod imp {
         }
     }
 
-    /// 値を文字列化（JS の String(v)）。失敗は None
-    pub fn value_to_string(ctx: JSContextRef, v: JSValueRef) -> Option<String> {
+    /// 値を文字列化（JS の String(v)）。文字列にできなければ Err(その例外値。読めなければ None)
+    pub fn value_to_string(ctx: JSContextRef, v: JSValueRef) -> Result<String, Option<JSValueRef>> {
         if v.is_null() {
-            return None;
+            return Err(None);
         }
         let mut exc: JSValueRef = std::ptr::null();
         let s = unsafe { JSValueToStringCopy(ctx, v, &mut exc) };
         if s.is_null() {
-            return None;
+            return Err((!exc.is_null()).then_some(exc));
         }
         let out = rust_string(s);
         unsafe { JSStringRelease(s) };
-        Some(out)
+        Ok(out)
+    }
+
+    /// 例外値の文字列（それも文字列にできなければ決まり文句）
+    pub fn exception_message(ctx: JSContextRef, exc: JSValueRef) -> String {
+        value_to_string(ctx, exc).unwrap_or_else(|_| "（例外の内容を読めません）".into())
     }
 }
 
@@ -82,7 +87,7 @@ impl Context {
         Ok(Self { ctx })
     }
 
-    /// スクリプトを評価し、結果を文字列（JS の String(結果)）で返す。例外は Err（例外値の文字列）。
+    /// スクリプトを評価し、結果を文字列（JS の String(結果)）で返す。例外・文字列にできない結果は Err（例外値の文字列）。
     /// name = エラー文に出すファイル名
     pub fn eval(&self, src: &str, name: &str) -> Result<String, String> {
         let script = imp::js_string(src);
@@ -95,11 +100,15 @@ impl Context {
             imp::JSStringRelease(script);
             imp::JSStringRelease(url);
         }
+        let ctx = self.ctx as imp::JSContextRef;
         if !exc.is_null() {
-            let msg = imp::value_to_string(self.ctx as imp::JSContextRef, exc).unwrap_or_else(|| "（例外の内容を読めません）".into());
-            return Err(format!("{name}: {msg}"));
+            return Err(format!("{name}: {}", imp::exception_message(ctx, exc)));
         }
-        Ok(imp::value_to_string(self.ctx as imp::JSContextRef, v).unwrap_or_default())
+        // 結果を文字列にできない（Symbol・toString が投げる等）のは空文字の成功にしない = 呼び手が空の結果を読み違えない
+        imp::value_to_string(ctx, v).map_err(|e| {
+            let why = e.map(|x| imp::exception_message(ctx, x)).unwrap_or_else(|| "（理由を読めません）".into());
+            format!("{name}: 結果を文字列にできません: {why}")
+        })
     }
 }
 
@@ -143,6 +152,20 @@ mod tests {
         let e = c.eval("this is not js", "y.js").unwrap_err();
         assert!(e.contains("SyntaxError"), "{e}");
         // 例外の後も使える
+        assert_eq!(c.eval("'ok'", "z.js").unwrap(), "ok");
+    }
+
+    /// 結果を文字列にできない値は Err（空文字の Ok にしない）。その後も使える
+    #[test]
+    fn eval_errs_when_result_cannot_be_stringified() {
+        let c = Context::new().unwrap();
+        let e = c.eval("Symbol('s')", "sym.js").unwrap_err();
+        assert!(e.contains("sym.js") && e.contains("TypeError"), "{e}");
+        let e = c.eval("({ toString: function () { throw new Error('nope'); } })", "obj.js").unwrap_err();
+        assert!(e.contains("obj.js") && e.contains("nope"), "{e}");
+        assert!(c.eval("Object.create(null)", "bare.js").is_err());
+        // 空文字は文字列にできる値 = Ok
+        assert_eq!(c.eval("''", "empty.js").unwrap(), "");
         assert_eq!(c.eval("'ok'", "z.js").unwrap(), "ok");
     }
 }

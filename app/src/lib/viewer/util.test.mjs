@@ -33,6 +33,7 @@ import {
   bodySpans,
   fitScale,
   AUTO_MAX,
+  canvasBackingScale,
 } from "./util.ts";
 
 let n = 0;
@@ -749,6 +750,48 @@ test("fitScale: 幅 / ページ全体 / 自動（幅フィットを AUTO_MAX で
   assert.equal(fitScale({ ...base, mode: "width", pad: 0 }), 800 / 612);
   assert.equal(fitScale({ ...base, mode: "width", containerW: 10 }), 1 / 612); // 使える幅は 1px 未満にしない
   assert.equal(fitScale({ ...base, mode: "page", pageW: 0 }), 1);
+});
+
+// ---------- canvas の実寸 ----------
+// CSS の寸法 = PdfViewer の viewport（page.getViewport({ scale }) = PDF の pt × scale・300% = scale 3）
+test("canvasBackingScale: A4 / Letter は 300%・dpr 2 でも dpr のまま・A3 の 300% は下がり floor した総ピクセルが 2^25 以下・細長い頁は 1 辺が 32767 以下・割れない寸法は dpr", () => {
+  const MAXP = 2 ** 25;
+  const px = (w, h, dpr) => {
+    const s = canvasBackingScale(w, h, dpr);
+    return { s, w: Math.floor(w * s), h: Math.floor(h * s) };
+  };
+  // A4（595.28 × 841.89 pt）・Letter（612 × 792 pt）の 300% = 今と同じ canvas
+  for (const [w, h] of [[595.28 * 3, 841.89 * 3], [612 * 3, 792 * 3]]) {
+    assert.equal(canvasBackingScale(w, h, 2), 2, `${w}×${h} の dpr 2 が下がった`);
+    assert.equal(canvasBackingScale(w, h, 1), 1);
+  }
+  // A3（841.89 × 1190.55 pt）の 300%・dpr 2 = 上限で下がる
+  const a3 = px(841.89 * 3, 1190.55 * 3, 2);
+  assert.ok(a3.s < 2, `A3 の 300% の倍率が下がらない: ${a3.s}`);
+  assert.ok(a3.s > 1.9, `A3 の 300% の倍率が下がりすぎ: ${a3.s}`);
+  assert.ok(a3.w * a3.h <= MAXP, `A3 の 300% の総ピクセルが上限を超えた: ${a3.w}×${a3.h}`);
+  assert.ok(a3.w * a3.h > MAXP * 0.999, `A3 の 300% の総ピクセルが上限より小さすぎ: ${a3.w}×${a3.h}`);
+  // ちょうど上限に乗る寸法（floor の前に両辺が整数）でも超えない
+  const edge = px(5000, 10000, 2);
+  assert.ok(edge.w * edge.h <= MAXP, `ちょうど上限の寸法で超えた: ${edge.w}×${edge.h}`);
+  // 細長い頁: 長い辺が 32767 以下（総ピクセルより 1 辺の上限が効く）
+  const thin = px(100, 20000, 2);
+  assert.ok(thin.s < 2 && thin.h <= 32767 && thin.h >= 32766, `細長い頁の長い辺: ${thin.h}（倍率 ${thin.s}）`);
+  const wide = px(40000, 300, 2);
+  assert.ok(wide.w <= 32767 && wide.w >= 32766, `横に長い頁の長い辺: ${wide.w}`);
+  const thin300 = px(600 * 3, 40000 * 3, 2);
+  assert.ok(thin300.h <= 32767 && thin300.w * thin300.h <= MAXP, `細長い頁の 300%: ${thin300.w}×${thin300.h}`);
+  // dpr 1 の小さい頁は 1 のまま・dpr 3 の A4 300% は上限で下がる（3 のままだと 5357×7577 = 40.6M px）
+  assert.equal(canvasBackingScale(600, 800, 1), 1);
+  const a4dpr3 = px(595.28 * 3, 841.89 * 3, 3);
+  assert.ok(a4dpr3.s < 3 && a4dpr3.w * a4dpr3.h <= MAXP, `A4 の 300%・dpr 3: ${a4dpr3.w}×${a4dpr3.h}`);
+  // 割れない寸法 = dpr
+  for (const [w, h] of [[0, 800], [600, 0], [-1, 800], [600, -5], [NaN, 800], [600, NaN], [Infinity, 800], [600, Infinity], [0, 0]]) {
+    assert.equal(canvasBackingScale(w, h, 2), 2, `寸法 ${w}×${h} で dpr を返さない`);
+  }
+  // 上限は引数で変えられる（既定 = pdf.js のビューアの maxCanvasPixels 2^25・maxCanvasDim 32767）
+  assert.equal(canvasBackingScale(1000, 1000, 2, 1e6), 1);
+  assert.equal(canvasBackingScale(1000, 100, 2, 2 ** 25, 1000), 1);
 });
 
 console.log(`${n} tests passed`);

@@ -48,6 +48,15 @@ const copy = [...all];
 assert.deepEqual(sortBooks(all, "mtime").map((b) => b.id), ["b2", "b3", "b1"]);
 assert.deepEqual(sortBooks(all, "size").map((b) => b.id), ["b1", "b3", "b2"]);
 assert.deepEqual(sortBooks(all, "title").map((b) => b.id), ["b1", "b3", "b2"], "全角の Ｍ は半角の M と同じ位置（localeCompare ja）");
+// 題名の順の表（和文の照合 "ja"・数字は字の順・大小 / 全角半角は細かい差 = ｃｔ が CT の前・漢字は ja の並び）。引数を変えると並びが変わる
+{
+  const titles = ["第10章 腹部", "第2章 胸部", "第1章 頭部", "画像診断 10", "画像診断 2", "ＭＲＩ 入門", "MRI 入門", "mri 入門", "CT の基礎", "ｃｔ の基礎", "あたま", "アタマ", "頭", "2巻", "10巻", "1巻", "Zebra", "apple", "Ｂ本", "胸", "腹", "核医学", "放射線", "乳房", "肝"];
+  assert.deepEqual(
+    sortBooks(titles.map((t, i) => book(`t${i}`, t, "f")), "title").map((b) => b.title),
+    ["10巻", "1巻", "2巻", "apple", "Ｂ本", "ｃｔ の基礎", "CT の基礎", "mri 入門", "ＭＲＩ 入門", "MRI 入門", "Zebra", "あたま", "アタマ", "画像診断 10", "画像診断 2", "核医学", "肝", "胸", "第10章 腹部", "第1章 頭部", "第2章 胸部", "頭", "乳房", "腹", "放射線"],
+    "題名の順が変わった"
+  );
+}
 assert.deepEqual(all, copy, "引数の配列を変えた");
 
 // 最近開いた本 = 同じ本は先頭へ・別の本棚の同じパスは別の本・上限

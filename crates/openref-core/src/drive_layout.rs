@@ -126,7 +126,7 @@ fn place_named(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf> {
 /// macOS は `renamex_np(RENAME_EXCL)`（原子的）。EEXIST 以外の失敗（Drive の File Provider が RENAME_EXCL を扱えない等。
 /// 実機の Drive で何が返るかは未確認）は「無ければ rename」（従来の動き = 確認と rename の間は原子的でない）に落とす
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    rename_noreplace_with(from, to, rename_excl)
+    rename_noreplace_with(from, to, crate::util::renamex_excl)
 }
 
 /// [`rename_noreplace`] の本体。`excl` = 原子的な「無ければ rename」（試験で失敗を差し込む）
@@ -155,26 +155,6 @@ fn rename_noreplace_with(
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
     }
     std::fs::rename(from, to)
-}
-
-/// 原子的な「無ければ rename」。macOS 以外は Unsupported（黙って従来の動きへ）
-fn rename_excl(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let f = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-        let t = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: どちらも NUL 終端の C 文字列で、呼び出しの間生きている
-        if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
-            return Ok(());
-        }
-        Err(std::io::Error::last_os_error())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (from, to);
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
 }
 
 /// `strip_bidi` = 向きの制御を空と見なす前に落とす（`OpenCarrel/Library/` の名前だけ = 制御文字だけの著者は Unknown に）
