@@ -239,7 +239,7 @@ check("styleLocales は citeproc が実際に要求する名前とずれない�
   // 壊れた例は本当にエンジンが落ちること（上の分岐の対照）
   for (const dl of ["zz-ZZ-zz", "de-DE de-AT"]) {
     const xml = style("vancouver").replace("<style ", `<style default-locale="${dl}" `);
-    assert.throws(() => new OpenRefCite.CiteCore(CSL, xml, { "en-US": EN }).register([]), /language tag/i, dl);
+    assert.throws(() => new OpenRefCite.CiteCore(CSL, xml, { "en-US": EN }).register([]), RangeError, dl);
   }
 });
 
