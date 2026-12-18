@@ -183,6 +183,7 @@ export interface WikiHeading {
 export type WikiNav =
   | { kind: "page"; path: string; heading?: string }   // vault 内のページ・media（新規タブは newTab）
   | { kind: "item"; key: string; page?: number; att?: string } // openref://open?key=…
+  | { kind: "shelf"; shelf: string; path: string; page?: number } // openref://shelf?shelf=…&path=…&page=… = 本棚の本（いつも本のタブで開く）
   | { kind: "external"; url: string }                    // http(s) → wiki_open_url（既定のブラウザ）・mailto → open_external
   | { kind: "open"; abs: string; heading?: string }      // ホストの open に渡すファイル（vault 外の file:// を含む・安全の判定は wiki_open_path）。heading = 書かれた `#…`（参照フォルダのページから vault の中を指したときの着地）
   | { kind: "ref"; abs: string };                        // 参照フォルダの中の pdf / html / 画像 / 動画 / 音声 = 内蔵の表示で開く（wiki_read_ref）

@@ -57,6 +57,8 @@ run "csp toast" node app/src/lib/unhandled.test.mjs
 # 本棚: 純関数(検索 NFKC + AND・並び・dir の索引・上限つきの設定・asset の区間)と組立て(実部品 App.svelte + jsdom): 見出しのメニュー・タブの永続と復元・⌘N / ⌘A / Esc / `/` / ドロップの遮断・表紙と温め。
 # range = 読み手の読み方(偽の fetch): 1 区間の上限を Rust の MAX_LEN と結ぶ・素の GET を出さない・no-store・同時 16・閉じた後は呼ばない
 run "shelf tree" node app/src/lib/shelf/tree.test.mjs
+# 本棚の本へのリンク(openref://shelf?shelf=&path=&page=)の解釈(エンコード・+・NFC / NFD・絶対パスと .. の拒否・頁の形)・描画の分類・棚と本の引き当て(自動の棚が先・同じ名前・NFD)
+run "shelf link" node app/src/lib/shelf/link.test.mjs
 run "shelf" node app/src/lib/shelf/shelf.test.mjs
 run "shelf range" node app/src/lib/shelf/range.test.mjs
 run "shelf viewer" node app/src/lib/shelf/viewer.test.mjs

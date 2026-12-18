@@ -61,34 +61,35 @@ fi
 # 消す直前にもう一度: repo の target/ の直下の -dist のフォルダであること(symlink は辿らせない)
 if ! stage_ok "$STAGE" || [ -L "$STAGE" ] || [ -L target ]; then fail "stage を消さない: '$STAGE'"; fi
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bundle/bin" "$STAGE/bundle/word" "$STAGE/dl"
-printf '%s\n' "$VER" > "$STAGE/bundle/VERSION"
+# 組み立ての場所の名前は .noindex で終わらせる = Spotlight のアプリ検索に写しの .app を出さない
+mkdir -p "$STAGE/bundle.noindex/bin" "$STAGE/bundle.noindex/word" "$STAGE/dl"
+printf '%s\n' "$VER" > "$STAGE/bundle.noindex/VERSION"
 # ライセンス(本体の MIT と、同梱する第三者の部品の表記)を配布物にも入れる
-cp LICENSE THIRD-PARTY-NOTICES.md "$STAGE/bundle/"
-cp -R target/release/bundle/macos/OpenCarrel.app "$STAGE/bundle/OpenCarrel.app"
+cp LICENSE THIRD-PARTY-NOTICES.md "$STAGE/bundle.noindex/"
+cp -R target/release/bundle/macos/OpenCarrel.app "$STAGE/bundle.noindex/OpenCarrel.app"
 # 安全網: build した .app の版が配る版と同じこと
-PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE/bundle/OpenCarrel.app/Contents/Info.plist")"
+PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE/bundle.noindex/OpenCarrel.app/Contents/Info.plist")"
 if [ "$PLIST_VER" != "$VER" ]; then
   fail "Info.plist CFBundleShortVersionString($PLIST_VER) != $VER"
 fi
 JIT_PLIST=crates/openref-connectd/entitlements.plist
 for bin in openref openref-mcp openref-connectd; do
-  cp "target/release/$bin" "$STAGE/bundle/bin/$bin"
+  cp "target/release/$bin" "$STAGE/bundle.noindex/bin/$bin"
   # connectd だけ JIT を許す(Word の整形 = JavaScriptCore の citeproc。Apple Silicon のシステムの JavaScriptCore は
   # allow-jit の entitlement が無いプロセスでは JIT を切る = 整形が数倍遅い)。hardened runtime は付けない
   if [ "$bin" = openref-connectd ]; then
-    codesign --force -s - --entitlements "$JIT_PLIST" "$STAGE/bundle/bin/$bin"
+    codesign --force -s - --entitlements "$JIT_PLIST" "$STAGE/bundle.noindex/bin/$bin"
   else
-    codesign --force -s - "$STAGE/bundle/bin/$bin"
+    codesign --force -s - "$STAGE/bundle.noindex/bin/$bin"
   fi
-  codesign -v "$STAGE/bundle/bin/$bin"
+  codesign -v "$STAGE/bundle.noindex/bin/$bin"
 done
 # 安全網: connectd の署名に allow-jit が載っていること(載らなくても動くが黙って遅くなる)
-codesign -d --entitlements - --xml "$STAGE/bundle/bin/openref-connectd" 2>/dev/null \
+codesign -d --entitlements - --xml "$STAGE/bundle.noindex/bin/openref-connectd" 2>/dev/null \
   | python3 -c 'import plistlib, sys; sys.exit(0 if plistlib.loads(sys.stdin.buffer.read() or b"<plist><dict/></plist>").get("com.apple.security.cs.allow-jit") is True else 1)' \
   || fail "openref-connectd の署名に com.apple.security.cs.allow-jit が無い($JIT_PLIST)"
 # 安全網: 4 つのバイナリに build した人のホームのパスが無いこと(--no-build で普段の build を組み立てたときもここで止まる)
-for bin in "$STAGE/bundle/OpenCarrel.app/Contents/MacOS/openref-app" "$STAGE/bundle/bin/openref" "$STAGE/bundle/bin/openref-mcp" "$STAGE/bundle/bin/openref-connectd"; do
+for bin in "$STAGE/bundle.noindex/OpenCarrel.app/Contents/MacOS/openref-app" "$STAGE/bundle.noindex/bin/openref" "$STAGE/bundle.noindex/bin/openref-mcp" "$STAGE/bundle.noindex/bin/openref-connectd"; do
   [ -f "$bin" ] || fail "検査するバイナリが無い: $bin"
   N="$(strings "$bin" | grep -c -F "$HOME/" || true)"
   if [ "$N" != 0 ]; then
@@ -96,12 +97,12 @@ for bin in "$STAGE/bundle/OpenCarrel.app/Contents/MacOS/openref-app" "$STAGE/bun
   fi
 done
 # 拡張の試験(extension/tests)は配布しない = 利用者に要らない(公開 repo には残る = CI が回す)
-rsync -a --exclude ".DS_Store" --exclude "/tests" extension/ "$STAGE/bundle/extension/"
-scripts/bundle-word.sh "$STAGE/bundle/word"  # OpenRef.dotm + OpenRef Dialog.app
+rsync -a --exclude ".DS_Store" --exclude "/tests" extension/ "$STAGE/bundle.noindex/extension/"
+scripts/bundle-word.sh "$STAGE/bundle.noindex/word"  # OpenRef.dotm + OpenRef Dialog.app
 # Tauri は bundle 全体を署名しないため ad-hoc で締め直す(無署名配布でも codesign -v を通す)
-codesign --force --deep -s - "$STAGE/bundle/OpenCarrel.app"
-codesign -v "$STAGE/bundle/OpenCarrel.app"
-tar -czf "$STAGE/dl/openref-macos-arm64.tar.gz" -C "$STAGE/bundle" VERSION LICENSE THIRD-PARTY-NOTICES.md OpenCarrel.app bin extension word
+codesign --force --deep -s - "$STAGE/bundle.noindex/OpenCarrel.app"
+codesign -v "$STAGE/bundle.noindex/OpenCarrel.app"
+tar -czf "$STAGE/dl/openref-macos-arm64.tar.gz" -C "$STAGE/bundle.noindex" VERSION LICENSE THIRD-PARTY-NOTICES.md OpenCarrel.app bin extension word
 # 安全網: tar にライセンスの 2 つが repo と同じ中身で入っていること
 python3 scripts/check-licenses.py --tarball "$STAGE/dl/openref-macos-arm64.tar.gz" || fail "配布の tar のライセンスの表記が足りない"
 

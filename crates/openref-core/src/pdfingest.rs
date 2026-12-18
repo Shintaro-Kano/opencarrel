@@ -6,7 +6,8 @@
 //! 無ければ不採用 → stub（import_note に理由）。本文が文字化け / 和文が主（CJK 比率）なら照合できないので
 //! 従来どおり採用（lenient）。**後続候補を自動採用する経路は持たない**: 参考文献欄の DOI はその論文の題名も
 //! 文献リストに載っているのでガードを通ってしまい、自分の DOI の代わりに採用される（別論文の書誌を
-//! 付けるキメラレコードになる）。resolver の失敗（doi.org 404 等）も後続へ進まない（GUI / CLI は Err・
+//! 付けるキメラレコードになる）。resolver の失敗（doi.org 404 等）も後続へ進まない（同じ候補の末尾に次の語が
+//! 繋がった形だけ 1 度引き直す = `resolve_first`。GUI / CLI は Err・
 //! connectd = `stub_on_fail=false` は `NoIdentifier` + `fail` で受けて stub にする）。
 //! 実際の論文 PDF での一度きりの測定（試験としては残していない）:
 //! 先頭 DOI = item の DOI、全文ガードの誤拒否 0
@@ -337,7 +338,7 @@ fn identify(net: &dyn Lookup, ex: &pdftools::Extracted, opts: &IngestOpts) -> Re
     // 先頭の識別子 1 件だけ（後続候補は見ない）。解決失敗は Err（connectd は stub にする）
     let (resolved, reason): (Option<Resolved>, Option<String>) = match find_ids_in_text(&text) {
         Some(input) => {
-            let r = net.resolve(&input)?;
+            let (input, r) = resolve_first(net, input)?;
             let title = model::s(&r.csl, "title").unwrap_or("");
             match guard_first_candidate(title, &text, lenient) {
                 Guard::Accept => (Some(r), None),
@@ -667,6 +668,34 @@ pub fn find_ids_in_text(text: &str) -> Option<resolver::AddInput> {
         return Some(resolver::AddInput::Doi(d));
     }
     find_pmid_in_text(text).map(resolver::AddInput::Pmid)
+}
+
+/// 先頭の識別子を resolver に掛ける。失敗し、DOI の末尾が「`.` + 英字だけ」なら、その語を落とした形で 1 度だけ引き直す:
+/// 内蔵の抽出は文末の `.` と次の語を空白なしで繋ぐことがある（PMC の author manuscript の
+/// 「doi:10.1001/jama.2016.0518.」+「Author manuscript」→ `10.1001/jama.2016.0518.Author` = doi.org が 404）。
+/// 同じ候補の読み直しで、後続候補へは進まない。採用は呼び手の題名ガードが決める。引き直しも失敗なら最初のエラーを返す
+fn resolve_first(net: &dyn Lookup, input: resolver::AddInput) -> Result<(resolver::AddInput, Resolved)> {
+    let first = match net.resolve(&input) {
+        Ok(r) => return Ok((input, r)),
+        Err(e) => e,
+    };
+    let alt = match &input {
+        resolver::AddInput::Doi(d) => glued_word_stripped(d).map(|s| resolver::AddInput::Doi(s.to_string())),
+        resolver::AddInput::Pmid(_) => None,
+    };
+    let Some(alt) = alt else { return Err(first) };
+    match net.resolve(&alt) {
+        Ok(r) => Ok((alt, r)),
+        Err(_) => Err(first),
+    }
+}
+
+/// DOI の末尾の「`.` + 英字だけの語（2 字以上）」を落とした形（`10.1001/jama.2016.0518.Author` → `10.1001/jama.2016.0518`）。
+/// 当てはまらない・落とすと suffix が残らないなら None。1 字は語と見ない（`….02049.x` で終わる DOI は実在する）
+fn glued_word_stripped(doi: &str) -> Option<&str> {
+    let (head, tail) = doi.rsplit_once('.')?;
+    let (_, suffix) = head.split_once('/')?;
+    (!suffix.is_empty() && tail.len() >= 2 && tail.chars().all(|c| c.is_ascii_alphabetic())).then_some(head)
 }
 
 /// 本文中の DOI の候補（取込の識別子抽出と、取得物の同一性照合 `pdffetch` が同じ規則を使う）
@@ -1519,6 +1548,26 @@ mod tests {
                 kind: Some("journal-article".into()),
             }])
         }
+    }
+
+    /// 文末の `.` に次の語が繋がった DOI（PMC の author manuscript）: 語を落として引き直し、題名ガードを通って登録。
+    /// 引き直しも失敗なら最初のエラー・題名が本文に無ければ不採用（後続候補へは進まない）
+    #[test]
+    fn glued_word_after_doi_is_retried_once() {
+        assert_eq!(glued_word_stripped("10.1001/jama.2016.0518.Author"), Some("10.1001/jama.2016.0518"));
+        for keep in ["10.1148/rg.250127", "10.1002/14651858.CD012345.pub2", "10.1016/j.cell.2020.01.001", "10.1111/j.1365-2796.2008.02049.x", "10.1000/.Author", "10.1000"] {
+            assert_eq!(glued_word_stripped(keep), None, "{keep}");
+        }
+        let ex = |t: &str| pdftools::Extracted { pages: vec![t.to_string()], backend: "builtin", info_title: None };
+        let opts = IngestOpts::default();
+        let Ok((r, why)) = identify(&no_gate(), &ex(&format!("{T1} Brandao AC doi:10.1148/rg.250127.Author manuscript")), &opts) else { panic!("解決できるはず") };
+        assert_eq!(model::s(&r.expect("引き直して確定").csl, "DOI"), Some("10.1148/rg.250127"));
+        assert_eq!(why, None);
+        let e = identify(&no_gate(), &ex(&format!("{T1} doi:10.7777/none.Author manuscript")), &opts).err().expect("引き直しも失敗");
+        assert!(e.to_string().contains("10.7777/none.Author"), "最初のエラーを返す: {e}");
+        let Ok((r, why)) = identify(&no_gate(), &ex("An Unrelated Title About Kidneys doi:10.1148/rg.250127.Author manuscript"), &opts) else { panic!("解決できるはず") };
+        assert!(r.is_none());
+        assert!(why.unwrap().contains("DOI 10.1148/rg.250127 の題名"), "理由は引き直した DOI で出す");
     }
 
     fn no_gate() -> Stub {

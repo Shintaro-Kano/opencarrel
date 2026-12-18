@@ -1024,6 +1024,11 @@ export const en: Record<string, string> = {
   "本棚のタブ": "Shelf tabs:",
   "枚を開けません（履歴に無い本棚・保存値が壊れている）": "could not be opened (not in the history, or the saved value is broken)",
   "本棚の履歴を読めません": "Cannot read the bookshelf history",
+  "本棚が見つかりません: {name}": "No bookshelf named: {name}",
+  "同じ名前の本棚が 2 つあるので開けません: {name}": "Two bookshelves have the same name, so the link cannot be opened: {name}",
+  "本棚のフォルダが見えません: {name}": "Cannot see the bookshelf folder: {name}",
+  "本棚「{name}」にこの本がありません: {p}": "This book is not on the bookshelf “{name}”: {p}",
+  "この本は {n} 頁までです": "This book has only {n} pages",
   // 本棚: 本の取り寄せ・この Mac に全部置く
   "取り寄せ中": "Downloading",
   "この本をクラウドから取り寄せています（読み終えると頁送りが速くなります）": "Downloading this book from the cloud (page turns get faster once all of it is here)",

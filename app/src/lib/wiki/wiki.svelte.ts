@@ -31,6 +31,7 @@ import type {
 import { dirty, discardEdit, dropPaths, ed, leave, setNotice, setOnSaved, stopEdit, strandEdit } from "./edit.svelte";
 import { errText } from "../err";
 import { cite } from "./cite.svelte"; // 文献の引用の窓（WikiCite）= モーダル
+import { openShelfLink } from "../shelf/shelf.svelte";
 
 // 読み取り専用の大きな配列（木の 1 万件・検索の結果・箱・tag）は $state.raw = 丸ごと置き換えるだけ（push / splice しない = grep で確認）。
 // wk の深い proxy に入れると読むたびに要素まで proxy に包まれる（1 万件の木の組み直しごと）ので、wk には getter / setter で見せる
@@ -1536,6 +1537,10 @@ export async function navigate(nav: WikiNav, newTab = false) {
       case "item":
         // 頁の指定（page / att）は未対応。ここでは LIBRARY に出すだけ
         await reveal(nav.key);
+        return;
+      case "shelf":
+        // 本棚の本は本のタブで開く（newTab は見ない = 同じ本のタブがあれば前に出す）。開けない理由は openShelfLink が toast に出す
+        await openShelfLink({ shelf: nav.shelf, path: nav.path, page: nav.page ?? null });
         return;
       case "external":
         // http(s) は wiki_open_url（Rust が http(s) か検査して既定のブラウザで開く）。mailto 等は open_external

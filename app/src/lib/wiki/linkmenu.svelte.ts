@@ -49,6 +49,11 @@ export function toWikiNav(n: Nav): WikiNav | null {
       if (n.att) v.att = n.att;
       return v;
     }
+    case "shelf": {
+      const v: WikiNav = { kind: "shelf", shelf: n.shelf, path: n.path };
+      if (n.page != null) v.page = n.page;
+      return v;
+    }
     case "ext":
       return { kind: "external", url: n.url };
     case "open":
@@ -76,7 +81,7 @@ export interface LinkCtx {
     md のページ = 開く / 新しいタブで開く。md 以外（PDF・html・画像等 = いつも自分のタブで開く）と参照フォルダのファイル = 開く / 外部のアプリで開く。
     参照フォルダのページ（描画の root がワークスペースでない）から指す md は、ワークスペースの中ならそのページ（開く / 新しいタブで開く）・
     外ならホストが開く = 外部のアプリで開く だけ（クリックと同じ）。
-    内蔵で開けないファイル = 外部のアプリで開く。文献 = LIBRARY に表示（いつも新しいタブ）。URL = ブラウザで開く。同じページの見出し = 移動 */
+    内蔵で開けないファイル = 外部のアプリで開く。文献 = LIBRARY に表示（いつも新しいタブ）。本棚の本 = 開く。URL = ブラウザで開く。同じページの見出し = 移動 */
 export function linkItems(n: Nav, written: string, c: LinkCtx): (LinkMenuItem | null)[] {
   const copy: LinkMenuItem = { label: t("リンクをコピー"), run: () => copyText(written) };
   const tail = written ? [null, copy] : [];
@@ -104,6 +109,9 @@ export function linkItems(n: Nav, written: string, c: LinkCtx): (LinkMenuItem | 
     }
     case "item":
       return [open(t("LIBRARY に表示")), ...tail];
+    case "shelf":
+      // 本棚の本 = いつも本のタブ（同じ本のタブがあれば前に出す）= 「新しいタブで開く」は出さない
+      return [open(t("開く")), ...tail];
     case "ext":
       return [open(t("ブラウザで開く")), ...tail];
     case "anchor":

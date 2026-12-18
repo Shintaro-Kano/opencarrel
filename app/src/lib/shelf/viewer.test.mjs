@@ -2036,5 +2036,137 @@ const enter = (input) => input.dispatchEvent(new KeyboardEvent("keydown", { key:
   tests++;
 }
 
+// リンクで頼まれた頁（sh.goto）: 開くときは覚えている読書位置より先・着いた頁が新しい読書位置・使った頼みは消える・
+// 開いているタブへのリンクは前面に来てから移る（後ろの間は移らない）・同じ頁をもう一度でも移る・範囲の外は移らずに知らせる（開くときは読書位置から）・
+// 別の本への頼みでは動かない
+{
+  const SH = await import("./shelf.svelte.ts");
+  const desc = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetTop");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", { configurable: true, get() { const p = Number(this.dataset?.page); return p ? (p - 1) * 812 : 0; } });
+  const top = (n) => (n - 1) * 812 - 12;
+  const bk = { ...book, id: "bgoto" };
+  const props = { book: bk, onClose() {}, get front() { return !app.dropActive; } };
+  const poke = async () => {
+    flushSync();
+    await sleep(5);
+    flushSync();
+  };
+  SH.saveBookPos("bgoto", 7);
+  SH.sh.goto = { bgoto: 12 };
+  app.dropActive = false;
+  scrolls = [];
+  document.body.replaceChildren();
+  let v = mount(ShelfViewer, { target: document.body, props });
+  await waitFor(() => el(20));
+  await sleep(10);
+  assert.ok(scrolls.includes(top(12)), `開くときに頼んだ頁へ移らない: ${scrolls}`);
+  assert.ok(!scrolls.includes(top(7)), `頼んだ頁より読書位置を使った: ${scrolls}`);
+  assert.equal(SH.bookPos("bgoto"), 12, "着いた頁が読書位置にならない");
+  assert.equal(SH.sh.goto.bgoto, undefined, "使った頼みが残った");
+  assert.equal(document.querySelector('.sh-v-bar input[aria-label="ページ番号"]').value, "12", "頁の欄が着いた頁でない");
+  // 開いているタブ（後ろ）へのリンク: 後ろの間は移らない・前面に来たら移る
+  app.dropActive = true;
+  await poke();
+  scrolls = [];
+  SH.sh.goto = { bgoto: 3 };
+  await poke();
+  assert.deepEqual(scrolls, [], "後ろのタブが移った");
+  assert.equal(SH.sh.goto.bgoto, 3, "後ろの間に頼みを使った");
+  app.dropActive = false;
+  await poke();
+  assert.ok(scrolls.includes(top(3)), `前面に来ても頼んだ頁へ移らない: ${scrolls}`);
+  assert.equal(SH.bookPos("bgoto"), 3);
+  assert.equal(SH.sh.goto.bgoto, undefined);
+  // 前面のまま同じ頁をもう一度
+  scrolls = [];
+  SH.sh.goto = { bgoto: 3 };
+  await poke();
+  assert.ok(scrolls.includes(top(3)), "同じ頁のリンクをもう一度踏んで移らない");
+  // 範囲の外: 移らない・知らせる・読書位置はそのまま
+  scrolls = [];
+  app.toast = "";
+  SH.sh.goto = { bgoto: 21 };
+  await poke();
+  assert.deepEqual(scrolls, [], "範囲の外の頁へ移った");
+  assert.match(app.toast, /この本は 20 頁までです/, "範囲の外を知らせない");
+  assert.equal(SH.bookPos("bgoto"), 3, "範囲の外の頁を読書位置にした");
+  // 別の本への頼みでは動かない（その本の頼みは残る）
+  scrolls = [];
+  SH.sh.goto = { other: 5 };
+  await poke();
+  assert.deepEqual(scrolls, [], "別の本への頼みで移った");
+  assert.equal(SH.sh.goto.other, 5);
+  unmount(v);
+  // 開くときに範囲の外: 知らせて読書位置から
+  SH.sh.goto = { bgoto: 99 };
+  app.toast = "";
+  scrolls = [];
+  document.body.replaceChildren();
+  v = mount(ShelfViewer, { target: document.body, props });
+  await waitFor(() => el(20));
+  await sleep(10);
+  assert.match(app.toast, /この本は 20 頁までです/, "開くときの範囲の外を知らせない");
+  assert.ok(scrolls.includes(top(3)), `範囲の外のとき読書位置から開かない: ${scrolls}`);
+  assert.equal(SH.sh.goto.bgoto, undefined, "範囲の外の頼みが残った");
+  unmount(v);
+  SH.sh.goto = {};
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", desc);
+  tests++;
+}
+
+// リンクの頁へ移るのは最初の位置（枠の寸法 = 幅合わせの倍率）が決まった後だけ: 読み込みの途中（status が ready になった直後・倍率を合わせる前）に
+// 開いているタブの側の道で移らない（offsetTop は枠の高さから = 倍率を合わせる前の位置へ移ると、ずれた所へ着く）
+{
+  const SH = await import("./shelf.svelte.ts");
+  const desc = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetTop");
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", { configurable: true, get() { const p = Number(this.dataset?.page); return p ? (p - 1) * parseFloat(this.style.height) : 0; } });
+  SH.sh.goto = { bplaced: 6 };
+  app.dropActive = false;
+  scrolls = [];
+  document.body.replaceChildren();
+  const v = mount(ShelfViewer, { target: document.body, props: { book: { ...book, id: "bplaced" }, onClose() {}, front: true } });
+  await waitFor(() => el(20));
+  await sleep(10);
+  const want = 5 * parseFloat(el(6).style.height) - 12;
+  assert.ok(parseFloat(el(6).style.height) !== 800, "前提: 倍率を合わせても枠の高さが変わらない");
+  assert.ok(scrolls.length > 0 && scrolls.every((y) => y === want), `倍率を合わせる前の位置へ移った: ${scrolls}（正 ${want}）`);
+  unmount(v);
+  SH.sh.goto = {};
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetTop", desc);
+  tests++;
+}
+
+// 読み手が片付く（読み込みの失敗・閉じる）とき、その本のリンクの頁の頼みを消す（後で手で開いたときにその頁へ飛ばない・読書位置を上書きしない）
+{
+  const SH = await import("./shelf.svelte.ts");
+  const real = globalThis.__pdf;
+  let rng = null;
+  globalThis.__pdf = (o) => ((rng = o.range), real(o));
+  // 頼みを使う前（1 ページ目を待っている間）に読み込みが失敗
+  SH.sh.goto = { bfail: 9, other: 2 };
+  gate = never();
+  document.body.replaceChildren();
+  let v = mount(ShelfViewer, { target: document.body, props: { book: { ...book, id: "bfail" }, onClose() {}, front: true } });
+  await waitFor(() => rng);
+  rng.requestDataRange(0, 100); // 既定の fetch は 1 byte = 長さが足りない → 失敗の画面
+  await waitFor(() => document.querySelector(".sh-v-err"));
+  assert.equal(SH.sh.goto.bfail, undefined, "読み込みが失敗しても頼みが残った");
+  assert.equal(SH.sh.goto.other, 2, "別の本の頼みまで消した");
+  unmount(v);
+  // 頼みを使う前に閉じた
+  rng = null;
+  SH.sh.goto = { bclose: 4 };
+  document.body.replaceChildren();
+  v = mount(ShelfViewer, { target: document.body, props: { book: { ...book, id: "bclose" }, onClose() {}, front: true } });
+  await waitFor(() => rng);
+  assert.equal(SH.sh.goto.bclose, 4, "前提: 開いている間に頼みが消えた");
+  unmount(v);
+  assert.equal(SH.sh.goto.bclose, undefined, "閉じても頼みが残った");
+  gate = null;
+  SH.sh.goto = {};
+  globalThis.__pdf = real;
+  tests++;
+}
+
 console.log(`shelf viewer: ok (${tests} tests)`, globalThis.__shelfStats ?? "");
 process.exit(0);

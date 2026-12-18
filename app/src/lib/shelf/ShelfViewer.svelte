@@ -18,7 +18,7 @@
   import PaneToggle from "../PaneToggle.svelte";
   import { t } from "../i18n.svelte";
   import { composing } from "../input";
-  import { app, modalOpen, toggleDetail } from "../state.svelte";
+  import { app, modalOpen, toast, toggleDetail } from "../state.svelte";
   import OutlineTab from "../viewer/OutlineTab.svelte";
   import { openPdf } from "../viewer/pdfdoc";
   import { calibrateTextLayer, glyphMeasure, readTextContent } from "../viewer/textlayer";
@@ -30,7 +30,7 @@
   import { AssetRangeTransport, CHUNK, probeLength, StallError } from "./rangeTransport";
   import ShelfInfo from "./ShelfInfo.svelte";
   import { shelfIpc } from "./ipc";
-  import { bookPos, openExternal, pullClosed, pullReopened, revealBook, saveBookPos, sh } from "./shelf.svelte";
+  import { bookPos, openExternal, pullClosed, pullReopened, revealBook, saveBookPos, sh, takeGoto } from "./shelf.svelte";
   import { bookPlace, type ShelfBookTab } from "./tree";
 
   let { book, front, onClose }: { book: ShelfBookTab; front: boolean; onClose: () => void } = $props();
@@ -46,6 +46,8 @@
   let currentPage = $state(1);
   let pageInput = $state("1");
   let status = $state<"loading" | "ready" | "error">("loading");
+  /** 開いた後の最初の位置（リンクの頁 / 読書位置）へ移り終えた。それまでのリンクの頁は load が使う（枠の寸法が決まる前に移らない） */
+  let placed = $state(false);
   let errorMsg = $state("");
   /** 開く途中で 503 を待った・未ダウンロードの本 = クラウド（Google Drive 等）から取り寄せている（開いている間の文を替える） */
   let fetching = $state(false);
@@ -166,6 +168,7 @@
   function fail(e: unknown) {
     if (disposed) return;
     status = "error";
+    takeGoto(b.id); // 読めなかった = リンクの頁の頼みを残さない（再試行・後で開き直したときに飛ばない）
     // 検索を止めて右ペインを情報へ戻すのは下の $effect.pre（status = error を見る）。失敗の画面から全ページを読み直さない・目次は ready の間だけ
     errorMsg =
       e instanceof StallError
@@ -206,8 +209,13 @@
       effectiveScale = computeScale();
       await tick();
       setupObserver();
-      const page = bookPos(b.id);
-      if (page > 1 && page <= pageCount) scrollToPage(page);
+      // リンクで頼まれた頁が先（範囲の外なら知らせて読書位置から）
+      const want = takeGoto(b.id);
+      if (want === null || !gotoPage(want)) {
+        const page = bookPos(b.id);
+        if (page > 1 && page <= pageCount) scrollToPage(page);
+      }
+      placed = true;
       if (untrack(() => front)) scroller?.focus({ preventScroll: true });
     } catch (e) {
       if (live()) fail(e);
@@ -254,6 +262,7 @@
     doc = null;
     void task?.destroy().catch(() => {});
     pageCount = 0;
+    placed = false;
     currentPage = 1;
     pageInput = "1";
     fetching = false;
@@ -898,6 +907,30 @@
     scrollToPage(Math.min(pageCount, Math.max(1, page)));
   }
 
+  /** リンクで頼まれた頁へ移り、そこを読書位置に。範囲の外なら移らずに知らせる（false） */
+  function gotoPage(n: number): boolean {
+    if (n > pageCount) {
+      toast(`⚠ ${t("この本は {n} 頁までです").replace("{n}", String(pageCount))}`);
+      return false;
+    }
+    scrollToPage(n);
+    currentPage = n;
+    pageInput = String(n);
+    clearTimeout(saveTimer);
+    saveBookPos(b.id, n);
+    return true;
+  }
+
+  // 開いているタブへのリンク: 前面に来て、最初の位置へ移り終えていれば頼まれた頁へ（読み込み中なら load が使う）
+  $effect(() => {
+    const want = sh.goto[b.id];
+    if (want === undefined || !front || !placed || status !== "ready") return;
+    untrack(() => {
+      takeGoto(b.id);
+      gotoPage(want);
+    });
+  });
+
   /** 寿命の診断（試験が読む）: 守っている層の数・検索の文書が生きているか・持っているページの文字の数 */
   export function debugState() {
     return { guardLayers: guard.size, reader: !!reader, texts: texts.filter(Boolean).length, phase };
@@ -1060,6 +1093,7 @@
       clearTimeout(textTimer);
       textQueue.clear();
       pullClosed(b.root, b.id);
+      takeGoto(b.id); // 閉じた = 使わなかったリンクの頁の頼みを残さない
       if (pageCount) saveBookPos(b.id, currentPage);
       observer?.disconnect();
       keeper?.disconnect();

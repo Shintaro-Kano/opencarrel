@@ -36,7 +36,10 @@ const fold = (root, dir, books, children = []) => ({
   children,
   totalBooks: books.length + children.reduce((n, c) => n + c.totalBooks, 0),
 });
+/** 場面ごとの木（root → 木）。無ければ下の既定の木 */
+const extraTrees = {};
 const treeOf = (root) => {
+  if (extraTrees[root]) return extraTrees[root];
   if (root === OTHER) return fold(root, "", [mkBook(root, "", "別の本")]);
   const sub = fold(root, "腹部/肝臓", [mkBook(root, "腹部/肝臓", "肝臓の画像")]);
   const abd = fold(root, "腹部", [mkBook(root, "腹部", "腹部 CT", 9, 5)], [sub]);
@@ -56,6 +59,7 @@ let shelves = [
 let thumbGate = null; // Promise = shelf_thumb の応答を止める
 let thumbStep = null; // 配列 = shelf_thumb を 1 本ずつ流す（試験が resolve を呼ぶ）
 let switchGate = null; // Promise = shelf_switch_root の応答を止める
+let treeHold = null; // {root, gate} = その root の shelf_tree の応答を（読んだ時点の木のまま）止める
 let pickGate = null; // Promise = shelf_open_root（native のフォルダの選択）の応答を止める
 let pickFails = false; // shelf_open_root が失敗する
 const BROKEN = "読めない: CloudStorage の readdir が拒否されました"; // 開けない本棚の Rust の文（Drive の CloudStorage は TCC で readdir を拒否されうる）
@@ -91,10 +95,12 @@ const inv = fakeInvoke(calls, {
     if (statusFails) throw new Error("読めない");
     return statusNull ? null : { shelves };
   },
-  shelf_tree: (a) => {
+  shelf_tree: async (a) => {
     // 走査の失敗の文は渡した root をそのまま含む（core wiki::check_root_as の「本棚のフォルダに <root> は使えません（理由）」と同じ形）
     if (switchFails.has(a.root)) throw new Error(`本棚のフォルダに ${a.root} は使えません（見つかりません）`);
-    return { root: a.root, dir: null, tree: treeOf(a.root), unreadable: 0, used_find: false, thumbs_dir: "/thumbs", ...(scannedAt !== null ? { scanned_at: scannedAt } : {}) };
+    const r = { root: a.root, dir: null, tree: treeOf(a.root), unreadable: 0, used_find: false, thumbs_dir: "/thumbs", ...(scannedAt !== null ? { scanned_at: scannedAt } : {}) };
+    if (treeHold?.root === a.root) await treeHold.gate; // 読んだ時点の木を返すまで待たせる（走査し直す途中の古い読み）
+    return r;
   },
   shelf_thumb: async (a) => {
     await thumbGate;
@@ -144,6 +150,7 @@ const S = await import("../state.svelte.ts");
 const H = await import("./shelf.svelte.ts");
 const W = await import("../wiki/wiki.svelte.ts");
 const M = await import("../mode.svelte.ts");
+const LM = await import("../wiki/linkmenu.svelte.ts");
 const { mount, flushSync } = await import("svelte");
 const { default: App } = await import("../../App.svelte");
 
@@ -1829,6 +1836,220 @@ await settle();
   await H.openBook(ROOT, ep);
   await settle();
   assert.equal(S.app.tabs.filter((t) => t.shelfBook?.path === ep.path).length, 1, "同じ EPUB のタブが 2 枚になった");
+  tests++;
+}
+
+// Note のページ・チャットの返答のリンク（openref://shelf?shelf=&path=&page=）で本を開く = Note の遷移（navigate）の本棚の種類。
+// 棚 = 置き場の Shelf/ の直下の棚が先・同じ順位に同じ名前が 2 つなら開かない・無い棚・見えない棚（履歴の灰色 / 走査の失敗 = 親のパスは出さない）。
+// 本 = 走査の結果から相対パス（無い本は開かない）・1 冊として表示の棚の original.pdf・同じ本のタブは前に出す（頁の頼みは読み手へ）・
+// EPUB は頁を見ない。右クリックの項目は「開く」と「リンクをコピー」
+{
+  await reset();
+  globalThis.__books = [];
+  const AUTO = "/d/OpenCarrel/Shelf/本の棚"; // 履歴の ROOT と同じ名前の自動の棚
+  const MAG = "/r/雑誌の棚";
+  const EP = "/r/小説の棚";
+  const saved = shelves;
+  const row = (root, o = {}) => ({ root, name: root.slice(root.lastIndexOf("/") + 1), last_used: 0, exists: true, collapse_single: false, issue_titles: false, aliases: {}, ...o });
+  extraTrees[MAG] = fold(MAG, "2025-01", [{ id: "mag-1", title: "記事_1", path: `${MAG}/2025-01/記事_1/original.pdf`, size: 1, mtime: 1, folder: "2025-01" }]);
+  extraTrees[MAG] = fold(MAG, "", [], [extraTrees[MAG]]);
+  extraTrees[EP] = fold(EP, "", [{ id: "ep-1", title: "物語", path: `${EP}/物語.epub`, size: 1, mtime: 1, folder: "小説の棚" }]);
+  const go = async (shelf, path, page) => {
+    S.app.toast = "";
+    await W.navigate(page === undefined ? { kind: "shelf", shelf, path } : { kind: "shelf", shelf, path, page });
+    await settle();
+  };
+  const bookTabs = () => S.app.tabs.filter((t) => t.shelfBook).map((t) => t.shelfBook.path);
+  const MRI = "神経/ＭＲＩ 入門.pdf";
+
+  // 自動の棚が先（履歴に同じ名前の棚があっても）・頁は読み手への頼みに（読書位置より先）・最近開いた本に入る
+  shelves = [...saved, row(AUTO, { auto: true }), row(MAG), row(EP)];
+  await go("本の棚", MRI, 5);
+  assert.equal(S.frontShelfBook()?.path, `${AUTO}/${MRI}`, "自動の棚の本を開かない");
+  assert.deepEqual(globalThis.__books, [`${AUTO}/${MRI}`]);
+  assert.equal(H.sh.goto[`id-${AUTO}/${MRI}`], 5, "頁の頼みが読み手へ渡らない");
+  assert.ok(called("shelf_tree").some((c) => c.args.root === AUTO), "走査の結果（asset の許可）を読まない");
+  assert.deepEqual(H.sh.recent[0], { root: AUTO, path: `${AUTO}/${MRI}` }, "最近開いた本に入らない");
+  assert.equal(S.app.toast, "");
+  // 同じ本へもう一度（別の頁）= タブは増えず、前に出して頁の頼みだけ替える
+  await S.openTab({ kind: "all" });
+  await settle();
+  await go("本の棚", MRI, 9);
+  assert.deepEqual(bookTabs(), [`${AUTO}/${MRI}`], "同じ本のタブが 2 枚になった");
+  assert.equal(S.frontShelfBook()?.path, `${AUTO}/${MRI}`, "開いている本のタブを前に出さない");
+  assert.equal(H.sh.goto[`id-${AUTO}/${MRI}`], 9);
+  H.sh.goto = {};
+  // 頁なし = 頼みを作らない
+  await go("本の棚", "総論.pdf");
+  assert.equal(S.frontShelfBook()?.path, `${AUTO}/総論.pdf`);
+  assert.deepEqual(H.sh.goto, {}, "頁なしで頼みを作った");
+
+  // 自動の棚が無ければ履歴の棚
+  shelves = [...saved, row(MAG), row(EP)];
+  await go("本の棚", MRI, 2);
+  assert.equal(S.frontShelfBook()?.path, `${ROOT}/${MRI}`, "履歴の棚の本を開かない");
+  H.sh.goto = {};
+
+  // 1 冊として表示の棚: original.pdf までの相対パス
+  await go("雑誌の棚", "2025-01/記事_1/original.pdf", 3);
+  assert.equal(S.frontShelfBook()?.path, `${MAG}/2025-01/記事_1/original.pdf`, "original.pdf の本を引かない");
+  H.sh.goto = {};
+
+  // EPUB は頁を見ない（EPUB の読み手で開く）
+  globalThis.__books = [];
+  await go("小説の棚", "物語.epub", 4);
+  assert.deepEqual(globalThis.__books, [`epub:${EP}/物語.epub`], "EPUB の読み手で開かない");
+  assert.deepEqual(H.sh.goto, {}, "EPUB に頁の頼みを作った");
+
+  // 開けない: 理由を 1 行・タブは増えない・頼みを残さない
+  const tabsBefore = S.app.tabs.length;
+  await go("無い棚", "a.pdf", 1);
+  assert.equal(S.app.toast, "✗ 本棚が見つかりません: 無い棚");
+  shelves = [...saved, row("/s/二つ目/本の棚")];
+  await go("本の棚", MRI, 1);
+  assert.equal(S.app.toast, "✗ 同じ名前の本棚が 2 つあるので開けません: 本の棚");
+  shelves = [...saved, row("/Volumes/外付けの棚", { exists: false })];
+  await go("外付けの棚", "a.pdf", 1);
+  assert.equal(S.app.toast, "✗ 本棚のフォルダが見えません: 外付けの棚", "履歴の灰色の棚");
+  const BROKEN_ROOT = "/x/読めない親/壊れた棚";
+  shelves = [...saved, row(BROKEN_ROOT)];
+  switchFails.add(BROKEN_ROOT);
+  await go("壊れた棚", "a.pdf", 1);
+  assert.equal(S.app.toast, "✗ 本棚のフォルダが見えません: 壊れた棚: Error: 本棚のフォルダに 壊れた棚 は使えません（見つかりません）", "走査の失敗");
+  assert.ok(!S.app.toast.includes("読めない親"), "親のパスを出した");
+  switchFails.delete(BROKEN_ROOT);
+  shelves = [...saved];
+  await go("本の棚", "神経/無い本.pdf", 1);
+  assert.equal(S.app.toast, "✗ 本棚「本の棚」にこの本がありません: 神経/無い本.pdf");
+  await go("本の棚", "ＭＲＩ 入門.pdf", 1);
+  assert.match(S.app.toast, /この本がありません/, "ファイル名だけで引いた");
+  assert.equal(S.app.tabs.length, tabsBefore, "開けないのにタブが増えた");
+  assert.deepEqual(H.sh.goto, {}, "開けないのに頼みが残った");
+
+  // 描画の分類 → 遷移の要求・右クリックの項目
+  const nav = { t: "shelf", shelf: "本の棚", path: MRI, page: 7 };
+  assert.deepEqual(LM.toWikiNav(nav), { kind: "shelf", shelf: "本の棚", path: MRI, page: 7 });
+  assert.deepEqual(LM.toWikiNav({ ...nav, page: null }), { kind: "shelf", shelf: "本の棚", path: MRI });
+  const went = [];
+  const items = LM.linkItems(nav, "openref://shelf?shelf=x", { go: (n, nt) => went.push([n, nt]), anchor() {}, root: "/v" });
+  assert.deepEqual(items.map((i) => i?.label ?? null), ["開く", null, "リンクをコピー"]);
+  items[0].run();
+  assert.deepEqual(went, [[{ kind: "shelf", shelf: "本の棚", path: MRI, page: 7 }, undefined]]);
+
+  for (const r of [MAG, EP]) delete extraTrees[r];
+  shelves = saved;
+  H.sh.goto = {};
+  await reset();
+  tests++;
+}
+
+// リンクの本が走査の結果に無い = その呼び出しの中で 1 回だけ走査し直して引き直す（本棚の読み直しと同じ口 = shelf_switch_root → shelf_tree・
+// 棚の画面の木もその結果。木の読みは Rust の古い走査を返しうる = 今読んだばかりの結果でも走査し直す）。在る本では走査し直さない・
+// 走査し直しても無ければ「この本がありません」（走査は 1 回だけ）・同時に踏んでも走査し直しは重ねない・走査し直せなければ「フォルダが見えません」・
+// 走査し直す前に始まっていた木の読み（古い結果）で終わらせない
+{
+  await reset();
+  const NEW = "/r/足し棚";
+  const saved = shelves;
+  const book = (name) => ({ id: `id-${NEW}/${name}`, title: name, path: `${NEW}/${name}.pdf`, size: 1, mtime: 1, folder: "足し棚" });
+  shelves = [...saved, { root: NEW, name: "足し棚", last_used: 0, exists: true, collapse_single: false, issue_titles: false, aliases: {} }];
+  extraTrees[NEW] = fold(NEW, "", [book("前からある本")]);
+  const switches = () => called("shelf_switch_root").filter((c) => c.args.root === NEW).length;
+  const trees = () => called("shelf_tree").filter((c) => c.args.root === NEW).length;
+  const go = async (path) => {
+    S.app.toast = "";
+    await W.navigate({ kind: "shelf", shelf: "足し棚", path });
+    await settle();
+  };
+  // 初めて読んだ結果に無い（Rust の古い走査かもしれない）= 1 回走査し直す・それでも無い = toast
+  await go("足した本.pdf");
+  assert.equal(S.app.toast, "✗ 本棚「足し棚」にこの本がありません: 足した本.pdf");
+  assert.deepEqual([switches(), trees()], [1, 2], "見つからないときの走査し直しが 1 回でない");
+  // 棚に足した → 走査し直して開く。棚の画面の木（sh.trees）も新しい結果
+  extraTrees[NEW] = fold(NEW, "", [book("前からある本"), book("足した本")]);
+  await go("足した本.pdf");
+  assert.equal(S.frontShelfBook()?.path, `${NEW}/足した本.pdf`, "走査し直して足した本を開かない");
+  assert.equal(S.app.toast, "");
+  assert.deepEqual([switches(), trees()], [2, 3], "走査し直しが 1 回でない");
+  assert.ok(H.shelfIndex(NEW).byPath.has(`${NEW}/足した本.pdf`), "棚の画面の木に走査し直した結果が映らない");
+  // 結果にある本 = 走査し直さない
+  await go("前からある本.pdf");
+  assert.equal(switches(), 2, "在る本で走査し直した");
+  // 同時に 2 回踏んでも走査し直しは 1 回
+  S.app.toast = "";
+  await Promise.all([W.navigate({ kind: "shelf", shelf: "足し棚", path: "無い本.pdf" }), W.navigate({ kind: "shelf", shelf: "足し棚", path: "無い本.pdf" })]);
+  await settle();
+  assert.equal(switches(), 3, "同時に踏んだ走査し直しが重なった");
+  assert.equal(S.app.toast, "✗ 本棚「足し棚」にこの本がありません: 無い本.pdf");
+  // 走査し直す間に始まった木の読み（古い結果）を待ってから読み直す（その古い読みの結果で終わらせない）
+  let openSwitch;
+  switchGate = new Promise((r) => (openSwitch = r));
+  S.app.toast = "";
+  const nav = W.navigate({ kind: "shelf", shelf: "足し棚", path: "遅れて来た本.pdf" });
+  await waitFor(() => switches() === 4);
+  let openTree;
+  treeHold = { root: NEW, gate: new Promise((r) => (openTree = r)) };
+  const stale = H.loadTree(NEW); // 古い木（遅れて来た本は無い）を読む途中
+  await sleep(5);
+  treeHold = null;
+  extraTrees[NEW] = fold(NEW, "", [book("前からある本"), book("足した本"), book("遅れて来た本")]);
+  switchGate = null;
+  openSwitch();
+  await sleep(20);
+  openTree();
+  await stale;
+  await nav;
+  await settle();
+  assert.equal(S.frontShelfBook()?.path, `${NEW}/遅れて来た本.pdf`, `走査し直す前に始まった古い木の読みで終わった: ${S.app.toast}`);
+  // 走査し直せない = フォルダが見えません（理由つき）
+  switchFails.add(NEW);
+  await go("無い本.pdf");
+  assert.match(S.app.toast, /^✗ 本棚のフォルダが見えません: 足し棚: /, "走査し直せないのに理由を出さない");
+  switchFails.delete(NEW);
+  delete extraTrees[NEW];
+  shelves = saved;
+  await reset();
+  tests++;
+}
+
+// 開けない理由の toast に入れる利用者の文字列: 改行・NUL・向きの制御文字を除き、空白の並びを 1 つに・長ければ「…」・`$&` はそのまま
+{
+  await reset();
+  const go = async (shelf, path) => {
+    S.app.toast = "";
+    await W.navigate({ kind: "shelf", shelf, path });
+    await settle();
+  };
+  await go("無い\n棚\u0000\u202e名前", "a.pdf");
+  assert.equal(S.app.toast, "✗ 本棚が見つかりません: 無い 棚名前");
+  await go("$&棚$1", "a.pdf");
+  assert.equal(S.app.toast, "✗ 本棚が見つかりません: $&棚$1", "置き換えの記号が化けた");
+  await go("棚".repeat(100), "a.pdf");
+  assert.equal(S.app.toast, `✗ 本棚が見つかりません: ${"棚".repeat(79)}…`);
+  await go("本の棚", "神経/\u202e$&\n無い本.pdf");
+  assert.equal(S.app.toast, "✗ 本棚「本の棚」にこの本がありません: 神経/$& 無い本.pdf");
+  tests++;
+}
+
+// 頼んだ頁は、その本のタブが前面になったときだけ残す: タブを動かせない間（busy・モーダル）に、後ろに在る本のタブへのリンクを踏む = 前に出せない
+// → 頼みを消す（後でそのタブが前面に来たときに飛ばない）
+{
+  await reset();
+  const MRI = "神経/ＭＲＩ 入門.pdf";
+  await W.navigate({ kind: "shelf", shelf: "本の棚", path: MRI });
+  await settle();
+  const bookTab = S.app.tab;
+  assert.equal(S.frontShelfBook()?.path, `${ROOT}/${MRI}`, "前提: 本のタブが開かない");
+  await S.openTab({ kind: "all" });
+  await settle();
+  assert.notEqual(S.app.tab, bookTab, "前提: 一覧のタブが前面でない");
+  S.app.busy = true;
+  await W.navigate({ kind: "shelf", shelf: "本の棚", path: MRI, page: 8 });
+  await settle();
+  S.app.busy = false;
+  assert.notEqual(S.app.tab, bookTab, "前提: タブを動かせない間に前に出た");
+  assert.deepEqual(H.sh.goto, {}, "前面にならなかった本の頁の頼みが残った");
+  await reset();
   tests++;
 }
 

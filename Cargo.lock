@@ -2610,7 +2610,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openref-app"
-version = "5.4.0"
+version = "5.4.1"
 dependencies = [
  "http-range",
  "libc",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "openref-cli"
-version = "5.4.0"
+version = "5.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "openref-connectd"
-version = "5.4.0"
+version = "5.4.1"
 dependencies = [
  "axum",
  "axum-server",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "openref-core"
-version = "5.4.0"
+version = "5.4.1"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "openref-mcp"
-version = "5.4.0"
+version = "5.4.1"
 dependencies = [
  "openref-core",
  "rusqlite",

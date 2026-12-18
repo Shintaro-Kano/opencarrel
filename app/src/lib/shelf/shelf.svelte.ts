@@ -5,8 +5,9 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import { t, tn } from "../i18n.svelte";
-import { app, clearChecks, forgetTabItems, frontKind, frontShelf, openShelfBookTab, openTab, reloadDetail, setView, shelfHome, toast, type Tab } from "../state.svelte";
+import { app, clearChecks, forgetTabItems, frontKind, frontShelf, frontShelfBook, openShelfBookTab, openTab, reloadDetail, setView, shelfHome, toast, type Tab } from "../state.svelte";
 import { shelfIpc, type ShelfPullEvent, type ShelfPullProgress } from "./ipc";
+import { findBookByRel, oneLine, shelfByName, type ShelfLink } from "./link";
 import {
   breadcrumbOf,
   collectBooks,
@@ -17,6 +18,7 @@ import {
   indexDirs,
   indexFolders,
   indexParents,
+  isEpub,
   pushPos,
   pushRecent,
   type ShelfBook,
@@ -68,6 +70,8 @@ class ShelfStore {
   pullShelf = $state.raw<Record<string, ShelfPullProgress>>({});
   /** 走査の後に手元に揃った本（id → 揃った時刻 ms）= 未ダウンロードの印を消す（それより後の走査が来たら走査が正） */
   pulled = $state.raw<Record<string, number>>({});
+  /** リンクで頼まれた頁（本の id → 頁）。読み手が開いたとき / 前面に来たときに 1 回だけ使う（覚えている読書位置より先） */
+  goto = $state.raw<Record<string, number>>({});
 }
 export const sh = new ShelfStore();
 
@@ -455,6 +459,79 @@ export async function openBook(root: string, b: ShelfBook) {
   sh.recent = pushRecent(sh.recent, { root, path: b.path });
   savePref("ui_shelf_recent", JSON.stringify(sh.recent));
   await openShelfBookTab(book);
+}
+
+const rescans = new Map<string, Promise<string | null>>();
+
+/** 棚を走査し直す（本棚の読み直しと同じ口 = shelf_switch_root → 木を読み直す = 棚の画面にもそのまま映る）。同じ棚の走査し直しは重ねない。
+    走査できなければその理由（Rust も失敗の toast を出す）・できれば null */
+function rescan(root: string): Promise<string | null> {
+  let p = rescans.get(root);
+  if (!p) {
+    p = (async () => {
+      warmed.delete(root);
+      try {
+        await shelfIpc.switchRoot(root);
+      } catch (e) {
+        return String(e);
+      }
+      await treeLoads.get(root); // 走査し直す前に始まった読みの結果で終わらせない
+      await loadTree(root);
+      await reloadShelves();
+      return null;
+    })().finally(() => rescans.delete(root));
+    rescans.set(root, p);
+  }
+  return p;
+}
+
+/** 頼まれた頁を取り出す（取り出したら消す）。無ければ null */
+export function takeGoto(id: string): number | null {
+  const n = sh.goto[id];
+  if (n === undefined) return null;
+  const { [id]: _, ...rest } = sh.goto;
+  sh.goto = rest;
+  return n;
+}
+
+/** リンク（openref://shelf?…）の本を開く: 名前で棚を引き（自動の棚が先・同じ順位に同じ名前が 2 つなら開かない）→ 棚の走査の結果から
+    相対パスで本を引く → 本のタブ（同じ本のタブがあれば前に出す）。頁は読み手が移る（PDF だけ・EPUB は頁を見ない）。開けなければ理由を 1 行
+    （名前とパスは利用者の書いた物 = 置き換えは関数で渡す = `$&` 等を置換の記号に読まない） */
+export async function openShelfLink(link: ShelfLink) {
+  const name = oneLine(link.shelf);
+  await loadShelves().catch(() => {}); // 自動の棚は起動の後にも増える。読めなければ持っている履歴で
+  const pick = shelfByName(sh.shelves, link.shelf);
+  if ("error" in pick) {
+    toast(
+      `✗ ${(pick.error === "ambiguous" ? t("同じ名前の本棚が 2 つあるので開けません: {name}") : t("本棚が見つかりません: {name}")).replace("{name}", () => name)}`,
+      8000,
+    );
+    return;
+  }
+  const root = pick.root;
+  const hidden = (why?: string) =>
+    toast(`✗ ${t("本棚のフォルダが見えません: {name}").replace("{name}", () => name)}${why ? `: ${errText(hideRootParents(why, root), 160)}` : ""}`, 8000);
+  if (!sh.shelves.find((s) => s.root === root)?.exists) return hidden();
+  if (!shelfIndex(root)) await loadTree(root); // 走査の結果（読み手の asset の許可もここで付く）。読んであればそれを使う
+  let entry = sh.trees[root];
+  if (!entry || !("tree" in entry)) return hidden(entry?.error);
+  let b = findBookByRel(entry.tree.path, entry.allBooks, link.path);
+  if (!b) {
+    // 結果に無い = 走査の後に足した本かもしれない（木の読みは Rust の古い走査を返しうる）→ 1 回だけ走査し直して引き直す
+    const why = await rescan(root);
+    entry = sh.trees[root];
+    if (why !== null || !entry || !("tree" in entry)) return hidden(why ?? (entry && "error" in entry ? entry.error : undefined));
+    b = findBookByRel(entry.tree.path, entry.allBooks, link.path);
+  }
+  if (!b) {
+    toast(`✗ ${t("本棚「{name}」にこの本がありません: {p}").replace(/\{name\}|\{p\}/g, (m) => (m === "{name}" ? name : oneLine(link.path)))}`, 8000);
+    return;
+  }
+  if (link.page !== null && !isEpub(b.path)) sh.goto = { ...sh.goto, [b.id]: link.page };
+  await openBook(root, b);
+  // その本のタブが前面にならなかった（タブを動かせない間・後ろのタブを前に出せなかった）= 頼んだ頁を残さない（後で前面に来たときに飛ばない）
+  const f = frontShelfBook();
+  if (f?.root !== root || f.path !== b.path) takeGoto(b.id);
 }
 
 export function revealBook(root: string, id?: string) {

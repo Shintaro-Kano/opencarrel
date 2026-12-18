@@ -10,6 +10,7 @@ import { absOf, assetInRoot, assetPath, assetUrl, filePath, normalizeAbs, refRoo
 import { cleanStyleAttr, cleanStyleSheet } from "./css.ts";
 import { buildMedia, type MediaLabels } from "./media.ts";
 import { scanWikiText, wikiLabel } from "./md.ts";
+import { isShelfLink, parseShelfLink } from "../../shelf/link.ts";
 
 /** 許可する要素（markdown-it が出す em strong del section + 既存のページが使う small） */
 export const ALLOWED_TAGS = [
@@ -105,13 +106,14 @@ export type Nav =
   | { t: "page"; path: string; heading: string | null }
   | { t: "anchor"; id: string }
   | { t: "item"; key: string; page: number | null; att: string | null }
+  | { t: "shelf"; shelf: string; path: string; page: number | null }
   | { t: "ext"; url: string }
   | { t: "open"; abs: string; heading?: string }
   | { t: "ref"; abs: string }
   | { t: "unresolved" }
   | { t: "none" };
 
-const NAV_ATTRS = ["data-wk-path", "data-wk-heading", "data-wk-anchor", "data-wk-item", "data-wk-page", "data-wk-att", "data-wk-ext", "data-wk-open", "data-wk-ref"];
+const NAV_ATTRS = ["data-wk-path", "data-wk-heading", "data-wk-anchor", "data-wk-item", "data-wk-page", "data-wk-att", "data-wk-ext", "data-wk-open", "data-wk-ref", "data-wk-shelf", "data-wk-shelf-path"];
 
 export function parseOpenref(url: string): { key: string; page: number | null; att: string | null } | null {
   const q = url.indexOf("?");
@@ -141,6 +143,9 @@ export function classifyDest(dest: string, ctx: FinishCtx, table: Map<string, Wi
   if (d.startsWith("#")) return { t: "anchor", id: safeDecode(d.slice(1)) };
   const s = schemeOf(d);
   if (s === "openref") {
+    // 本棚の本（openref://shelf?shelf=&path=&page=）。本棚のリンクとして読めなければ今までどおり（key があれば文献・無ければ何もしない）
+    const l = isShelfLink(d) ? parseShelfLink(d) : null;
+    if (l) return { t: "shelf", ...l };
     const o = parseOpenref(d);
     return o ? { t: "item", ...o } : { t: "none" };
   }
@@ -191,6 +196,11 @@ function setNav(el: Element, nav: Nav) {
       if (nav.page != null) el.setAttribute("data-wk-page", String(nav.page));
       if (nav.att) el.setAttribute("data-wk-att", nav.att);
       break;
+    case "shelf":
+      el.setAttribute("data-wk-shelf", nav.shelf);
+      el.setAttribute("data-wk-shelf-path", nav.path);
+      if (nav.page != null) el.setAttribute("data-wk-page", String(nav.page));
+      break;
     case "ext":
       el.setAttribute("data-wk-ext", nav.url);
       break;
@@ -211,6 +221,12 @@ export function navOf(el: Element): Nav {
   if (p) return { t: "page", path: p, heading: el.getAttribute("data-wk-heading") };
   const a = el.getAttribute("data-wk-anchor");
   if (a != null) return { t: "anchor", id: a };
+  const sf = el.getAttribute("data-wk-shelf");
+  const sp = el.getAttribute("data-wk-shelf-path");
+  if (sf && sp) {
+    const pg = el.getAttribute("data-wk-page");
+    return { t: "shelf", shelf: sf, path: sp, page: pg ? Number(pg) : null };
+  }
   const k = el.getAttribute("data-wk-item");
   if (k) {
     const pg = el.getAttribute("data-wk-page");

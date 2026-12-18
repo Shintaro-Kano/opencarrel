@@ -691,6 +691,22 @@ mod tests {
         assert_eq!(p.title, None);
     }
 
+    /// 本棚の本へのリンク（key の無い openref://shelf?…）は openref の種類のリンクとして残るだけ: 文献（items）に数えない・
+    /// 内部リンクでない（未解決の一覧と件数は wiki / embed / md / html だけを見る）・html のページでも同じ
+    #[test]
+    fn shelf_links_are_not_items() {
+        let url = "openref://shelf?shelf=%E6%95%99%E7%A7%91%E6%9B%B8&path=%E8%83%B8%E9%83%A8%2FSample%20Atlas.pdf&page=12";
+        let p = parse(&format!("[p.12]({url}) [k](openref://open?key=KEY33333)\n"));
+        assert_eq!(p.items, ["KEY33333"]);
+        let shelf: Vec<_> = p.links.iter().filter(|l| l.target == url).collect();
+        assert_eq!(shelf.len(), 1, "{:?}", p.links);
+        assert_eq!(shelf[0].kind, LinkKind::Openref);
+        assert!(!shelf[0].kind.internal());
+        let h = super::super::parse_html::parse(&format!("<a href=\"{}\">p</a>", url.replace('&', "&amp;")));
+        assert!(h.items.is_empty(), "{:?}", h.items);
+        assert!(h.links.iter().any(|l| l.kind == LinkKind::Openref && l.target == url), "{:?}", h.links);
+    }
+
     #[test]
     fn heading_inside_code_is_not_title() {
         let p = parse("```\n# not\n```\n# yes\n");
