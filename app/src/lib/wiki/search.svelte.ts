@@ -2,7 +2,7 @@
 // 検索の本体（hasQuery / searchSoon / runSearch と debounce・世代）は wiki.svelte.ts に残す = 監視の読み直し（initWiki の wiki-changed）と
 // その解除が使う（ここへ移すと wiki.svelte.ts → ここの import = 循環）。ここは wiki.svelte.ts を読む一方向
 
-import { openWikiPage, searchSoon, wk } from "./wiki.svelte";
+import { openWikiPage, searchSoon, setResultsShown, wk } from "./wiki.svelte";
 
 /** tag の選択を切り替える（Tags 箱・結果の tag）。選ぶと結果一覧を出す */
 export function toggleTag(tag: string) {
@@ -20,8 +20,9 @@ export function clearSearch() {
   searchSoon(0);
 }
 
-/** 結果のページを開いて結果一覧を畳む（条件は残す = 検索欄に戻ると再び出る） */
+/** 結果のページを開く（条件は残す = 検索欄に戻ると再び出る）。同じタブ = そのタブの結果一覧を畳む（先に畳む = 未保存を残して移れなかったときも、
+    結果一覧をどけてそのページを見せる = 今までどおり）。新しいタブ = 元のタブの結果一覧はそのまま（表示はタブごと・openWikiPage） */
 export async function openHit(path: string, newTab = false) {
-  if (!newTab) wk.showResults = false;
+  if (!newTab) setResultsShown(false);
   await openWikiPage(path, newTab);
 }

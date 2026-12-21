@@ -355,7 +355,9 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   W.wk.excluded = ["app/node_modules"];
   W.wk.q = "foo";
   W.wk.qTags = ["t-a"];
-  W.wk.showResults = true;
+  // 結果一覧の表示はタブ（A のタブ t1）に持つ = 写しには入らない。戻ったときの検索の読み直しはこのタブの旗で回る
+  assert.equal(S.frontWiki(), t1.wiki, "前面が A のタブでない（試験の前提）");
+  W.setResultsShown(true);
   W.wk.results = [{ path: "notes/x.md", kind: "md", title: "X", tags: [], mtime: 0, size: 1, match: "title", snippet: null }];
   W.wk.resultsTotal = 1;
   W.wk.sel = 0;
@@ -385,8 +387,8 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   const b = snap();
   assert.equal(W.wk.status.root, "/ws/b");
   assert.deepEqual(
-    [b.pages, b.excluded, b.tags, b.inbox, b.chatLog, b.open, b.titleOverrides, b.newDirs, b.q, b.qTags, b.showResults, b.results, b.error, b.treeError, b.refDirs],
-    [[], [], [], [], [], [], [], [], "", [], false, [], null, null, []],
+    [b.pages, b.excluded, b.tags, b.inbox, b.chatLog, b.open, b.titleOverrides, b.newDirs, b.q, b.qTags, b.results, b.error, b.treeError, b.refDirs],
+    [[], [], [], [], [], [], [], [], "", [], [], null, null, []],
     "初めての root に前の root の状態が残った"
   );
   assert.deepEqual(W.wk.status.workspaces.map((w) => w.root), be.hist, "履歴を引き継がない（ワークスペースによらない）");
@@ -412,12 +414,14 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   assert.ok(await waitFor(() => calls.some((c) => c.name === "wiki_list") && calls.some((c) => c.name === "wiki_search")), `読み直さない: ${names()}`);
   for (const n of ["wiki_status", "wiki_list", "wiki_ref_dirs_get", "wiki_search"]) assert.equal(calls.find((c) => c.name === n)?.args?.root, "/ws/a", `${n} の root`);
   // 以前の leaveRoot が捨てていた項目 = 写し（SHELF_KEYS）か、捨てる側（前面のページ・前の root を指すもの）のどちらか
-  const LEAVE_ROOT = ["open", "titleOverrides", "newDirs", "page", "pageError", "headings", "scrollTo", "error", "embedGen", "pages", "treeError", "tags", "tagsTotal", "inbox", "inboxTotal", "chatLog", "chatLogTotal", "q", "qTags", "sel", "showResults", "results", "resultsTotal", "searching", "searchError", "dialog", "menu"];
+  // （結果一覧の表示はタブごと = TabWiki.results = wk にも写しにも無い）
+  const LEAVE_ROOT = ["open", "titleOverrides", "newDirs", "page", "pageError", "headings", "scrollTo", "error", "embedGen", "pages", "treeError", "tags", "tagsTotal", "inbox", "inboxTotal", "chatLog", "chatLogTotal", "q", "qTags", "sel", "results", "resultsTotal", "searching", "searchError", "dialog", "menu"];
   const RESET = ["page", "pageError", "headings", "scrollTo", "embedGen", "dialog", "menu", "searching"];
   for (const k of LEAVE_ROOT) assert.ok(W.SHELF_KEYS.includes(k) || RESET.includes(k), `leaveRoot の ${k} を写しにも捨てる側にも入れていない`);
-  for (const k of ["pages", "excluded", "tags", "inbox", "chatLog", "open", "titleOverrides", "newDirs", "q", "qTags", "results", "showResults", "sel", "error", "treeError", "refDirs", "status"]) {
+  for (const k of ["pages", "excluded", "tags", "inbox", "chatLog", "open", "titleOverrides", "newDirs", "q", "qTags", "results", "sel", "error", "treeError", "refDirs", "status"]) {
     assert.ok(W.SHELF_KEYS.includes(k), `${k} が写しに無い`);
   }
+  assert.ok(!W.SHELF_KEYS.includes("showResults") && !("showResults" in W.wk), "結果一覧の表示をワークスペースに持った（タブごと = TabWiki.results）");
   for (const k of ["infoOpen", "headColors", "split", "page"]) assert.ok(!W.SHELF_KEYS.includes(k), `共通の ${k} を写しに入れた`);
   tests++;
 }
@@ -1173,7 +1177,7 @@ const HOME = (root) => ({ path: null, root, scrollTop: 0, editing: false });
   // 期待値は試験が持つ（表から作らない = 表の空の値・写し方を書き間違えたら落ちる）。表に足したばかりでここに無い項目だけは表の空の値で見る
   const BLANK = {
     pages: [], excluded: [], treeError: null, tags: [], tagsTotal: 0, inbox: [], inboxTotal: 0, chatLog: [], chatLogTotal: 0, open: [], titleOverrides: [], newDirs: [],
-    q: "", qTags: [], showResults: false, results: [], resultsTotal: 0, sel: 0, searchError: null, error: null, refDirs: [], hiddenDirs: [], hiddenKids: [],
+    q: "", qTags: [], results: [], resultsTotal: 0, sel: 0, searchError: null, error: null, refDirs: [], hiddenDirs: [], hiddenKids: [],
   };
   const blankOf = (k) => (Object.hasOwn(BLANK, k) ? BLANK[k] : plain(W.SHELF[k].blank("/x")));
   // 複製して預ける項目（A を離れた後で前の物を書き換えても、A の写しは変わらない）。status は snapshot（同じく変わらない）。ほかは同じ物を預ける

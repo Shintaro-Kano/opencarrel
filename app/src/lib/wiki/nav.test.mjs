@@ -15,6 +15,17 @@
       閉じる = Esc（背後へ流さない）/ 外側の左ボタン / 外側の右クリック（右ボタンの mousedown では閉じない）/ メニューを出した部品を動かすスクロール
       （別の箱のスクロール = チャットの自動追従では閉じない）
    ⑦ 中クリック = 新しいタブ・右ボタンの auxclick では開かない
+   ⑦' 検索の結果の行の右クリック（実部品 WikiResults + WikiLinkMenu）: 既定のメニューを止めて 開く / 新しいタブで開く（md 以外の行も同じ）・
+      見出し = パス・「新しいタブで開く」= 前に出た新しいタブにそのページの本文が出る（⌘クリック / 中クリックも・開けなかったら元のタブはそのまま・
+      元のタブの中身と履歴は変えない）・結果一覧の表示はタブごと = 元のタブへ戻ると結果一覧が読んでいた位置で残る（そこからもう 1 件開ける・
+      ページのタブの読んでいた位置も保つ）・⌘T の新しいタブはホーム・「開く」= 同じタブで開いてそのタブの結果一覧を畳む（別のタブの結果一覧は残る）・
+      語を消すと全部のタブで畳む（後で別のタブに打った新しい語で前のタブが結果一覧へ戻らない・新しい語の一覧は先頭から）・
+      裏のタブの結果一覧も監視の読み直しで回す・表示と位置は ui_tabs に書かない・
+      結果一覧を出したまま他の道（木・被リンク・チャット = openWikiPage）で開いても本文が出る・
+      （⑦'' = 結果一覧のタブ同士の切替でそれぞれの位置・同じタブの新しい語で先頭・新しい語の応答待ちに裏の読み直しが勝っても先頭 / 選択 0・
+      位置を覚えていないタブは選んだ行へ寄せる・別のワークスペースのタブの旗は読み直しの理由にならず語を消しても下りない）・
+      右クリックで行の中にできた選択は消す（行の外の選択は残す）・結果一覧のスクロールで閉じる（別の箱のスクロールでは閉じない）・
+      右ボタンの mousedown は止める（焦点を検索欄から移さない）
    ⑧ linkItems（項目の表）: md / md 以外 / 参照フォルダ / 外部で開くだけ / 文献 / URL / 見出し / 未解決・
       参照フォルダのページから指す md（ワークスペースの外 = 外部のアプリで開く だけ・中 = 開く / 新しいタブで開く）と refNav の表
    ⑨ 隠しフォルダ（設定 › Note ▸ 隠しフォルダを表示 = wiki_settings の show_hidden・実部品 WikiSidebar / WikiDialogs / WikiPage / WikiInfo）:
@@ -74,11 +85,12 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   // 戻る = 位置ごと・表示で・結果一覧を畳む
   tab.wiki.scrollTop = 7;
   tab.wiki.editing = true;
-  W.wk.showResults = true;
+  W.setResultsShown(true);
+  assert.equal(tab.wiki.results, true, "前面のタブに結果一覧の旗が立たない（試験の前提）");
   W.wk.scrollTo = { id: "x", nonce: 1 };
   await W.goHistory(-1);
   assert.deepEqual([tab.wiki.path, tab.wiki.scrollTop, tab.wiki.editing], ["b.md", 40, false], "戻った先の位置 / 表示");
-  assert.equal(W.wk.showResults, false, "結果一覧を畳まない");
+  assert.equal(W.resultsShown(), false, "結果一覧を畳まない");
   assert.equal(W.wk.scrollTo, null, "前のページの見出しへの着地を残した");
   assert.deepEqual(hist(tab.wiki), { back: [[null, 0], ["a.md", 120]], fwd: [["c.md", 7]] });
   await W.goHistory(-1);
@@ -383,7 +395,7 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
     const showResults = async () => {
       W.wk.q = "本文";
       W.wk.results = [];
-      W.wk.showResults = true;
+      W.setResultsShown(true);
       assert.ok(await waitFor(() => target.querySelector(".wk-res") && !target.querySelector(".wk-body")), "結果一覧が出ない");
     };
     // ⌘[ = 結果一覧を畳んで今のページの読んでいた位置へ（前のページへは行かない・履歴は動かさない）
@@ -391,7 +403,7 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
     key("[");
     assert.ok(await waitFor(() => target.querySelector(".wk-body")), "⌘[ で結果一覧を畳まない");
     assert.equal(tab.wiki.path, "b.md", "結果一覧を飛ばして前のページへ移った");
-    assert.equal(W.wk.showResults, false);
+    assert.equal(W.resultsShown(), false);
     assert.deepEqual(hist(tab.wiki), { back: [["a.md", 5]], fwd: [] }, "履歴が動いた");
     assert.ok(await waitFor(() => target.querySelector(".wk-body").scrollTop === 240), `読んでいた位置へ戻らない（${target.querySelector(".wk-body").scrollTop}）`);
     // 畳んだ後の ⌘[ = いつもの戻る
@@ -406,7 +418,7 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
     flushSync();
     assert.equal(back.disabled, false, "結果一覧を出しているのに ‹ が押せない");
     back.click();
-    assert.ok(await waitFor(() => !W.wk.showResults && target.querySelector(".wk-body")), "‹ で結果一覧を畳まない");
+    assert.ok(await waitFor(() => !W.resultsShown() && target.querySelector(".wk-body")), "‹ で結果一覧を畳まない");
     flushSync();
     assert.deepEqual([tab.wiki.path, back.disabled], ["a.md", true]);
     // 検索の語は残る（欄に戻れば結果一覧をまた出せる）
@@ -414,7 +426,7 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   } finally {
     delete proto.scrollTop;
     W.wk.q = "";
-    W.wk.showResults = false;
+    W.setResultsShown(false);
   }
   unmount(hcmp);
   unmount(cmp);
@@ -564,6 +576,417 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   unmount(view);
   target.remove();
   mtarget.remove();
+  tests++;
+}
+
+// ---------- ⑦' 検索の結果の行の右クリック（実部品 WikiPage = WikiResults を載せる + WikiLinkMenu）・結果一覧の表示はタブごと ----------
+{
+  const { default: WikiPage } = await import("./WikiPage.svelte");
+  const { default: Menu } = await import("./WikiLinkMenu.svelte");
+  const { clearSearch } = await import("./search.svelte.ts");
+  const files = { "a.md": "# A\n\n元のページ\n", "notes/y.md": "# Y\n\nyの本文\n", "notes/z.md": "# Z\n\nzの本文\n" };
+  handlers.wiki_read_gui = (a) => page(a.path, files[a.path] ?? "");
+  const HITS = [
+    { path: "notes/y.md", kind: "md", title: "y", snippet: "本文の抜粋", tags: ["t1"] },
+    { path: "img/a.png", kind: "media", title: "a.png", snippet: null, tags: [] },
+    { path: "notes/z.md", kind: "md", title: "z", snippet: null, tags: [] },
+  ];
+  let searched = 0;
+  handlers.wiki_search = () => (searched++, { pages: HITS.map((h) => ({ ...h })), total: HITS.length });
+  await S.activateTab(tab.id);
+  for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+  W.wk.page = null;
+  tab.wiki = { path: "a.md", root: "/v", scrollTop: 0, editing: false };
+  S.app.tab = tab.id;
+  const target = document.createElement("div");
+  const mtarget = document.createElement("div");
+  document.body.append(target, mtarget);
+  // jsdom は layout が無い = scrollTop を差し替える（⑤' と同じ）
+  const proto = HTMLElement.prototype;
+  Object.defineProperty(proto, "scrollTop", { configurable: true, get() { return this.__st ?? 0; }, set(v) { this.__st = v; } });
+  // 選んだ行を見せる scrollIntoView（WikiResults の effect）を数える = 戻した位置を選んだ行へ寄せ直さない
+  const hadInto = Object.hasOwn(proto, "scrollIntoView");
+  const into0 = proto.scrollIntoView;
+  const intoView = [];
+  proto.scrollIntoView = function () {
+    intoView.push(this.dataset?.i);
+  };
+  const cmp = mount(WikiPage, { target });
+  const menu = mount(Menu, { target: mtarget });
+  let stopWiki = null;
+  try {
+    assert.ok(await waitFor(() => W.wk.page?.path === "a.md" && target.querySelector(".wk-body")), "ページを描かない");
+    // 前面のタブに結果一覧を出す（検索欄に入った / 語を打った = setResultsShown）
+    const showResults = async () => {
+      W.wk.q = "本文";
+      W.wk.results = HITS.map((h) => ({ ...h }));
+      W.wk.resultsTotal = 3;
+      W.setResultsShown(true);
+      assert.ok(await waitFor(() => target.querySelectorAll(".wk-hit").length === 3 && !target.querySelector(".wk-body")), "結果一覧が出ない");
+    };
+    // 画面に描いたページの本文（shadow の中）・結果一覧が出ているか（描かれた DOM で見る = 旗の値だけで見ない）
+    const shown = () => target.querySelector(".wk-body .wk-md")?.shadowRoot?.textContent ?? "";
+    const resOn = () => !!target.querySelector(".wk-res");
+    const rows = () => [...target.querySelectorAll(".wk-hit")];
+    const list = () => target.querySelector(".wk-res-list");
+    const front = () => S.app.tabs.find((x) => x.id === S.app.tab);
+    // 利用者のスクロール（scroll の event で前面のタブに覚える）
+    const scrollList = (top) => {
+      list().scrollTop = top;
+      list().dispatchEvent(new Event("scroll"));
+      flushSync();
+    };
+    // 元のタブ（tab）へ戻ると結果一覧がそのまま（行の数・語・読んでいた位置）
+    const backToResults = async (top, what) => {
+      intoView.length = 0;
+      await S.activateTab(tab.id);
+      assert.ok(await waitFor(() => rows().length === 3 && !target.querySelector(".wk-body")), `${what}: 元のタブに戻ると結果一覧が無い（本文 = ${shown().slice(0, 30)}）`);
+      assert.equal(W.wk.q, "本文", `${what}: 検索の語が変わった`);
+      assert.equal(target.querySelector(".wk-res-count")?.textContent.trim(), "3 件", `${what}: 件数`);
+      assert.ok(await waitFor(() => list().scrollTop === top), `${what}: 結果一覧の位置が戻らない（${list().scrollTop}・覚えた位置 = ${top}）`);
+      await sleep(10);
+      assert.deepEqual(intoView, [], `${what}: 戻した位置を選んだ行へ寄せ直した`);
+    };
+    const closeOthers = async () => {
+      await S.activateTab(tab.id);
+      for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+    };
+    const ctx = (el) => {
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, composed: true, clientX: 30, clientY: 40 });
+      el.dispatchEvent(ev);
+      flushSync();
+      return ev;
+    };
+    const labels = () => [...mtarget.querySelectorAll(".wk-lm button")].map((b) => b.textContent.trim());
+    const item = (label) => [...mtarget.querySelectorAll(".wk-lm button")].find((b) => b.textContent.trim() === label);
+    await showResults();
+
+    // 行の中（抜粋・tag のボタンの上でも）= 既定のメニューを止めて 開く / 新しいタブで開く・見出し = パス
+    scrollList(120);
+    let ev = ctx(rows()[0].querySelector(".wk-hit-snip"));
+    assert.ok(ev.defaultPrevented, "WebView の既定のメニューを止めない");
+    assert.deepEqual(labels(), ["開く", "新しいタブで開く"]);
+    assert.equal(mtarget.querySelector(".wk-lm-head")?.textContent.trim(), "notes/y.md");
+    // a. 新しいタブで開く = 新しいタブ（前面）に **そのページの本文が出る**（結果一覧が覆ったままにならない）・
+    // 元のタブの中身と履歴は変えない・検索の語は残る
+    item("新しいタブで開く").click();
+    assert.ok(await waitFor(() => S.app.tabs.length === 2), "新しいタブを開かない");
+    const other = S.app.tabs.find((x) => x.id !== tab.id);
+    assert.deepEqual([other.wiki?.path, S.app.tab === other.id], ["notes/y.md", true], "新しいタブの中身 / 前面");
+    assert.ok(await waitFor(() => !resOn() && shown().includes("yの本文")), `新しいタブにページが出ない（結果一覧 = ${resOn()}・本文 = ${shown().slice(0, 40)}）`);
+    assert.deepEqual([tab.wiki.path, hist(tab.wiki), W.wk.q], ["a.md", { back: [], fwd: [] }, "本文"], "元のタブ / 履歴 / 検索の語");
+    assert.equal(LM.linkMenu.cur, null, "押したのに閉じない");
+    // 新しいタブのページで読み進めた位置（WikiPage の onScroll がタブに覚える）
+    target.querySelector(".wk-body").scrollTop = 200;
+    target.querySelector(".wk-body").dispatchEvent(new Event("scroll"));
+    assert.equal(other.wiki.scrollTop, 200, "ページの位置を覚えない（試験の前提）");
+    // b / c. 元のタブへ戻る = 結果一覧がそのまま・読んでいた位置
+    await backToResults(120, "右クリックの新しいタブの後");
+    // 結果一覧のタブ → ページのタブ = ページの読んでいた位置が保たれる（fromResults を壊さない）
+    await S.activateTab(other.id);
+    assert.ok(await waitFor(() => !resOn() && shown().includes("yの本文") && target.querySelector(".wk-body")?.scrollTop === 200), `結果一覧のタブから移ったページの位置が保たれない（${target.querySelector(".wk-body")?.scrollTop}）`);
+    // そこからもう 1 件（⌘クリック・中クリック）新しいタブで開ける・戻るたびに結果一覧が同じ位置で残る
+    await backToResults(120, "ページのタブから");
+    scrollList(60);
+    rows()[2].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }));
+    assert.ok(await waitFor(() => S.app.tabs.length === 3 && !resOn() && shown().includes("zの本文")), "⌘クリックの新しいタブにページが出ない");
+    await backToResults(60, "⌘クリックの後");
+    rows()[0].dispatchEvent(new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+    assert.ok(await waitFor(() => S.app.tabs.length === 4 && !resOn() && shown().includes("yの本文")), "中クリックの新しいタブにページが出ない");
+    await backToResults(60, "中クリックの後");
+    // i. 結果一覧の表示と位置は ui_tabs に書かない（path と root だけ）
+    assert.deepEqual([tab.wiki.results, tab.wiki.resultsTop], [true, 60], "タブに覚えていない（試験の前提）");
+    assert.ok(!/results/.test(S.tabsPref()), `ui_tabs に結果一覧の表示を書いた: ${S.tabsPref()}`);
+    await closeOthers();
+
+    // e. 結果一覧を出したまま ⌘T（新しい Note のタブ）= 新しいタブはホーム（結果一覧に覆われない）・元のタブに戻ると結果一覧
+    await S.openTabInMode();
+    assert.ok(await waitFor(() => S.app.tabs.length === 2 && target.querySelector(".wk-home") && !resOn()), "⌘T の新しいタブが結果一覧に覆われた");
+    const fresh = front();
+    await backToResults(60, "⌘T の後");
+    // d. 結果一覧のタブで「開く」（同じタブ）= そのタブはページ・別のタブ（tab）が出していた結果一覧は残る
+    await S.activateTab(fresh.id);
+    W.setResultsShown(true); // 検索欄に入った（WikiSearch の onFocus）
+    assert.ok(await waitFor(() => rows().length === 3 && !target.querySelector(".wk-home")), "⌘T のタブに結果一覧が出ない");
+    ctx(rows()[2]);
+    item("開く").click();
+    assert.ok(await waitFor(() => fresh.wiki.path === "notes/z.md" && !resOn() && shown().includes("zの本文")), "同じタブで開かない");
+    assert.deepEqual([S.app.tabs.length, hist(fresh.wiki).back], [2, [[null, 0]]], "タブが増えた / 履歴");
+    await backToResults(60, "別のタブで「開く」の後");
+
+    // h. 裏のタブ（tab）が結果一覧を出しているとき、監視の読み直し（wiki-changed）が検索を回し直す・どのタブも出していなければ回さない
+    stopWiki = W.initWiki();
+    await sleep(5);
+    await S.activateTab(fresh.id);
+    assert.ok(await waitFor(() => shown().includes("zの本文")));
+    searched = 0;
+    emit("wiki-changed", { all: false, added: [], removed: [], modified: ["notes/q.md"] });
+    assert.ok(await waitFor(() => searched === 1, 3000), "裏のタブが結果一覧を出しているのに検索を読み直さない");
+    await backToResults(60, "裏の読み直しの後");
+
+    // f. 語を消す（「検索を閉じる」）= どのタブも結果一覧を出さない。その後に別のタブで新しい語 = そのタブだけ結果一覧
+    await S.activateTab(fresh.id);
+    W.setResultsShown(true);
+    assert.ok(await waitFor(() => rows().length === 3), "⌘T のタブに結果一覧が出ない（2 回目）");
+    target.querySelector(".wk-res-close").click();
+    assert.ok(await waitFor(() => !resOn() && shown().includes("zの本文")), "「検索を閉じる」で結果一覧が消えない");
+    assert.equal(W.wk.q, "");
+    await S.activateTab(tab.id);
+    assert.ok(await waitFor(() => !resOn() && shown().includes("元のページ")), "語を消したのに元のタブに結果一覧が出た");
+    // 語を消した後は監視の読み直しで検索を回さない
+    searched = 0;
+    emit("wiki-changed", { all: false, added: [], removed: [], modified: ["notes/q.md"] });
+    await sleep(1200);
+    assert.equal(searched, 0, "どのタブも結果一覧を出していないのに検索を読み直した");
+    await S.activateTab(fresh.id);
+    W.wk.q = "別の語";
+    W.searchSoon(0); // 検索欄に打った
+    assert.ok(await waitFor(() => rows().length === 3 && searched === 1), "新しい語の結果一覧が出ない");
+    await S.activateTab(tab.id);
+    assert.ok(await waitFor(() => W.wk.page?.path === "a.md"), "元のタブのページを読まない");
+    await sleep(20);
+    assert.ok(!resOn() && shown().includes("元のページ"), "語を消す前に結果一覧を出していたタブが、別のタブの新しい語で結果一覧へ戻った");
+    // 新しい語の結果 = 一覧は先頭から（前の語の位置へ飛ばない）
+    W.setResultsShown(true);
+    assert.ok(await waitFor(() => rows().length === 3), "元のタブに結果一覧が出ない");
+    assert.equal(list().scrollTop, 0, "新しい語の結果一覧が前の語の位置へ飛んだ");
+    clearSearch();
+    await closeOthers();
+    flushSync();
+
+    // g. 結果一覧を出したまま他の道（木・被リンク・チャットの行 = openWikiPage）で開いても、開いたページの本文が出る
+    // （同じタブで別のページ・今のページ・新しいタブ = 新しいタブは本文・元のタブは結果一覧のまま）
+    await showResults();
+    await W.openWikiPage("notes/z.md");
+    assert.ok(await waitFor(() => !resOn() && shown().includes("zの本文")), "結果一覧を出したまま同じタブで開いたページが出ない");
+    await showResults();
+    await W.openWikiPage("notes/z.md");
+    assert.ok(await waitFor(() => !resOn() && shown().includes("zの本文")), "結果一覧を出したまま今のページを開いても出ない");
+    await showResults();
+    await W.openWikiPage("notes/y.md", true);
+    assert.ok(await waitFor(() => S.app.tabs.length === 2 && !resOn() && shown().includes("yの本文")), "結果一覧を出したまま新しいタブで開いたページが出ない");
+    await S.activateTab(tab.id);
+    assert.ok(await waitFor(() => rows().length === 3), "openWikiPage の新しいタブの後に元のタブの結果一覧が消えた");
+    await closeOthers();
+    tab.wiki = { path: "a.md", root: "/v", scrollTop: 0, editing: false };
+    assert.ok(await waitFor(() => W.wk.page?.path === "a.md"));
+    // md 以外の行も同じ 2 項目（クリック / ⌘クリックと同じ）
+    await showResults();
+    ctx(rows()[1]);
+    assert.deepEqual(labels(), ["開く", "新しいタブで開く"]);
+    assert.equal(mtarget.querySelector(".wk-lm-head")?.textContent.trim(), "img/a.png");
+    // 別の箱のスクロール（チャットの自動追従など）では閉じない・結果一覧のスクロールで閉じる（メニューを出した行を動かす）
+    const box = document.createElement("div");
+    document.body.append(box);
+    box.dispatchEvent(new Event("scroll"));
+    flushSync();
+    assert.ok(LM.linkMenu.cur, "別の箱のスクロールで閉じた");
+    box.remove();
+    list().dispatchEvent(new Event("scroll"));
+    flushSync();
+    assert.equal(LM.linkMenu.cur, null, "結果一覧のスクロールで閉じない");
+    // 右クリックで行の中にできた選択（WebKit が下の語を選ぶ）は消す・行の外の選択は残す
+    const sel = window.getSelection();
+    sel.selectAllChildren(rows()[0].querySelector(".wk-hit-title"));
+    assert.equal(sel.rangeCount, 1);
+    ctx(rows()[0]);
+    assert.equal(sel.rangeCount, 0, "行の中の選択を消さない");
+    LM.closeLinkMenu();
+    const outside = document.createElement("p");
+    outside.textContent = "外の字";
+    document.body.append(outside);
+    sel.selectAllChildren(outside);
+    ctx(rows()[0]);
+    assert.equal(sel.rangeCount, 1, "行の外の選択を消した");
+    sel.removeAllRanges();
+    outside.remove();
+    // 右ボタンの mousedown は止める（焦点を検索欄から行へ移さない）・左ボタンは止めない
+    const down = (button) => {
+      const e = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button });
+      rows()[0].querySelector(".wk-hit-title").dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    assert.equal(down(2), true, "右ボタンの mousedown を止めない");
+    flushSync();
+    assert.ok(LM.linkMenu.cur, "右ボタンの mousedown で閉じた");
+    assert.equal(down(0), false, "左ボタンの mousedown を止めた");
+    // 開く = 同じタブで開いて結果一覧を畳む（ページの本文が出る・離れたページを履歴に積む）
+    scrollList(90);
+    W.wk.sel = 2;
+    ctx(rows()[0]);
+    item("開く").click();
+    assert.ok(await waitFor(() => tab.wiki.path === "notes/y.md" && !resOn() && shown().includes("yの本文")), "同じタブで開かない");
+    assert.deepEqual([S.app.tabs.length, W.resultsShown(), hist(tab.wiki).back], [1, false, [["a.md", 0]]], "タブが増えた / 結果一覧を畳まない / 履歴");
+    // ページから検索欄に戻る（実部品 WikiSearch の onFocus）= 同じタブに結果一覧が読んでいた位置・選んでいた行のまま戻る（語は同じ = 読み直しは裏の形）
+    const { default: WikiSearch } = await import("./WikiSearch.svelte");
+    const starget = document.createElement("div");
+    document.body.append(starget);
+    const scmp = mount(WikiSearch, { target: starget });
+    try {
+      flushSync();
+      searched = 0;
+      starget.querySelector("#wk-search").dispatchEvent(new FocusEvent("focus"));
+      assert.ok(await waitFor(() => rows().length === 3 && searched === 1), "検索欄に戻っても結果一覧が出ない");
+      await sleep(10);
+      assert.deepEqual([list().scrollTop, W.wk.sel], [90, 2], "ページから結果一覧へ戻ると位置 / 選んだ行が変わった");
+    } finally {
+      unmount(scmp);
+      starget.remove();
+    }
+  } finally {
+    stopWiki?.();
+    delete proto.scrollTop;
+    if (hadInto) proto.scrollIntoView = into0;
+    else delete proto.scrollIntoView;
+    W.wk.q = "";
+    for (const x of S.app.tabs) if (x.wiki) delete x.wiki.results;
+    W.wk.results = [];
+    W.wk.resultsTotal = 0;
+  }
+  unmount(menu);
+  unmount(cmp);
+  target.remove();
+  mtarget.remove();
+  tests++;
+}
+
+// ---------- ⑦'' 結果一覧の表示と位置はタブごと（続き・実部品 WikiPage）: 結果一覧のタブ同士の切替（部品は作り直さない）でそれぞれの位置・
+// 同じタブで新しい語 = 一覧を先頭へ・新しい語の応答を待つ間に裏の読み直しが勝っても新しい語の結果として入る（先頭・選択 = 0）・
+// 位置を覚えていないタブは選んだ行を見える所へ寄せる・別のワークスペースのタブの旗は読み直しの理由にならず、語を消しても下りない ----------
+{
+  const { default: WikiPage } = await import("./WikiPage.svelte");
+  const { clearSearch } = await import("./search.svelte.ts");
+  const files = { "a.md": "# A\n\n元のページ\n" };
+  handlers.wiki_read_gui = (a) => page(a.path, files[a.path] ?? "");
+  const HITS = ["p", "q", "r"].map((p) => ({ path: `notes/${p}.md`, kind: "md", title: p, snippet: null, tags: [] }));
+  let searched = 0;
+  let hold = null; // 次の 1 回の応答を待たせる（release で返す）
+  handlers.wiki_search = () => {
+    searched++;
+    const r = { pages: HITS.map((h) => ({ ...h })), total: HITS.length };
+    if (!hold) return r;
+    const h = hold;
+    hold = null;
+    return new Promise((res) => (h.release = () => res(r)));
+  };
+  await S.activateTab(tab.id);
+  for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+  W.wk.page = null;
+  tab.wiki = { path: "a.md", root: "/v", scrollTop: 0, editing: false };
+  const target = document.createElement("div");
+  document.body.append(target);
+  const proto = HTMLElement.prototype;
+  Object.defineProperty(proto, "scrollTop", { configurable: true, get() { return this.__st ?? 0; }, set(v) { this.__st = v; } });
+  const hadInto = Object.hasOwn(proto, "scrollIntoView");
+  const into0 = proto.scrollIntoView;
+  const intoView = [];
+  proto.scrollIntoView = function () {
+    intoView.push(this.dataset?.i);
+  };
+  const cmp = mount(WikiPage, { target });
+  const stopWiki = W.initWiki();
+  try {
+    assert.ok(await waitFor(() => W.wk.page?.path === "a.md" && target.querySelector(".wk-body")), "ページを描かない");
+    const rows = () => [...target.querySelectorAll(".wk-hit")];
+    const list = () => target.querySelector(".wk-res-list");
+    const resOn = () => !!target.querySelector(".wk-res");
+    const front = () => S.app.tabs.find((x) => x.id === S.app.tab);
+    const scrollList = (top) => {
+      list().scrollTop = top;
+      list().dispatchEvent(new Event("scroll"));
+      flushSync();
+    };
+    const changed = () => emit("wiki-changed", { all: false, added: [], removed: [], modified: ["notes/zz.md"] });
+    W.wk.q = "本文";
+    W.wk.results = HITS.map((h) => ({ ...h }));
+    W.wk.resultsTotal = 3;
+    W.wk.sel = 0;
+    W.setResultsShown(true);
+    assert.ok(await waitFor(() => rows().length === 3), "結果一覧が出ない");
+    scrollList(50);
+    // 結果一覧を出しているタブ同士（A = tab の 50・B の 80）の切替 = 部品は作り直さずにそれぞれの位置へ
+    await S.openTabInMode();
+    const b = front();
+    assert.ok(await waitFor(() => target.querySelector(".wk-home") && !resOn()), "⌘T のタブがホームでない");
+    W.setResultsShown(true);
+    assert.ok(await waitFor(() => rows().length === 3), "B に結果一覧が出ない");
+    scrollList(80);
+    const el = list();
+    for (const [id, top, what] of [[tab.id, 50, "A"], [b.id, 80, "B"], [tab.id, 50, "A（2 回目）"]]) {
+      await S.activateTab(id);
+      assert.ok(await waitFor(() => list()?.scrollTop === top), `結果一覧のタブ同士の切替で ${what} の位置に戻らない（${list()?.scrollTop}・覚えた位置 = ${top}）`);
+      assert.equal(list(), el, "結果一覧を作り直した（試験の前提 = 部品が残る切替）");
+    }
+    // 同じタブで一覧を下へ送った後に新しい語（選択は元から 0）= 一覧が先頭へ
+    assert.equal(W.wk.sel, 0);
+    scrollList(70);
+    searched = 0;
+    W.wk.q = "新しい語";
+    W.searchSoon(0);
+    assert.ok(await waitFor(() => searched === 1 && !W.wk.searching), "新しい語で検索しない");
+    assert.ok(await waitFor(() => list().scrollTop === 0), `同じタブで新しい語を打っても一覧が先頭へ戻らない（${list().scrollTop}）`);
+    // 新しい語の応答を待つ間に裏の読み直し（wiki-changed）が走って勝つ = それでも新しい語の結果として入る（先頭・選択 = 0）
+    scrollList(60);
+    W.wk.sel = 2;
+    flushSync();
+    hold = {};
+    const held = hold;
+    searched = 0;
+    W.wk.q = "遅い語";
+    W.searchSoon(0);
+    assert.ok(await waitFor(() => searched === 1 && held.release), "新しい語の検索を待たせられない（試験の前提）");
+    changed();
+    assert.ok(await waitFor(() => searched === 2 && !W.wk.searching, 3000), "待つ間に裏の読み直しが走らない（試験の前提）");
+    await sleep(10);
+    assert.deepEqual([list().scrollTop, W.wk.sel], [0, 0], "新しい語の応答を待つ間に裏の読み直しが勝つと、前の語の位置 / 選択のまま出た");
+    held.release();
+    await sleep(10);
+    // 裏の読み直しが新しい語の扱いを使い切った = 次の読み直しは選択を保つ
+    W.wk.sel = 1;
+    searched = 0;
+    changed();
+    assert.ok(await waitFor(() => searched === 1 && !W.wk.searching, 3000), "裏の読み直しが走らない");
+    assert.equal(W.wk.sel, 1, "新しい語の結果が入った後の裏の読み直しで選択を 0 に戻した");
+    // 位置を覚えていないタブで一覧を出す = 選んだ行を見える所へ寄せる（覚えていれば寄せない = ⑦'）
+    await S.openTabInMode();
+    const c = front();
+    assert.ok(await waitFor(() => target.querySelector(".wk-home")), "⌘T のタブがホームでない（2 回目）");
+    assert.equal(c.wiki.resultsTop, undefined);
+    W.wk.sel = 2;
+    intoView.length = 0;
+    W.setResultsShown(true);
+    assert.ok(await waitFor(() => rows().length === 3), "C に結果一覧が出ない");
+    assert.ok(await waitFor(() => intoView.includes("2")), `位置を覚えていないタブで選んだ行へ寄せない（${JSON.stringify(intoView)}）`);
+    // 別のワークスペースのタブ（root が画面の root と違う・裏）の旗: 監視の読み直しの理由にならない・画面のワークスペースの語を消しても下りない
+    await S.activateTab(tab.id);
+    c.wiki = { path: null, root: "/other", scrollTop: 0, editing: false, results: true }; // 裏のタブ
+    W.setResultsShown(false);
+    delete b.wiki.results;
+    assert.ok(await waitFor(() => !resOn() && W.wk.page?.path === "a.md"), "A がページに戻らない");
+    assert.ok(W.hasQuery(), "語が無い（試験の前提）");
+    searched = 0;
+    changed();
+    await sleep(1200);
+    assert.equal(searched, 0, "別のワークスペースのタブの旗で画面のワークスペースの検索を読み直した");
+    W.setResultsShown(true);
+    clearSearch();
+    assert.deepEqual([tab.wiki.results, c.wiki.results], [undefined, true], "語を消して別のワークスペースのタブの旗を下ろした / 画面のタブの旗が残った");
+  } finally {
+    stopWiki();
+    if (hold?.release) hold.release();
+    delete proto.scrollTop;
+    if (hadInto) proto.scrollIntoView = into0;
+    else delete proto.scrollIntoView;
+    W.wk.q = "";
+    for (const x of S.app.tabs) if (x.wiki) delete x.wiki.results;
+    W.wk.results = [];
+    W.wk.resultsTotal = 0;
+    W.wk.sel = 0;
+  }
+  await S.activateTab(tab.id);
+  for (const x of S.app.tabs.filter((x) => x.id !== tab.id)) await S.closeTab(x.id);
+  unmount(cmp);
+  target.remove();
   tests++;
 }
 
@@ -757,6 +1180,11 @@ const hist = (w) => ({ back: (w.back ?? []).map((h) => [h.path, h.scrollTop]), f
   assert.deepEqual([tab.wiki.path, S.app.toast], [null, OFF], "切なのに隠しフォルダのページを開いた / 案内が無い");
   await assert.rejects(W.readPage(".github/README.md"), (e) => e.message === OFF, "切の readPage が案内の文で断らない");
   assert.ok(!calls.some((c) => c.name === "wiki_read_hidden"), "切なのに wiki_read_hidden を呼んだ");
+  // 検索の結果から新しいタブで開こうとしても開かない = 結果一覧は畳まない（⑦' の続き・openHit）
+  W.setResultsShown(true);
+  await (await import("./search.svelte.ts")).openHit(".github/README.md", true);
+  assert.deepEqual([S.app.tabs.length, S.app.tab, W.resultsShown()], [1, tab.id, true], "開けなかったのに結果一覧を畳んだ");
+  W.setResultsShown(false);
 
   // 入（メニュー → wiki-state）: いちばん上の隠しフォルダが薄い色の行・普通のフォルダの中の物はそのフォルダを開くと出る
   show = true;

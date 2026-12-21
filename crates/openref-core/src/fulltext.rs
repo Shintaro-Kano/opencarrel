@@ -6,7 +6,7 @@
 //!   `fulltext_fts`（external content FTS5）はトリガーで自動同期される（db.rs TRIGGERS_V7）
 //! - 抽出失敗・テキスト層なし（スキャン PDF）も **空で記録**して理由を残す（二重抽出を避ける）。
 //!   実体が無い / CloudStorage で未ダウンロード（dataless）/ 読めない場合は**記録しない**（後で再試行できる）
-//! - 内蔵抽出が文字化け（U+FFFD）し pdftotext も無いときは化けたまま status='partial' で記録し、
+//! - 内蔵抽出が文字化け（U+FFFD・または字の取れない頁 = `pdftools::unreadable_page`）し pdftotext も無いときは化けたまま status='partial' で記録し、
 //!   poppler が入った後の `backfill` で自動的に取り直す（status='ok' でも化けていれば取り直す = 旧索引の自己修復）
 //! - 和文は `model::cjk_spaced` で cjk 列へ（items_fts と同じ per-char phrase 方式。検索側 search.rs と対）
 //! - MCP `get_fulltext` は同じキャッシュを読む（無ければここで抽出）。頁区切りは \f
@@ -138,8 +138,9 @@ pub fn store_extracted(conn: &rusqlite::Connection, attachment_id: i64, extracte
                 if ex.backend == "builtin-garbled" {
                     // 化けたまま（poppler 無し）。検索には部分的に使えるので入れるが、後で取り直す印を残す
                     let detail = format!(
-                        "内蔵抽出が文字化け（U+FFFD {:.0}%）・pdftotext 無し。poppler 導入後の openref fulltext index で取り直し",
-                        crate::pdftools::garbled_ratio(&ex.pages) * 100.0
+                        "内蔵抽出が文字化け（U+FFFD {:.0}%・字の取れない頁 {}）・pdftotext 無し。poppler 導入後の openref fulltext index で取り直し",
+                        crate::pdftools::garbled_ratio(&ex.pages) * 100.0,
+                        crate::pdftools::unreadable_pages(&ex.pages)
                     );
                     store_text(conn, attachment_id, &text, Some(md5), "partial", Some(&detail))?;
                 } else {
@@ -241,12 +242,28 @@ pub struct BackfillReport {
     pub skipped: usize,
 }
 
-/// [`backfill`] の問い合わせ。本文は文字化けの判定にだけ使う = U+FFFD を含む status='ok' の行だけ返す
-/// （`looks_garbled` は U+FFFD の割合を見るので、含まない本文は化けていない。全添付の本文を一度にメモリへ載せない）
-const BACKFILL_SQL: &str = "SELECT a.id, a.path, a.md5, f.md5, f.status,
-            CASE WHEN f.status = 'ok' AND instr(f.text, char(65533)) > 0 THEN f.text END
+/// [`backfill`] の問い合わせ（本文は読まない = 化けの判定は [`garbled_ok_ids`] が 1 行ずつ読んで済ませる）
+const BACKFILL_SQL: &str = "SELECT a.id, a.path, a.md5, f.md5, f.status
          FROM attachments a LEFT JOIN fulltext f ON f.attachment_id = a.id
          WHERE a.kind = 'pdf' ORDER BY a.id";
+
+/// status='ok' なのに本文が化けている添付の id（今の化けの判定より前に索引した行）。
+/// 本文は 1 行ずつ読んで頁（\f 区切り）ごとに `pdftools::looks_garbled` で判定する = 全添付の本文を一度にメモリへ載せない。
+/// 頁に分けて見る = 字の取れない頁（`unreadable_page`）は 1 頁だけのことが多く、文書全体の割合では埋もれる
+fn garbled_ok_ids(conn: &rusqlite::Connection) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare("SELECT attachment_id, text FROM fulltext WHERE status = 'ok'")?;
+    let mut rows = stmt.query([])?;
+    let mut ids = std::collections::HashSet::new();
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let text: String = r.get(1)?;
+        let pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
+        if crate::pdftools::looks_garbled(&pages) {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
 
 #[derive(Debug)]
 pub enum BackfillStep {
@@ -267,20 +284,18 @@ pub fn backfill(
     mut on_each: impl FnMut(usize, usize, &str, &BackfillStep),
 ) -> Result<BackfillReport> {
     let mut stmt = db.conn.prepare(BACKFILL_SQL)?;
-    let rows: Vec<(i64, String, Option<String>, Option<String>, Option<String>, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+    let rows: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
+    let garbled_ok = garbled_ok_ids(&db.conn)?;
     let have_pdftotext = crate::pdftools::find_pdftotext().is_some();
     let mut rep = BackfillReport { total: rows.len(), ..Default::default() };
-    for (i, (id, path, a_md5, f_md5, status, text)) in rows.into_iter().enumerate() {
+    for (i, (id, path, a_md5, f_md5, status)) in rows.into_iter().enumerate() {
         let done = match (&f_md5, status.as_deref()) {
             (Some(f), Some(st)) => {
                 let md5_ok = a_md5.as_deref().map(|a| a == f).unwrap_or(true);
-                let garbled = text
-                    .as_deref()
-                    .map(|t| crate::pdftools::looks_garbled(&[t.to_string()]))
-                    .unwrap_or(false);
+                let garbled = garbled_ok.contains(&id);
                 match st {
                     "error" => false,
                     "partial" => md5_ok && !have_pdftotext,
@@ -539,6 +554,8 @@ mod tests {
         let garbled = format!("{} {}", "\u{FFFD}".repeat(600), "zebrafish ".repeat(50));
         // U+FFFD を 1 字だけ含む（閾値の下 = 化けていない扱い）
         let one_fffd = format!("{}\u{FFFD}", "normal text ".repeat(100));
+        // 2 頁目だけ字が取れない（U+FFFD は 0・文書全体では字が過半 = 頁に分けないと見逃す）
+        let unreadable_p2 = format!("{}\u{c}{}", "normal text ".repeat(300), " . , \u{0} ⁽ ⁾ ".repeat(60));
         // (id, 添付の md5, fulltext 行: (md5, status, text))
         let rows: &[(i64, Option<&str>, Option<(Option<&str>, &str, &str)>)] = &[
             (1, Some("m"), Some((Some("m"), "ok", &garbled))),
@@ -552,6 +569,7 @@ mod tests {
             (9, Some("m"), Some((Some("other"), "ok", "plain body"))),
             (10, None, Some((Some("m"), "ok", "plain body"))),
             (11, Some("m"), Some((None, "ok", "plain body"))),
+            (12, Some("m"), Some((Some("m"), "ok", &unreadable_p2))),
         ];
         for (id, a_md5, ft) in rows {
             db.conn
@@ -573,30 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn backfill_query_returns_text_only_for_ok_rows_with_fffd() {
+    fn garbled_ok_ids_judges_ok_rows_page_by_page() {
         let db = backfill_fixture();
-        let mut stmt = db.conn.prepare(BACKFILL_SQL).unwrap();
-        let got: Vec<(i64, Option<String>, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(4)?, r.get(5)?)))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        assert_eq!(got.len(), 11);
-        for (id, status, text) in got {
-            match id {
-                // U+FFFD を含む ok の行は本文がそのまま返る
-                1 | 3 => {
-                    assert_eq!(status.as_deref(), Some("ok"));
-                    let t = text.unwrap_or_else(|| panic!("{id}: 本文が返らない"));
-                    assert!(t.contains('\u{FFFD}'), "{id}");
-                    let stored: String =
-                        db.conn.query_row("SELECT text FROM fulltext WHERE attachment_id = ?1", [id], |r| r.get(0)).unwrap();
-                    assert_eq!(t, stored, "{id}");
-                }
-                // U+FFFD の無い ok・ok 以外（U+FFFD を含む partial / empty も）・fulltext 行なしは NULL
-                _ => assert_eq!(text, None, "{id} ({status:?})"),
-            }
-        }
+        let mut got: Vec<i64> = garbled_ok_ids(&db.conn).unwrap().into_iter().collect();
+        got.sort();
+        // U+FFFD の多い ok（1）と、2 頁目だけ字が取れない ok（12）。U+FFFD が 1 字だけ（3）・化けた partial / empty
+        // （4・6 = ok 以外は見ない）・普通の ok は入らない
+        assert_eq!(got, vec![1, 12]);
     }
 
     #[test]
@@ -610,15 +611,15 @@ mod tests {
             }
         })
         .unwrap();
-        // 化けた ok・pdftotext があるときの partial・error・fulltext 行なし・md5 の食い違い・fulltext.md5 なし
-        let mut want = vec![1, 7, 8, 9, 11];
+        // 化けた ok（U+FFFD・字の取れない頁）・pdftotext があるときの partial・error・fulltext 行なし・md5 の食い違い・fulltext.md5 なし
+        let mut want = vec![1, 7, 8, 9, 11, 12];
         if crate::pdftools::find_pdftotext().is_some() {
             want.push(4);
             want.sort();
         }
         assert_eq!(retried, want);
-        assert_eq!((rep.total, rep.already, rep.skipped), (11, 11 - want.len(), want.len()));
+        assert_eq!((rep.total, rep.already, rep.skipped), (12, 12 - want.len(), want.len()));
         let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM fulltext", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 10, "実体なしは記録しない");
+        assert_eq!(n, 11, "実体なしは記録しない");
     }
 }

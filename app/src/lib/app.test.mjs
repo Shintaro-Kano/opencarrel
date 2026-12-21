@@ -853,6 +853,24 @@ tests++;
   tests++;
 }
 
+// 一覧は全件を出す（500 件で切らない）: core と同じく limit で切る応答（0 = 既定の 200）に 700 件 = 一覧の行もツールバーの件数も 700
+// （500 で切ると、サイドバーの件数と一覧の件数が食い違い、超えた分が知らせなしに消える）
+{
+  const before = rows().length;
+  const big = Array.from({ length: 700 }, (_, i) => ({ key: `B${i}`, title: `大きな蔵書 ${i}`, firstAuthor: "A", tags: [], year: 2020, starred: false, hasPdf: false }));
+  listRows = (a) => big.slice(0, a.filter.limit || 200);
+  await S.refreshList();
+  await settle();
+  assert.equal(rows().length, 700, `一覧が全件を出さない（${rows().length} 行）`);
+  assert.equal($(".lb-count").textContent.trim(), "700 件", "ツールバーの件数が全件でない");
+  assert.equal(rows().at(-1).textContent.includes("大きな蔵書 699"), true, "最後の行が出ていない");
+  listRows = null;
+  await S.refreshList();
+  await settle();
+  assert.equal(rows().length, before, "元の一覧に戻らない");
+  tests++;
+}
+
 // 並びのメニュー: 件数の左・3 項目・選択中をもう一度押すと向きが反転・別の項目は自然な向き・ui_list_sort に覚える・検索中も・どのビューでも・タブには持たない
 {
   const last = () => calls.filter((c) => c.name === "list_items").at(-1).args.filter;

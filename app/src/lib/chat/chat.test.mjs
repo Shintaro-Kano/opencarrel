@@ -1918,7 +1918,8 @@ target.remove();
 // 木（wiki_list）は増減（all / added / removed）と「知らない modified」（木に無いパス = core が同期で索引に入れた新規ページ）のときだけ・
 // Tags 箱は毎回（ログの `#tag` も索引に入る）・Ingest / Chat log 箱はそのフォルダに変更があるときだけ
 {
-  W.wk.showResults = false;
+  // どのタブも結果一覧を出していない（検索の読み直しはここでは数えない）
+  for (const x of S.app.tabs) if (x.wiki) delete x.wiki.results;
   const pg = (path, title = "") => ({ path, kind: "md", title, tags: [], items: [], mtime: 0, size: 0 });
   const known = ["chat-log/x.md", "notes/a.md", "ingest/x.pdf", "notes/b.md", "img/x.png"].map((p) => pg(p));
   handlers.wiki_list = () => ({ total: known.length, count: known.length, pages: known.map((p) => ({ ...p })) });

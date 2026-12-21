@@ -398,7 +398,7 @@ pub fn guard_first_candidate(title: &str, text: &str, lenient: bool) -> Guard {
 }
 
 /// 題名ガードを掛けられない本文か（掛けないときの理由）:
-/// - 文字化け（U+FFFD が 1% 超・`pdftools::looks_garbled`）
+/// - 文字化け（U+FFFD が 1% 超・字の取れない頁・`pdftools::looks_garbled`）
 /// - 和文主体（CJK 20 字以上かつ 10% 以上。実測: J-STAGE 和文は CJK 2119 / ラテン 605、英文論文は 0〜数文字）
 /// - 空白主体（非空白が 25% 未満 = グリフが抽出できていない。実測: ToUnicode の無い和文 PDF は空白 95%・CJK 0、
 ///   通常の英文 PDF は空白 14〜15%）

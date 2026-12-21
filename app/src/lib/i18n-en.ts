@@ -377,7 +377,7 @@ export const en: Record<string, string> = {
   "一覧に表示できませんでした": "Could not show it in the list",
   "✗ 一覧に表示できませんでした（新しいタブを開けません。処理中・取込の実行中は後で開いてください）": "✗ Could not show it in the list (a new tab cannot be opened while something is running or importing; please try again later)",
   "✗ 一覧に表示できませんでした（文献が見つかりません）": "✗ Could not show it in the list (item not found)",
-  "✗ 一覧に表示できませんでした（表示件数の上限の外など）": "✗ Could not show it in the list (e.g. beyond the display limit)",
+  "✗ 一覧に表示できませんでした（一覧の読み直しの後も見つかりません）": "✗ Could not show it in the list (not found even after reloading the list)",
   "外部の変更を読み込めません": "Cannot load external changes",
   "タブを保存できません": "Cannot save tabs",
   "✗ タブの読込に失敗: ": "✗ Failed to load tabs: ",

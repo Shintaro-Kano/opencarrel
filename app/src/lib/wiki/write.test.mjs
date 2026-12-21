@@ -833,12 +833,12 @@ const click = (h, label) => [...pop(h).querySelectorAll("button")].find((b) => b
   const editing = () => has(".cm-editor");
   const startSearch = () => {
     W.wk.q = "所見";
-    W.wk.showResults = true;
+    W.setResultsShown(true);
     flushSync();
   };
   const endSearch = () => {
     W.wk.q = "";
-    W.wk.showResults = false;
+    W.setResultsShown(false);
     flushSync();
   };
   const COVERS = [
@@ -951,7 +951,7 @@ const click = (h, label) => [...pop(h).querySelectorAll("button")].find((b) => b
   ];
   for (const [name, on, off] of COVERS) {
     W.wk.q = "所見";
-    W.wk.showResults = true;
+    W.setResultsShown(true);
     on();
     closer = off;
     flushSync();
@@ -962,7 +962,7 @@ const click = (h, label) => [...pop(h).querySelectorAll("button")].find((b) => b
     // 覆いが無い次の Esc は今までどおり検索を消す
     esc();
     assert.equal(W.wk.q, "", `${name}: 覆いが無いのに Esc が検索を消さない`);
-    W.wk.showResults = false;
+    W.setResultsShown(false);
     flushSync();
   }
   window.removeEventListener("keydown", early);

@@ -27,7 +27,6 @@
   import { findHeading } from "./render/sanitize";
   import {
     goHistory,
-    hasQuery,
     navigate,
     noteTitle,
     openPath,
@@ -35,6 +34,7 @@
     readPage,
     refNav,
     requestFind,
+    resultsOpen,
     rootReady,
     setEditing,
     setHeadings,
@@ -153,7 +153,7 @@
     if (w && body && wk.page && w.path === wk.page.path) w.scrollTop = body.scrollTop;
   }
 
-  const searching = $derived(wk.showResults && hasQuery());
+  const searching = $derived(resultsOpen()); // 前面のタブが結果一覧を出している（タブごと）
   // 検索の結果一覧から本文へ戻った（本文の箱を作り直した）= このタブの位置へ戻す（今までは先頭に戻っていた）。
   // 効かせるのは結果一覧から本文へ戻ったときだけ（結果一覧から編集へ戻った・編集 → 表示は今どおり）。
   // 見出しへの移動（wk.scrollTo の nonce）が来たら追うのをやめる（load と同じ照合）

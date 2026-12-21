@@ -104,8 +104,6 @@ export const wk = $state({
   q: "",
   /** Tags 箱で選んだ tag（AND） */
   qTags: [] as string[],
-  /** 中央に結果一覧を出す（結果をクリックしてページを開くと畳む・検索欄に戻ると再び出す） */
-  showResults: false,
   /** 検索の結果（raw = 置き換えだけ） */
   get results(): WikiSearchHit[] {
     return resultsRaw;
@@ -763,7 +761,7 @@ export async function loadWikiStatus() {
   if (!st.error && (stale || !wk.pages.length)) {
     stale = false;
     await loadAll();
-    if (wk.showResults && hasQuery()) void runSearch(true);
+    if (anyResultsShown() && hasQuery()) void runSearch(true);
   }
 }
 
@@ -829,7 +827,6 @@ export const SHELF = {
   newDirs: { copy: "same", blank: () => new SvelteSet<string>() },
   q: { copy: "same", blank: () => "" },
   qTags: { copy: "array", blank: (): string[] => [] },
-  showResults: { copy: "same", blank: () => false },
   results: { copy: "same", blank: (): WikiSearchHit[] => [] },
   resultsTotal: { copy: "same", blank: () => 0 },
   sel: { copy: "same", blank: () => 0 },
@@ -892,6 +889,7 @@ function resetFront() {
   ++inboxSeq;
   ++chatLogSeq;
   ++searchSeq;
+  freshPending = false;
   ++statusSeq;
   ++refSeq;
   ++hiddenSeq;
@@ -1150,26 +1148,73 @@ export function hasQuery(): boolean {
   return wk.q.trim() !== "" || wk.qTags.length > 0;
 }
 
-/** 検索欄の入力・tag の選択の後に呼ぶ（debounce 200ms）。条件が空なら結果を畳む */
-export function searchSoon(delay = 200) {
+// 結果一覧の表示はタブごと（TabWiki.results・その一覧のスクロール位置 = resultsTop）。語と結果はワークスペースで 1 つ（wk）。
+// 結果一覧のタブから新しいタブでページを開いても、元のタブに戻ると結果一覧が読んでいた位置で残る
+
+/** 前面の Note タブが結果一覧を出すことにしているか（前面が Note でなければ出していない） */
+export function resultsShown(): boolean {
+  return !!frontWiki()?.results;
+}
+
+/** 前面の Note タブの結果一覧の表示を切り替える（前面が Note でなければ何もしない）。下ろすときは鍵ごと消す（タブの値を元の形に戻す） */
+export function setResultsShown(on: boolean) {
+  const w = frontWiki();
+  if (!w) return;
+  if (on) w.results = true;
+  else if (w.results) delete w.results;
+}
+
+/** 前面の Note タブが結果一覧を出している（WikiPage が本文の代わりに結果一覧を出す条件） */
+export function resultsOpen(): boolean {
+  return resultsShown() && hasQuery();
+}
+
+/** 画面のワークスペースのタブのどれかが結果一覧を出している（裏のタブの一覧も監視の読み直しで古くしない） */
+function anyResultsShown(): boolean {
+  return app.tabs.some((x) => onShown(x.wiki) && !!x.wiki.results);
+}
+
+/** 語を打ち直した新しい結果の世代（WikiResults が一覧を先頭へ戻す合図）。裏の読み直し（keepSel）では進めない */
+let freshGen = $state(0);
+export function resultsFreshGen(): number {
+  return freshGen;
+}
+
+/** 検索欄の入力・tag の選択の後に呼ぶ（debounce 200ms）。条件がある = 前面のタブに結果一覧を出す。
+    条件が空 = 結果を空にし、画面のワークスペースのタブ全部の結果一覧を下ろす（消した後に別のタブで新しい語を打っても、
+    前に出していたタブが勝手に結果一覧へ戻らない）。keep = 語は変わっていない（検索欄に戻った）= 裏の読み直しと同じく選んでいた行と一覧の位置を保つ */
+export function searchSoon(delay = 200, keep = false) {
   clearTimeout(searchTimer);
   if (!hasQuery()) {
     ++searchSeq;
-    wk.showResults = false;
+    freshPending = false;
+    for (const x of app.tabs) if (onShown(x.wiki) && x.wiki.results) delete x.wiki.results;
     wk.results = [];
     wk.resultsTotal = 0;
     wk.searching = false;
     wk.searchError = null;
     return;
   }
-  wk.showResults = true;
-  searchTimer = setTimeout(() => void runSearch(), delay);
+  setResultsShown(true);
+  searchTimer = setTimeout(() => void runSearch(keep), delay);
 }
+
+/** 新しい語の結果が入った = どのタブの一覧の位置も先頭へ（前の語の結果の位置へ飛ばない） */
+function freshResults() {
+  for (const x of app.tabs) if (onShown(x.wiki) && x.wiki.resultsTop) x.wiki.resultsTop = 0;
+  freshGen++;
+}
+
+/** 結果がまだ入っていない新しい語の検索がある（runSearch(false) の入口で立て、結果を画面に入れた所・語を消した・root を移ったで下ろす）。
+    その応答を待つ間に裏の読み直し（keepSel）が走ると、世代（searchSeq）で新しい語の側が捨てられる → 後から来た読み直しが新しい語の結果として入れる
+    （選択と一覧の位置を前の語のまま残さない） */
+let freshPending = false;
 
 /** keepSel = 裏の読み直し（wiki-changed）: 選んでいた行と同じ path があればその位置へ・無ければ範囲に収める */
 async function runSearch(keepSel = false) {
   if (wikiUnset() || !hasQuery()) return;
-  const selPath = keepSel ? wk.results[wk.sel]?.path : undefined;
+  if (!keepSel) freshPending = true;
+  const selPath = keepSel && !freshPending ? wk.results[wk.sel]?.path : undefined;
   const seq = ++searchSeq;
   wk.searching = true;
   try {
@@ -1181,16 +1226,24 @@ async function runSearch(keepSel = false) {
     wk.results = r.pages ?? [];
     wk.resultsTotal = r.total ?? wk.results.length;
     wk.searchError = null;
-    if (keepSel) {
+    if (keepSel && !freshPending) {
       const i = selPath ? wk.results.findIndex((h) => h.path === selPath) : -1;
       wk.sel = i >= 0 ? i : Math.min(wk.sel, Math.max(0, wk.results.length - 1));
-    } else wk.sel = 0;
+    } else {
+      freshPending = false;
+      wk.sel = 0;
+      freshResults();
+    }
   } catch (e) {
     if (seq !== searchSeq) return;
     // 記号だけの語（英数字も和文も無い = bad_query）は 0 件として扱う
     wk.results = [];
     wk.resultsTotal = 0;
     wk.searchError = errorCode(e) === WIKI_CODES.badQuery ? null : String(e);
+    if (!keepSel || freshPending) {
+      freshPending = false;
+      freshResults();
+    }
   } finally {
     if (seq === searchSeq) wk.searching = false;
   }
@@ -1275,7 +1328,7 @@ export function initWiki(): () => void {
       if (plan.tags) void loadTags();
       if (plan.ingest) void loadIngest();
       if (plan.chatLog) void loadChatLog();
-      if (wk.showResults && hasQuery()) void runSearch(true);
+      if (anyResultsShown() && hasQuery()) void runSearch(true);
     }, 1000);
   });
   // WebView の遷移を Rust（openref-wiki-nav の許可リスト）が止めた = PDF の iframe の中のリンク等。外部ブラウザへは渡さない
@@ -1363,7 +1416,10 @@ export function onShown(w: TabWiki | null | undefined): w is TabWiki {
   return !w.root || !shown || w.root === shown;
 }
 
-/** ページを開く。newTab = 新しい Wiki タブ（⌘クリック・ItemDetail の Wiki 節）・それ以外は前面の Wiki タブの中で遷移 */
+/** ページを開く。newTab = 新しい Wiki タブ（⌘クリック・ItemDetail の Wiki 節）・それ以外は前面の Wiki タブの中で遷移。
+    同じタブで開いたらそのタブの結果一覧を畳む（語は残る）= 結果一覧は本文の代わりに出る（WikiPage）ので、残すと開いたページが覆われて見えない
+    （木 / 被リンク / チャットから開いても）。開かなかった（未設定・隠しフォルダの案内・未保存を残して移らない）ときは畳まない。
+    新しいタブで開く = 元のタブの結果一覧はそのまま（戻ると残っている）・新しいタブは結果一覧を出さない（表示はタブごと = TabWiki.results） */
 export async function openWikiPage(path: string | null, newTab = false, heading?: string, edit = false) {
   if (wikiUnset()) return;
   // 隠しフォルダの物（リンク・最近・履歴から）= 表示が切なら開かずに案内だけ
@@ -1385,6 +1441,7 @@ export async function openWikiPage(path: string | null, newTab = false, heading?
     await openTab({ kind: "all" }, { path, root: rootForNew(), scrollTop: 0, editing: edit });
     return;
   }
+  setResultsShown(false);
   if (front.path === path) {
     if (heading) jumpToHeading(heading);
     if (edit) front.editing = true;
@@ -1414,11 +1471,6 @@ export function canGo(dir: -1 | 1): boolean {
   return !!(dir < 0 ? w?.back : w?.fwd)?.length;
 }
 
-/** 検索の結果一覧を出している（WikiPage が本文の代わりに結果一覧を出す条件と同じ） */
-function resultsOpen(): boolean {
-  return wk.showResults && hasQuery();
-}
-
 /** 戻る（-1）/ 進む（1）= 前面の Note タブの中の履歴（⌘[ / ⌘]・ヘッダーの ‹ ›）。編集中の未保存は保存してから（保存できなければ移らない）。
     着地は離れたときのスクロール位置・表示で（編集には戻さない）。検索の結果一覧を出していれば、戻る = 結果一覧を畳んで今のページ
     （読んでいた位置 = WikiPage が戻す）へ・履歴は動かさない。進む = 畳んで行き先のページを見せる */
@@ -1429,7 +1481,7 @@ export async function goHistory(dir: -1 | 1) {
   if (!w || !canGo(dir)) return;
   const my = ++navSeq;
   if (dir < 0 && resultsOpen()) {
-    wk.showResults = false;
+    setResultsShown(false);
     return;
   }
   if (!(await canLeave())) return;
@@ -1446,7 +1498,7 @@ export async function goHistory(dir: -1 | 1) {
   to.push({ path: w.path, scrollTop: w.scrollTop });
   pendingHeading = null;
   wk.scrollTo = null;
-  wk.showResults = false;
+  setResultsShown(false); // 前面 = w（上で確かめた）
   w.path = next.path;
   w.scrollTop = next.scrollTop;
   w.editing = false;

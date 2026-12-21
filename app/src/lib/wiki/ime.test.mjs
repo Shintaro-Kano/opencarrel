@@ -110,9 +110,13 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
   const input = target.querySelector("#wk-search");
   const opened = [];
   handlers.wiki_read_gui = (a) => (opened.push(a.path), { path: a.path, abs_path: "/v/" + a.path, kind: "md", title: a.path, size: 0, mtime: 0, content: "", sha256: "R", truncated: false });
+  // 結果一覧の表示はタブごと = 前面を Note のタブにしてそのタブに出す
+  const front = S.app.tabs.find((t) => t.id === S.app.tab) ?? S.app.tabs[0];
+  S.app.tab = front.id;
+  front.wiki = { path: null, scrollTop: 0, editing: false };
   const arm = () => {
     W.wk.q = "かな";
-    W.wk.showResults = true;
+    W.setResultsShown(true);
     W.wk.results = [HIT];
     W.wk.sel = 0;
     flushSync();
@@ -126,7 +130,7 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
     assert.equal(e.defaultPrevented, false);
     input.dispatchEvent(key("Enter", init));
     flushSync();
-    assert.equal(W.wk.showResults, true, `IME の Enter（${name}）で結果を開いた`);
+    assert.equal(W.resultsShown(), true, `IME の Enter（${name}）で結果を開いた`);
     input.dispatchEvent(key("ArrowDown", init));
     assert.equal(W.wk.sel, 0, `IME の ↓（${name}）で選択を動かした`);
   }
@@ -151,7 +155,7 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
   assert.ok(await waitFor(() => searched === 1, 1000), "素の input で検索しない（試験の前提）");
   handlers.wiki_search = search0;
   W.wk.q = "";
-  W.wk.showResults = false;
+  W.setResultsShown(false);
   W.wk.results = [];
   unmount(cmp);
   target.remove();
@@ -174,9 +178,10 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
   assert.ok(S.frontWiki(), "前面が Wiki のタブでない（window の Esc を確かめられない）");
   const input = target.querySelector("#wk-search");
   W.wk.q = "かな";
-  W.wk.showResults = true;
+  W.setResultsShown(true);
   W.wk.results = [HIT];
   flushSync();
+  assert.ok(target.querySelector(".wk-res"), "結果一覧が出ない（試験の前提）");
   for (const [name, init] of IME) {
     input.dispatchEvent(key("Escape", init)); // 入力欄 → window へ上がる
     window.dispatchEvent(key("Escape", init)); // フォーカスが欄の外（結果一覧）でも
@@ -260,7 +265,8 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
     scrolled.push(this.dataset.i);
   };
   W.wk.q = "x";
-  W.wk.showResults = true;
+  assert.ok(S.frontWiki(), "前面が Note のタブでない（↑↓ は前面のタブの結果一覧で効く）");
+  W.setResultsShown(true);
   W.wk.results = ["a", "b", "c"].map((p) => ({ ...HIT, path: `${p}.md`, title: p }));
   W.wk.sel = 0;
   const target = mkTarget();
@@ -297,7 +303,7 @@ handlers.wiki_search = () => ({ hits: [], total: 0 });
   if (had) HTMLElement.prototype.scrollIntoView = orig;
   else delete HTMLElement.prototype.scrollIntoView;
   W.wk.q = "";
-  W.wk.showResults = false;
+  W.setResultsShown(false);
   W.wk.results = [];
   tests++;
 }

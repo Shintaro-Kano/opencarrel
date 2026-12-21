@@ -1,7 +1,8 @@
 //! PDF テキスト抽出の統一入口（配布物の外部依存ゼロ）。
 //!
 //! 第 1 候補 = 内蔵 pure-Rust（pdf-extract）。失敗 or ほぼ空（スキャン PDF）or **文字化け**（フォントを復号できず
-//! U+FFFD が混じる。一部の出版社の PDF では本文の 30〜70% が化け、著者名検索が当たらなくなる）
+//! U+FFFD が混じる。一部の出版社の PDF では本文の 30〜70% が化け、著者名検索が当たらなくなる。または
+//! U+FFFD は出ずに字が空白・NUL・記号に化けて頁の本文が消える = [`unreadable_page`]）
 //! のときだけ pdftotext（poppler）があれば fallback する。poppler が無ければ化けたまま返し backend を
 //! "builtin-garbled" にする（呼び手は status='partial' で記録し、poppler が入ったら自動で取り直す）。pdftotext の所在は候補探索で解決する:
 //! GUI アプリ / connectd は launchd の最小 PATH（/usr/bin:/bin:…）で起動するため Homebrew の
@@ -124,14 +125,33 @@ pub fn garbled_ratio(pages: &[String]) -> f64 {
 }
 
 /// 内蔵抽出の文字化け判定: 文書全体で非空白の 1% 超、または 200 字以上あるページのどれかで 5% 超が U+FFFD。
-/// 正常な PDF では U+FFFD は 0 なので、閾値は保守的でよい
+/// 正常な PDF では U+FFFD は 0 なので、閾値は保守的でよい。さらに字の取れない頁（[`unreadable_page`]）が
+/// 1 頁でもあれば化けとみなす
 pub fn looks_garbled(pages: &[String]) -> bool {
     if garbled_ratio(pages) > 0.01 {
         return true;
     }
     pages.iter().any(|p| {
-        p.chars().filter(|c| !c.is_whitespace()).count() >= 200 && garbled_ratio(std::slice::from_ref(p)) > 0.05
+        (p.chars().filter(|c| !c.is_whitespace()).count() >= 200 && garbled_ratio(std::slice::from_ref(p)) > 0.05)
+            || unreadable_page(p)
     })
+}
+
+/// 字の取れない頁: 非空白が 200 字以上あるのに、字（Unicode の文字・数字。和文も含む）が非空白の半分に満たない。
+/// フォントの対応表を内蔵抽出が読めず、U+FFFD を出さずに字を空白・NUL・記号（⁽ ₅ ⁄ など）へ落とす型
+/// （U+FFFD の割合では見つからない）。正常な頁は英文・和文・数表のどれでも字が非空白の大半を占め、
+/// この型の頁は 1 割に満たない = 半分を境にすれば、どちらも余裕を持って分かれる
+pub fn unreadable_page(page: &str) -> bool {
+    let (alnum, total) = page
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .fold((0usize, 0usize), |(a, t), c| (a + usize::from(c.is_alphanumeric()), t + 1));
+    total >= 200 && (alnum as f64) < (total as f64) * 0.5
+}
+
+/// 字の取れない頁の数（[`unreadable_page`]・記録の detail に出す）
+pub fn unreadable_pages(pages: &[String]) -> usize {
+    pages.iter().filter(|p| unreadable_page(p)).count()
 }
 
 /// 非空白が 20 文字以上あれば「テキスト層あり」とみなす
@@ -409,6 +429,29 @@ mod tests {
         // 短いページの数文字はノイズ扱い
         let noise = vec!["ok text ".repeat(50), "\u{FFFD}\u{FFFD} short".into()];
         assert!(!looks_garbled(&noise));
+    }
+
+    /// U+FFFD を出さずに字が空白・NUL・記号に化ける型（見出しの数語だけ取れて本文が記号になる頁）と、
+    /// 化けていない頁（英文・和文・数字の多い表）を分ける
+    #[test]
+    fn unreadable_page_detection() {
+        // 字の取れない頁: 見出しの数語だけ取れ、本文は記号と NUL と空白
+        let bad = format!("SECTION HEADING Part 12 {}", " , . \u{0} ⁽ ⁾ ₅ ⁄ - ’ “ ” ;".repeat(60));
+        assert!(unreadable_page(&bad));
+        let doc = vec![bad.clone(), "A readable page of plain discussion text ".repeat(40)];
+        assert!(looks_garbled(&doc), "1 頁でも字が取れなければ化け");
+        assert_eq!(unreadable_pages(&doc), 1);
+        assert_eq!(garbled_ratio(&doc), 0.0, "U+FFFD は 0 = U+FFFD の割合では見つからない");
+        // 化けていない頁
+        let english = "The sample was measured twice and the results are shown in the figure (Fig 1). ".repeat(10);
+        let japanese = "測定の結果を表にまとめ、条件ごとの違いを図に示して比べた。".repeat(10);
+        let table = "| Mean age (y) | 54.2 ± 12.1 | 61.0 ± 9.3 | P = .03 |\n".repeat(15);
+        for ok in [&english, &japanese, &table] {
+            assert!(!unreadable_page(ok), "{ok}");
+        }
+        assert!(!looks_garbled(&[english, japanese, table]));
+        // 短い頁（非空白 200 字未満）は記号ばかりでも判定しない
+        assert!(!unreadable_page(&" . , ⁽ ⁾ ".repeat(30)));
     }
 
     /// file=None で fallback に落ちる経路: 一時ファイルを作って pdftotext に渡し、Drop で消す。

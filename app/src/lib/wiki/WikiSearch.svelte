@@ -9,7 +9,7 @@
   import { onDestroy } from "svelte";
   import { t } from "../i18n.svelte";
   import { composing } from "../input";
-  import { hasQuery, searchSoon, wk } from "./wiki.svelte";
+  import { hasQuery, resultsShown, searchSoon, wk } from "./wiki.svelte";
   import { clearSearch, openHit } from "./search.svelte";
   import { leaveRecent, loadRecent, openRecent, recent, recentList, recentShown, removeRecent } from "./recent.svelte";
 
@@ -66,24 +66,25 @@
       if (e.key === "Enter") void openRecent(list[Math.min(recent.sel, list.length - 1)].path, e.metaKey);
       else recent.sel = (Math.min(recent.sel, list.length - 1) + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      if (!wk.showResults || !wk.results.length) return;
+      if (!resultsShown() || !wk.results.length) return;
       e.preventDefault();
       const n = wk.results.length;
       wk.sel = (wk.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
     } else if (e.key === "Enter") {
       const hit = wk.results[wk.sel];
-      if (!wk.showResults || !hit) return;
+      if (!resultsShown() || !hit) return;
       e.preventDefault();
       void openHit(hit.path, e.metaKey);
     }
   }
 
-  /** 検索欄に戻った = 条件が残っていれば結果一覧を再び出す */
+  /** 検索欄に戻った = 条件が残っていれば前面のタブに結果一覧を再び出す。語は変わっていない = 裏の読み直しと同じ形（選んでいた行と
+      このタブの一覧の位置を保つ = ページから結果一覧へ戻ると読んでいた位置） */
   function onFocus() {
     recent.focus = true;
     recent.sel = 0;
     void loadRecent();
-    if (hasQuery() && !wk.showResults) searchSoon(0);
+    if (hasQuery() && !resultsShown()) searchSoon(0, true);
   }
 </script>
 

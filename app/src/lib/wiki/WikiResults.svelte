@@ -1,12 +1,17 @@
 <script lang="ts">
   /* Note の中央の検索結果。ヘッダーの検索欄（WikiSearch・語）と Tags 箱（tag の AND）の結果 = wiki_search。
-     行 = 題名・パス・抜粋（一致箇所を <mark>）・tags。しばらく乗せるとプレビュー（preview.svelte.ts）。クリック = そのページを開いて結果を畳む（条件は残る）・⌘クリック = 新しいタブ。
-     行の tag のクリック = その tag を絞込に足す。Esc（検索欄で）/ × = 検索を消して木（ページ）に戻る */
-  import { tick } from "svelte";
+     行 = 題名・パス・抜粋（一致箇所を <mark>）・tags。しばらく乗せるとプレビュー（preview.svelte.ts）。クリック = そのページを開いてこのタブの結果を畳む（条件は残る）・⌘クリック = 新しいタブ（このタブの結果一覧は残る = openHit）。
+     右クリック = メニュー（開く / 新しいタブで開く = クリック / ⌘クリックと同じ。描くのは WikiLinkMenu）。
+     行の tag のクリック = その tag を絞込に足す。Esc（検索欄で）/ × = 検索を消して木（ページ）に戻る。
+     一覧のスクロール位置は前面のタブ（TabWiki.resultsTop）に覚え、描き直したとき・前面のタブが替わったときにそのタブの位置へ戻す
+     （新しい語の結果が入ったら先頭 = resultsFreshGen） */
+  import { tick, untrack } from "svelte";
   import { t, tn } from "../i18n.svelte";
-  import { wk } from "./wiki.svelte";
+  import { frontWiki } from "../state.svelte";
+  import { resultsFreshGen, wk } from "./wiki.svelte";
   import { clearSearch, openHit, toggleTag } from "./search.svelte";
   import { closePreview, hoverRow } from "./preview.svelte";
+  import { openLinkMenu } from "./linkmenu.svelte";
 
   let list = $state<HTMLDivElement | null>(null);
 
@@ -32,6 +37,27 @@
     } else if (e.button === 0) void openHit(path);
   }
 
+  /** 行の右クリック = WebView の既定のメニュー（Look Up 等 = 行を開く項目が無い）の代わりに 開く / 新しいタブで開く。
+      WebKit は右クリックで下の語を選んでから contextmenu を送る → 行の中にできた選択は消す（行は押して開く物 = 選んだ字は使えない）。
+      origin = 行（結果一覧のスクロールで閉じる）。右ボタンの mousedown は止める = 焦点を検索欄から行へ移さない（閉じた後も ↑↓ / Enter / Esc が検索欄に届く） */
+  function context(e: MouseEvent, path: string) {
+    e.preventDefault();
+    closePreview();
+    const row = e.currentTarget as HTMLElement;
+    const sel = window.getSelection();
+    if (sel?.anchorNode && row.contains(sel.anchorNode)) sel.removeAllRanges();
+    openLinkMenu({
+      x: e.clientX,
+      y: e.clientY,
+      head: path,
+      items: [
+        { label: t("開く"), run: () => openHit(path) },
+        { label: t("新しいタブで開く"), run: () => openHit(path, true) },
+      ],
+      origin: row,
+    });
+  }
+
   // hover で選んだ行（$state にしない = effect の依存にしない）。hover の選択ではスクロールしない（半分見えている行に乗るとリストが動く）
   let hoverSel = -1;
   function hover(i: number) {
@@ -40,9 +66,34 @@
     wk.sel = i;
   }
 
-  // 検索欄の ↑↓ で選んだ行を見える所へ（hover で選んだときは動かさない）
+  // 前面のタブの一覧の位置へ戻す（描き直した = ページ / 別のタブから戻った・結果一覧を出すタブ同士の切替・新しい語の結果 = 0）。
+  // 選んだ行を見せる effect（下）より先に置く = mount のときは戻した位置を優先する（下で初回を飛ばす）
+  const tw = $derived(frontWiki());
+  $effect(() => {
+    const w = tw;
+    const el = list;
+    resultsFreshGen();
+    if (!el || !w) return;
+    untrack(() => {
+      el.scrollTop = w.resultsTop ?? 0;
+    });
+  });
+
+  /** 利用者のスクロールを前面のタブに覚える */
+  function onScroll() {
+    const w = frontWiki();
+    if (w && list) w.resultsTop = list.scrollTop;
+  }
+
+  // 検索欄の ↑↓ で選んだ行を見える所へ（hover で選んだときは動かさない）。mount の 1 回目は、このタブに覚えた位置があれば
+  // 動かさない（戻した位置を選んだ行へ寄せ直さない = 読んでいた位置のまま）
+  let first = true;
   $effect(() => {
     const i = wk.sel;
+    if (first) {
+      first = false;
+      if (untrack(() => frontWiki()?.resultsTop) != null) return;
+    }
     if (i === hoverSel) {
       hoverSel = -1;
       return;
@@ -73,7 +124,7 @@
   {:else if !wk.searching && !wk.results.length}
     <p class="wk-res-empty">{t("一致するページはありません")}</p>
   {/if}
-  <div class="wk-res-list" bind:this={list} role="listbox" aria-label={t("ページの検索結果")}>
+  <div class="wk-res-list" bind:this={list} onscroll={onScroll} role="listbox" aria-label={t("ページの検索結果")}>
     {#each wk.results as h, i (h.path)}
       <div
         class="wk-hit"
@@ -84,6 +135,8 @@
         tabindex="-1"
         onclick={(e) => pick(e, h.path)}
         onauxclick={(e) => pick(e, h.path)}
+        onmousedown={(e) => e.button === 2 && e.preventDefault()}
+        oncontextmenu={(e) => context(e, h.path)}
         onkeydown={(e) => e.key === "Enter" && void openHit(h.path, e.metaKey)}
         onmouseenter={(e) => {
           hover(i);

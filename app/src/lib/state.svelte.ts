@@ -74,6 +74,10 @@ export interface TabWiki {
       ワークスペースが変わる（tab.wiki の置き換え）と一緒に消える */
   back?: WikiHist[];
   fwd?: WikiHist[];
+  /** このタブが検索の結果一覧を出している（無い = 出していない）・その一覧のスクロール位置。検索の語と結果はワークスペースで 1 つ（wk）=
+      出すかどうかと位置だけをタブに持つ（読み書きは wiki.svelte の resultsShown / setResultsShown）。履歴と同じく永続しない・置き換えで消える */
+  results?: boolean;
+  resultsTop?: number;
 }
 
 /** 履歴の 1 件 = 離れたときのページ（null = ホーム）とスクロール位置 */
@@ -116,7 +120,7 @@ function blankTab(view: View = { kind: "all" }, search = "", filters: Filters = 
 }
 const firstTab = blankTab();
 
-/** 眠っているタブの一覧の行（タブ id → 行）。$state の外 = 切替のたびに最大 500 行を深く複製しない・proxy に包まない。
+/** 眠っているタブの一覧の行（タブ id → 行）。$state の外 = 切替のたびに一覧の全行を深く複製しない・proxy に包まない。
     入れるのは $state.snapshot の素の配列で、1 つの配列は 1 つのタブだけが持つ。前面のタブの行は app.items（ここには無い）。
     タブを除く所（閉じる・開けなかった・起動時の差し替え）で消す */
 const sleeping = new Map<number, ItemSummary[]>();
@@ -272,6 +276,11 @@ export interface ListSort {
 /** list_items は非同期（本文検索が重いことがある）。連打で古い応答が後から届いても新しい一覧を上書きしない */
 let listSeq = 0;
 
+/** 一覧に出す行数の上限 = 実質なし（一覧はそのビューの全件を出す）。500 で切ると、500 件を超えた蔵書で超えた分が
+    知らせなしに一覧から消える（サイドバーの件数と一覧の件数が食い違う）。core の list_items は limit が要る（0 = 既定の 200）
+    ので大きな数を渡す。行は仮想化していない = 数千件では一覧の描き直しが重くなる */
+export const LIST_ALL = 100_000;
+
 export async function refreshList() {
   const v = app.view;
   const seq = ++listSeq;
@@ -286,7 +295,7 @@ export async function refreshList() {
     journal: app.filters.journal,
     sort: app.listSort.key,
     desc: app.listSort.desc,
-    limit: 500,
+    limit: LIST_ALL,
   });
   if (seq !== listSeq) return;
   app.items = items;
@@ -381,7 +390,7 @@ async function revealNow(key: string) {
     if (app.tab !== tab) return;
   }
   if (!listed()) {
-    toast(t("✗ 一覧に表示できませんでした（表示件数の上限の外など）"));
+    toast(t("✗ 一覧に表示できませんでした（一覧の読み直しの後も見つかりません）"));
     return;
   }
   await select(key);
