@@ -4,7 +4,7 @@
    ①識別子あり: /capture/save（書誌は PubMed/Crossref で確定）→ PDF はページ内 fetch（利用者のタブの content script）→
      拡張 fetch → /capture/attachment（出どころ source= と冒頭 2 頁の DOI 照合つき）。PDF リンクが無い（PubMed 等）/ 取れない →
      OpenRef 側の連鎖（/capture/fetch-oa = PMC AWS Open Data → Unpaywall → Crossref link → doi.org 着地ページ）→ それも駄目なら③
-   ②識別子なし・PDF タブ（or citation_pdf_url あり）: PDF のバイト列を取って /capture/pdf へ。connectd が本文から
+   ②識別子なし・PDF タブ（or citation_pdf_url か、ページに埋め込まれた PDF あり）: PDF のバイト列を取って /capture/pdf へ。connectd が本文から
      DOI/PMID を抽出 → 書誌確定 → 既存 item に添付 or 新規登録（識別子が無ければ要確認 stub）。識別子も PDF も無ければ
      /capture/save にページの書誌メタ（evidence = 照合の証拠だけ）を添える（結べなければ題名のみ + 要確認。捏造しない）
    ③層 2（実験的・全サイト許可が要る）: DOI ページを背景タブで開いて取得（viaDoiTab）。Elsevier の論文で届かなければ、
@@ -962,13 +962,13 @@ const doiTabStage = ({ stopOnRefuse, skip = null }) => ({
 });
 const SAVE_FOOTER = "\n誌面で PDF を開いた状態でもう一度 Capture するか、DL して OpenCarrel へドロップしてください";
 
-/* 保存の道の段の並び。全サイト許可を見るのはここだけ: 論文ページの PDF を PDF タブで開き直す（宣言された PDF だけ = ページ上の
-   リンク拾いは user が押していないリンクなので開かない）・PMC 本文・DOI ページ（無ければ「未試行」の行） */
+/* 保存の道の段の並び。全サイト許可を見るのはここだけ: 論文ページの PDF を PDF タブで開き直す（宣言された PDF と、ページに埋め込まれて
+   user が見ている PDF だけ = ページ上のリンク拾いは user が押していないリンクなので開かない）・PMC 本文・DOI ページ（無ければ「未試行」の行） */
 function saveStages(job) {
   const page = job.page;
   const doi = job.savedDoi;
   return [
-    pageStage(page.pdfUrl, { nav: job.allSites && OpenRefShared.declaredPdf(page), retry: false }),
+    pageStage(page.pdfUrl, { nav: job.allSites && OpenRefShared.userDeclaredPdf(page), retry: false }),
     page.pmcUrl && page.pmid && job.allSites ? pmcStage() : null,
     serverStage(),
     doiTabStage({
@@ -1582,7 +1582,8 @@ async function fetchPdfViaNavigation(job, url, contextTabId, contextInjected) {
 /* 着地ページの解析の結果 d を受けるか（通常の解析と、読込の途中の早い解析が同じ 1 つを使う）。url = 解析したタブの URL:
    relay = 識別子も PDF の宣言も無い・Thieme の DOI の入口で宣言なし（転送の途中 = pdfbytes.js の isThiemeEntryUrl）/
    mismatch = PMC 本文経由で、着地（タブの URL）が PMC でない・PMID が違う・両方に DOI があって違う /
-   accept = 宣言された所在がある（OpenRefShared.declaredPdf）/ none = 着いたが宣言が無い */
+   accept = 宣言された所在がある（OpenRefShared.declaredPdf）/ none = 着いたが宣言が無い（ページ上のリンクや埋め込みの PDF だけがある
+   ページも = 利用者が見ていない着地ページの埋め込みは補足資料でもありうる） */
 function landingVerdict(d, url, pmc, doi, proxy) {
   const S = OpenRefShared;
   if ((!d.pmid && !d.doi && !d.pdfUrl) || (!S.declaredPdf(d) && S.isThiemeEntryUrl(d.url || url || "", proxy))) return "relay";
@@ -1636,12 +1637,13 @@ async function viaDoiTab(job, key, doi, pmc = null, opts = {}) {
     await hiddenTab(t.id, true);
     hw = await openWatch(job, t.id, startUrl);
     let pdfUrl = null;
-    // meta | self | atypon | sciencedirect | thieme（宣言された所在 = この論文の PDF だけを受ける。link = ページ上の .pdf リンク拾いは本体とは限らない）
+    // meta | self | atypon | sciencedirect | thieme（宣言された所在 = この論文の PDF だけを受ける。link = ページ上の .pdf リンク拾いと
+    // embed = 埋め込みの PDF は本体とは限らない）
     let pdfSource = null;
     let host = "";
     let refresh = null;
     let injected = false;
-    let heuristicOnly = false;
+    let heuristicOnly = ""; // 着地ページで見つけたが使わない PDF の言い方（ページ上のリンク・埋め込み）
     let relay = false; // 最後に見たページが中継ページのまま
     let stalled = false; // 中継ページが待っても次へ移らなかった（RELAY_WAIT_MS）
     let landing = ""; // 最後に読み込んだ着地ページの URL（失敗の分類のログイン画面の判定に使う）
@@ -1766,7 +1768,8 @@ async function viaDoiTab(job, key, doi, pmc = null, opts = {}) {
         pdfSource = d.pdfSource;
         break;
       }
-      if (verdict === "none" && d.pdfUrl) heuristicOnly = true; // link 由来 = 宣言なし。使わない
+      // link・embed 由来 = 宣言なし。使わない
+      if (verdict === "none" && d.pdfUrl) heuristicOnly = d.pdfSource === "embed" ? "ページに埋め込まれた PDF " : "ページ上の .pdf リンク";
       const r = await withTimeout(sendToTab({ type: "openref-refresh-url" }, t.id), STEP_TIMEOUT_MS, "中継判定");
       refresh = r.ok ? r.url : null;
       if (refresh) {
@@ -1798,7 +1801,7 @@ async function viaDoiTab(job, key, doi, pmc = null, opts = {}) {
     if (!pdfUrl) {
       throw kinded(new Error(
         "着地ページ（" + host + "）に PDF の宣言（citation_pdf_url 等）がありません" +
-          (heuristicOnly ? "（ページ上の .pdf リンクは本体とは限らないため使いません）" : "") +
+          (heuristicOnly ? "（" + heuristicOnly + "は本体とは限らないため使いません）" : "") +
           (refresh || relay ? "（中継ページのまま）" : "")
       ), loginLanding ? "login" : checkLanding ? "challenge" : stalled && relay ? "stuck" : refresh || relay ? null : "no_pdf");
     }
@@ -1990,12 +1993,12 @@ const INCOGNITO_RETRY = "シークレットのタブの保存は窓で確かめ�
 const STALE_RETRY = "この結果はもう新しくありません（別の保存が終わったか、やり直しを始めた後です）。popup を開き直してください";
 const WINDOW_DEFAULT = { width: 1000, height: 760 };
 
-/* 分類が止まった段: pdf = ページが宣言した PDF の URL・pmc = PMC 本文（PMC の reCAPTCHA の challenge）・doi = DOI ページ。
+/* 分類が止まった段: pdf = ページが宣言した（か、埋め込んで見せている）PDF の URL・pmc = PMC 本文（PMC の reCAPTCHA の challenge）・doi = DOI ページ。
    challenge は応答ヘッダの印（fetchKind）でも pdf / pmc / doi の段に出る。
    分類を作った段を先に見て、どれでもなければ（サーバ側の連鎖の 401 など）宣言された PDF → DOI ページの順。開ける所が無ければ null */
 function retryStageOf(job, k, c) {
   const page = job.page;
-  const declared = OpenRefShared.declaredPdf(page);
+  const declared = OpenRefShared.userDeclaredPdf(page);
   if (k.page === c && declared) return "pdf";
   if (k.pmc === c && page.pmcUrl && page.pmid) return "pmc";
   if (k.doiTab === c && job.savedDoi) return "doi";

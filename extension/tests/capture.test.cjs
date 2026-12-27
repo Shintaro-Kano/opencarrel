@@ -68,11 +68,13 @@ function openPort(context, name = 'openref-fetch', opts = {}) {
 }
 const askPort = (context, msg) => openPort(context).ask(msg);
 
+/* content.js がページに埋め込まれた PDF を探す selector */
+const EMBED_SEL = 'embed[src], object[data], iframe[src]';
 function analyze(url, links, fullTextLinks = links) {
   let listener;
   const context = { URL, window: {}, location: new URL(url), document: {
     title: 'Article', contentType: 'text/html', body: { innerText: '' },
-    querySelector: () => null, querySelectorAll: selector => (selector === ".full-text-links-list a[href]" ? fullTextLinks : links).map(href => ({ href }))
+    querySelector: () => null, querySelectorAll: selector => (selector === EMBED_SEL ? [] : selector === ".full-text-links-list a[href]" ? fullTextLinks : links).map(href => ({ href }))
   }, chrome: { runtime: { onMessage: { addListener: f => listener = f } } } };
   runContent(context);
   let result;
@@ -1087,6 +1089,9 @@ function fixtureDoc(f) {
       if (sel === 'a[href]') return links;
       if (sel === 'a[href*="doi.org/10."]') return links.filter(a => a.href.includes('doi.org/10.'));
       if (sel === '.full-text-links-list a[href]') return (f.fullTextLinks || []).map(href => ({ href }));
+      // f.embeds = [[要素名, {属性}]]。要素名は HTML の文書と同じ大文字で返し、getAttribute は書いたままの値（相対・断片つき）を返す
+      if (sel === EMBED_SEL) return (f.embeds || []).map(([tag, attrs]) => ({ tagName: tag.toUpperCase(), getAttribute: k => (k in attrs ? attrs[k] : null) }))
+        .filter(e => e.getAttribute(e.tagName === 'OBJECT' ? 'data' : 'src') !== null);
       throw new Error('stub にない selector: ' + sel);
     },
   };
@@ -6842,4 +6847,269 @@ test('a stage that failed after the save was stopped does not start the next sta
       { kind: 'server', sep: ' / ', run: async () => { ran.push('server'); return { line: 'x' }; } },
     ];`, t.context);
   same([(await fail(vm.runInContext("runStages(J, 'KEY', throwStages)", t.context))).stale, t.context.ran], [true, ['doi']]);
+});
+
+/* ===== ページに埋め込まれた PDF（embed・object・iframe）=====
+   解析（content.js）は本物・文書は fixtureDoc。保存の流れは、本物の解析の結果を論文タブの答えとして工程（job.js）に渡す */
+function analyzeEmbed(f, proxy) {
+  let listener;
+  runContent({ URL, window: {}, location: new URL(f.url), document: fixtureDoc(f),
+    chrome: { runtime: { onMessage: { addListener: l => listener = l } } } });
+  let res;
+  listener({ type: 'openref-analyze', proxy }, {}, x => res = x);
+  assert.equal(res.ok, true, res.error);
+  return res.data;
+}
+const PDF_T = 'application/pdf';
+const emPage = 'https://viewer.example.org/view/123';
+const emPdf = 'https://cdn.example.net/files/paper.pdf';
+const emSrc = emPdf + '?token=1';
+const emLink = 'https://viewer.example.org/files/guide.pdf';
+const embedEl = (src, type = PDF_T) => ['embed', type === null ? { src } : { type, src }];
+const frameEl = (src, more = {}) => ['iframe', Object.assign({ src }, more)];
+const objectEl = (data, type = PDF_T) => ['object', type === null ? { data } : { type, data }];
+
+for (const [name, embeds, want] of [
+  // 採る物
+  ['<embed> with a PDF type and a signed URL on another host (the query is kept)', [embedEl(emSrc)], emSrc],
+  ['<iframe> with a protocol-relative .pdf path and viewer parameters in the fragment', [frameEl('//cdn.example.net/downloads/paper.pdf#navpanes=0&view=FitH')],
+    'https://cdn.example.net/downloads/paper.pdf#navpanes=0&view=FitH'],
+  ['<object> with a PDF type and a path without an extension', [objectEl('/files/stream?id=42')], 'https://viewer.example.org/files/stream?id=42'],
+  ['<embed> without a type, by its .pdf path (any case)', [embedEl('/a/PAPER.PDF?dl=1', null)], 'https://viewer.example.org/a/PAPER.PDF?dl=1'],
+  ['<object> without a type, by its .pdf path', [objectEl('paper.pdf', null)], 'https://viewer.example.org/view/paper.pdf'],
+  ['the type is read without its parameters, spaces and case', [embedEl('/s/1', ' Application/PDF ; charset=binary')], 'https://viewer.example.org/s/1'],
+  ['the older PDF type (application/x-pdf)', [objectEl('/s/2', 'application/x-pdf')], 'https://viewer.example.org/s/2'],
+  ['http: on the page\'s own host is raised to https:', [embedEl('http://viewer.example.org/a/paper.pdf#view=FitH')], 'https://viewer.example.org/a/paper.pdf#view=FitH'],
+  ['the same PDF twice with different fragments is one PDF (the first is kept)', [objectEl(emSrc + '#view=FitH'), embedEl(emSrc + '#page=2')], emSrc + '#view=FitH'],
+  ['the same PDF as http: and https: on the page\'s own host is one PDF', [frameEl('http://viewer.example.org/a/paper.pdf'), embedEl('/a/paper.pdf')], 'https://viewer.example.org/a/paper.pdf'],
+  ['frames that are not a PDF do not count', [frameEl('https://ads.example.net/frame?id=1'), frameEl('about:blank'), embedEl(emSrc), frameEl('/menu.html')], emSrc],
+  // 採らない物
+  ['two different PDFs: neither', [embedEl(emSrc), frameEl('/files/suppl.pdf')], null],
+  ['the same path with another query is another PDF: neither', [objectEl('/files/stream?id=42'), objectEl('/files/stream?id=99')], null],
+  ['three elements, two of them the same: still two PDFs', [embedEl(emSrc), embedEl(emSrc + '#p'), frameEl('/files/suppl.pdf')], null],
+  ['an ad frame', [frameEl('https://ads.example.net/frame?id=1')], null],
+  ['a viewer page that names the PDF in its query', [frameEl('/viewer.html?file=a.pdf')], null],
+  ['the same viewer page, with a type attribute on the <iframe>', [frameEl('/viewer.html?file=a.pdf', { type: PDF_T })], null],
+  ['a path that only contains .pdf', [frameEl('/a.pdf/viewer')], null],
+  ['an <embed> of another type', [embedEl('/movie.swf', 'application/x-shockwave-flash')], null],
+  ['a type that only starts like a PDF type', [embedEl('/s/3', 'application/pdf-viewer')], null],
+  ['the page itself (empty value, fragment only, own URL)', [embedEl(''), embedEl('#pdf'), objectEl(emPage + '#view=FitH')], null],
+  ['blob:, data: and about: are not fetched', [embedEl('blob:https://viewer.example.org/0f'), objectEl('data:application/pdf;base64,JVBERi0='), embedEl('about:blank')], null],
+]) {
+  test(`embedded PDF: ${name}`, () => {
+    const got = analyzeEmbed({ url: emPage, embeds });
+    same([got.pdfUrl, got.pdfSource], want ? [want, 'embed'] : [null, null]);
+  });
+  test(`embedded PDF next to a .pdf link: ${name}`, () => {
+    const got = analyzeEmbed({ url: emPage, embeds, links: [emLink] });
+    same([got.pdfUrl, got.pdfSource], want ? [want, 'embed'] : [emLink, 'link']); // 決められないときは今までどおりリンク拾い
+  });
+}
+test('embedded PDF: a page whose own path ends in .pdf (an HTML viewer) does not take itself, but takes the PDF it embeds', () => {
+  const url = 'https://viewer.example.org/a/paper.pdf';
+  same([analyzeEmbed({ url, embeds: [embedEl(url + '#toolbar=0')] }).pdfSource, analyzeEmbed({ url, embeds: [embedEl(emSrc)] }).pdfUrl], [null, emSrc]);
+});
+
+/* 宣言と出版社の規則が先（埋め込みは見ない） */
+for (const [name, f, source, pdfUrl] of [
+  ['citation_pdf_url', { url: emPage, meta: [['citation_pdf_url', '/a/declared.pdf']] }, 'meta', 'https://viewer.example.org/a/declared.pdf'],
+  ['a PDF tab', { url: emPage + '.pdf', contentType: PDF_T }, 'self', emPage + '.pdf'],
+  ['Atypon', { url: 'https://pubs.rsna.org/doi/10.1148/radiol.251234' }, 'atypon', 'https://pubs.rsna.org/doi/pdf/10.1148/radiol.251234?download=true'],
+  ['Thieme', { url: 'https://www.thieme-connect.de/products/ejournals/abstract/10.1055/a-2345-6789' }, 'thieme', 'https://www.thieme-connect.de/products/ejournals/pdf/10.1055/a-2345-6789.pdf'],
+  ['ScienceDirect', { url: article, links: [pdf] }, 'sciencedirect', pdf],
+]) test(`embedded PDF: ${name} comes first`, () => {
+  const got = analyzeEmbed(Object.assign({ embeds: [embedEl(emSrc)] }, f));
+  same([got.pdfSource, got.pdfUrl], [source, pdfUrl]);
+});
+
+/* URL のパス全体が DOI のページ。所在が埋め込みで、メタと URL の規則に識別子が無いときだけ */
+for (const [name, url, want] of [
+  ['/<DOI>', 'https://viewer.example.org/10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['a trailing slash, query and fragment', 'https://viewer.example.org/10.1000/ej.2001.123/?lang=en#top', '10.1000/ej.2001.123'],
+  ['a leading double slash', 'https://viewer.example.org//10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['percent-encoded / and parentheses', 'https://viewer.example.org/10.1000%2FS0000-0000%2801%2900001-2', '10.1000/S0000-0000(01)00001-2'],
+  ['/https://doi.org/<DOI>', 'https://viewer.example.org/https://doi.org/10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['/http://dx.doi.org/<DOI>', 'https://viewer.example.org/http://dx.doi.org/10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['/https:/doi.org/<DOI> (the double slash collapsed on the way)', 'https://viewer.example.org/https:/doi.org/10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['/https:/dx.doi.org/<DOI>', 'https://viewer.example.org/https:/dx.doi.org/10.1000/ej.2001.123', '10.1000/ej.2001.123'],
+  ['a registrant alone (/10.1000/)', 'https://viewer.example.org/10.1000/', null],
+  ['a registrant followed by punctuation only (/10.1000/,)', 'https://viewer.example.org/10.1000/,', null],
+  ['a number', 'https://viewer.example.org/12345678', null],
+  ['a DOI below another segment', 'https://viewer.example.org/view/10.1000/ej.2001.123', null],
+  ['a DOI in the query only', 'https://viewer.example.org/view?doi=10.1000/ej.2001.123', null],
+  ['a URL of another site in the path', 'https://viewer.example.org/https://www.example.net/10.1000/x', null],
+  ['a space in the path', 'https://viewer.example.org/10.1000/ej%20123', null],
+  ['an encoded ? or # in the path', 'https://viewer.example.org/10.1000/x%3Fa', null],
+  ['a broken percent-encoding', 'https://viewer.example.org/10.1000/x%E0%A4%A', null],
+  ['the top page', 'https://viewer.example.org/', null],
+  ['not a URL', 'not a url', null],
+]) test(`path DOI: ${name} → ${want}`, () => {
+  assert.equal(shared().pathDoi(url), want);
+  if (!/^https:/.test(url)) return;
+  assert.equal(analyzeEmbed({ url, embeds: [embedEl(emSrc)] }).doi, want);
+  assert.equal(analyzeEmbed({ url }).doi, null); // 埋め込みの無いページのパスは見ない
+});
+const pathPage = 'https://viewer.example.org/10.1000/ej.2001.123';
+const pathDoi1 = '10.1000/ej.2001.123';
+for (const [name, more, want] of [
+  ['no DOI in the text', { body: 'No identifiers here.' }, [pathDoi1, null]],
+  ['one DOI of another article in the text', { body: 'Cited: doi:10.1000/other.1' }, [pathDoi1, null]],
+  ['two DOIs in the text', { body: '10.1000/other.1 and 10.1000/other.2' }, [pathDoi1, null]],
+  ['one doi.org link to another article', { links: ['https://doi.org/10.1000/other.1'] }, [pathDoi1, null]],
+  ['citation_doi wins over the path', { meta: [['citation_doi', '10.1000/meta.1']] }, ['10.1000/meta.1', null]],
+  ['citation_pmid wins over the path', { meta: [['citation_pmid', '12345678']] }, [null, '12345678']],
+]) test(`path DOI on a page that embeds a PDF: ${name}`, () => {
+  const got = analyzeEmbed(Object.assign({ url: pathPage, embeds: [embedEl(emSrc)] }, more));
+  same([got.doi, got.pmid], want);
+});
+test('path DOI: the rules for the URL win (a /doi/ path is read by them, and the PDF stays the publisher\'s)', () => {
+  const got = analyzeEmbed({ url: 'https://pub.example.org/doi/10.1000/x1', embeds: [embedEl(emSrc)] });
+  same([got.doi, got.pdfSource], ['10.1000/x1', 'atypon']);
+});
+for (const [name, more, source] of [
+  ['only a .pdf link', { links: [emLink] }, 'link'],
+  ['a declared PDF', { meta: [['citation_pdf_url', '/a/declared.pdf']] }, 'meta'],
+  ['a PDF tab', { contentType: PDF_T }, 'self'],
+  ['two embedded PDFs', { embeds: [embedEl(emSrc), embedEl('/files/suppl.pdf')] }, null],
+]) test(`path DOI is not read on a page with ${name}`, () => {
+  const got = analyzeEmbed(Object.assign({ url: 'https://pub.example.org/10.1000/x' }, more));
+  same([got.doi, got.pdfSource], [null, source]);
+});
+test('the text and the doi.org links are still read when the path of an embedding page is not a DOI', () => {
+  same(analyzeEmbed({ url: emPage, embeds: [embedEl(emSrc)], body: 'doi:10.1000/body.1' }).doi, '10.1000/body.1');
+  same(analyzeEmbed({ url: emPage, embeds: [embedEl(emSrc)], links: ['https://doi.org/10.1000/link.1'], body: 'doi:10.1000/body.1' }).doi, '10.1000/link.1');
+});
+
+/* 所在の扱い: 利用者のタブだけが embed を本体とみなす */
+test('an embedded PDF counts as the article\'s PDF only on the user\'s tab', () => {
+  const S = shared();
+  for (const [pdfSource, declared, user, ingest] of [
+    ['meta', true, true, true], ['atypon', true, true, false], ['sciencedirect', true, true, false], ['thieme', true, true, false],
+    ['embed', false, true, true], ['link', false, false, false], [null, false, false, false],
+  ]) {
+    const p = { url: emPage, pdfUrl: emSrc, pdfSource, doi: null, pmid: null };
+    same([pdfSource, S.declaredPdf(p), S.userDeclaredPdf(p), S.shouldIngestPdf(p, true)], [pdfSource, declared, user, ingest]);
+    assert.equal(S.userDeclaredPdf(Object.assign({}, p, { pdfUrl: null })), false);
+  }
+  assert.equal(S.shouldIngestPdf({ url: emPage, pdfUrl: emSrc, pdfSource: 'embed', doi: pathDoi1, pmid: null }, true), false); // 識別子があれば書誌から
+});
+const emDoi = '10.1234/ej.2025.123';
+const emLanding = 'https://www.example-journal.org/article/123';
+for (const [name, embeds] of [
+  ['one embedded PDF (a supplement in an <iframe>)', [frameEl('/files/supp.pdf')]],
+  ['one embedded PDF with a PDF type on another host', [embedEl(emSrc)]],
+]) test(`DOI page opened in the background with only ${name}: not attached, no_pdf`, async () => {
+  const data = analyzeEmbed({ url: emLanding, meta: [['citation_doi', emDoi]], embeds });
+  assert.equal(data.pdfSource, 'embed'); // 解析は見つけている
+  const h = landingHarness([{ ok: true, data }], { landingUrl: emLanding });
+  h.context.d = data;
+  assert.equal(vm.runInContext(`landingVerdict(d, ${JSON.stringify(emLanding)}, null, ${JSON.stringify(emDoi)}, null)`, h.context), 'none');
+  const e = await via(h, JSON.stringify(emDoi), 'null').then(r => ({ attached: r }), x => x);
+  assert.equal(e.attached, undefined);
+  assert.match(e.message, /に PDF の宣言（citation_pdf_url 等）がありません（ページに埋め込まれた PDF は本体とは限らないため使いません）/);
+  assert.equal(e.kind, 'no_pdf');
+  same(h.removed, [7]);
+});
+test('DOI page opened in the background: the declared PDF is attached even when the page also embeds a supplement', async () => {
+  const data = analyzeEmbed({ url: emLanding, meta: [['citation_doi', emDoi], ['citation_pdf_url', '/article/123.pdf']], embeds: [frameEl('/files/supp.pdf')] });
+  const h = landingHarness([{ ok: true, data }], { landingUrl: emLanding });
+  assert.match(await via(h, JSON.stringify(emDoi), 'null'), /\[meta\]/);
+});
+test('a path that is a DOI does not turn a page on the way (no embedded PDF) into the article: the save keeps waiting', async () => {
+  const url = 'https://go.example.org/https://doi.org/' + emDoi;
+  const data = analyzeEmbed({ url });
+  const h = landingHarness([{ ok: true, data }], { landingUrl: url });
+  h.context.d = data;
+  assert.equal(vm.runInContext(`landingVerdict(d, ${JSON.stringify(url)}, null, ${JSON.stringify(emDoi)}, null)`, h.context), 'relay');
+});
+
+/* 保存の流れ（利用者のタブ） */
+const noResponse = { ok: false, error: 'TypeError: Failed to fetch', noResponse: true, url: emSrc };
+/* 論文タブの答え: ページ内 fetch は inTab・拡張 fetch は bg。取った URL を fetchedUrls に [経路, URL] で残す */
+const embedTab = (data, inTab, bg) => articleTab(data, inTab) + `
+  var fetchedUrls = [];
+  const tabE = sendToTab;
+  sendToTab = async (msg, tabId) => { if (msg.type === 'openref-fetch-pdf') fetchedUrls.push(['tab' + tabId, msg.url]); return tabE(msg, tabId); };
+  bgFetchPdf = async (url) => { fetchedUrls.push(['bg', url]); return asBg(${JSON.stringify(bg)}); };`;
+const posted = app => app.calls.map(c => c[0]).filter(p => !/^\/capture\/(status|collections)$/.test(p));
+test('save flow with an embedded PDF on another host: the page cannot read it, the extension fetches it, attached as source=embed', async () => {
+  const data = analyzeEmbed({ url: 'https://viewer.example.org/' + emDoi, embeds: [embedEl(emSrc)] });
+  same([data.doi, data.pdfUrl], [emDoi, emSrc]);
+  const { app, lines } = await saveAndRead({ setup: embedTab(data, noResponse, pdfOk()), routes: { '/capture/save': savedK1(emDoi) } });
+  same(app.sw.fetchedUrls, [['tab1', emSrc], ['bg', emSrc]]);
+  same(posted(app), ['/capture/save', '/capture/attachment?key=K1&source=embed&via=page']);
+  assert.equal(app.calls.find(c => c[0] === '/capture/save')[1].doi, emDoi);
+  assert.equal(lines[0], '書誌 ✓ ・ PDF ✓');
+  same(app.created, []); // 背景タブは開かない
+});
+test('save flow with an embedded PDF on the page\'s own host, without the all-sites permission: fetched from the page', async () => {
+  const data = analyzeEmbed({ url: 'https://viewer.example.org/' + emDoi, embeds: [embedEl('/files/stream?id=42')] });
+  const { app, lines } = await saveAndRead({ allSites: false, declined: true, setup: embedTab(data, pdfOk(), { ok: false, error: 'x' }), routes: { '/capture/save': savedK1(emDoi) } });
+  same(app.sw.fetchedUrls, [['tab1', 'https://viewer.example.org/files/stream?id=42']]);
+  same(posted(app), ['/capture/save', '/capture/attachment?key=K1&source=embed&via=page']);
+  assert.equal(lines[0], '書誌 ✓ ・ PDF ✓');
+});
+test('save flow with an embedded PDF and no identifiers: the PDF goes to /capture/pdf', async () => {
+  const data = analyzeEmbed({ url: emPage, title: 'Scan', embeds: [embedEl(emSrc)] });
+  same([data.doi, data.pmid], [null, null]);
+  const opts = { setup: embedTab(data, noResponse, pdfOk()) };
+  const shown = popupApp(art, {}, opts); // 押す前の popup の表示
+  await vm.runInContext('init()', shown.context);
+  assert.match(shown.els.ids.textContent, /PDF あり.*識別子なし → PDF 本文から/);
+  const { app } = await saveAndRead(opts);
+  same(posted(app).map(p => p.split('?')[0]), ['/capture/pdf']);
+  same(app.sw.fetchedUrls, [['tab1', emSrc], ['bg', emSrc]]);
+});
+test('save flow with only a .pdf link and no identifiers still does not post the PDF', async () => {
+  const data = analyzeEmbed({ url: emPage, title: 'List', links: [emLink] });
+  const { app } = await saveAndRead({ setup: embedTab(data, pdfOk(), pdfOk()), routes: { '/capture/save': savedK1(null) } });
+  same(posted(app), ['/capture/save']);
+  same(app.sw.fetchedUrls, []);
+});
+test('save flow with an embedded PDF of another article: refused by the DOI check (mismatch)', async () => {
+  const data = analyzeEmbed({ url: 'https://viewer.example.org/' + emDoi, embeds: [embedEl(emSrc)] });
+  const { app, lines, headLines } = await saveAndRead({ allSites: false, declined: true, setup: embedTab(data, pdfOk(), pdfOk()),
+    routes: { '/capture/save': savedK1(emDoi), '/capture/attachment': apiError(409, '別論文（DOI 10.1000/other）の PDF です', { status: 'mismatch', found_doi: '10.1000/other' }) } });
+  assert.equal(lines[0], '書誌 ✓ ・ PDF ✗（別の論文だった）');
+  assert.equal(headLines.at(-1), NEXT.mismatch);
+  assert.equal(app.record().retry, null);
+});
+
+/* 埋め込みの PDF が確認ページのまま取れない → PDF タブで開き直す・確認の窓・プロキシ経由で開く先は、その PDF */
+const emOwn = 'https://www.example-journal.org/files/stream?id=42';
+const emOwnHtml = { ok: false, error: 'Error: PDF ではない応答（5000 bytes・HTML の可能性）', html: true, httpStatus: 0, url: emOwn };
+const embedStuck = (more = {}) => Object.assign({ setup: articleTab({ doi: ej, pdfUrl: emOwn, pdfSource: 'embed' }, emOwnHtml),
+  routes: { '/capture/save': savedK1(ej), '/capture/fetch-oa': apiError(422, oaBot) } }, more);
+test('an embedded PDF that answers with a page is reopened as a PDF tab (all-sites permission), like a declared one; a picked link is not', async () => {
+  const { app } = await saveAndRead(embedStuck(), { doi: ej });
+  assert.equal(app.created[0].url, emOwn);
+  const link = await saveAndRead(Object.assign(embedStuck(), { setup: articleTab({ doi: ej, pdfUrl: emOwn, pdfSource: 'link' }, emOwnHtml) }), { doi: ej });
+  assert.ok(link.app.created.every(c => c.url !== emOwn), JSON.stringify(link.app.created));
+});
+for (const [name, hit, want] of [
+  ['the embedded PDF itself is source=embed', emOwn, 'embed'],
+  ['the embedded PDF with another fragment is source=embed', emOwn + '#page=2', 'embed'],
+  ['another path is source=link', 'https://www.example-journal.org/files/other.pdf', 'link'],
+  ['another host is source=link', 'https://cdn.example-journal.net/files/stream?id=42', 'link'],
+]) test(`confirm window for an embedded PDF: ${name}`, async () => {
+  const { app } = await saveAndRead(embedStuck(), { doi: ej });
+  const kit = c8Kit(app.env);
+  const rec = app.record();
+  same([rec.retry.stage, rec.retry.pdfUrl, rec.retry.pdfSource], ['pdf', emOwn, 'embed']);
+  const before = attachCalls(app).length;
+  await pressWindow(app, kit);
+  same(kit.updated, [[WTAB, emOwn]]);
+  kit.serve(() => pdfOk());
+  kit.found(hit);
+  await app.env.settle();
+  same(attachCalls(app).slice(before).map(u => new URLSearchParams(u.split('?')[1]).get('source')), [want]);
+});
+test('"open through the proxy" (no all-sites permission) opens the embedded PDF, not the DOI page', async () => {
+  const o = embedStuck({ proxy: PROXY });
+  const { app: first } = await saveAndRead(o, { doi: ej });
+  const app = await reopenWithoutAllSites(first, o);
+  assert.equal(app.els.viaproxy.style.display, 'block');
+  const before = app.created.length;
+  await app.els.viaproxy.handlers.click();
+  same(app.created.slice(before), [{ url: PROXY + emOwn, active: true }]);
 });

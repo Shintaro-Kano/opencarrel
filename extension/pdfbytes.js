@@ -111,6 +111,23 @@
     return out;
   }
 
+  /* URL のパス全体が DOI か: /<DOI> か /https://doi.org/<DOI>（dx. も・スキームの後の / は 1 つでもよい = 途中で // を / に詰めるサイト）。
+     前後の / を外し、%xx を戻して cleanDoi を通した物。空白・? # & を含む物と、10.<登録者>/ の後ろに何も無い物は null。
+     パスが DOI の形なだけでは論文のページと言えない（doi.org の転送・確認ページ・中継ページも同じ形）= 呼び手（content.js）は、
+     利用者に PDF を埋め込んで見せているページでだけ使う */
+  function pathDoi(url) {
+    var x;
+    try {
+      x = new URL(url);
+    } catch (e) {
+      return null;
+    }
+    var raw = safeDecode(x.pathname.replace(/^\/+|\/+$/g, "").replace(/^https?:\/+(?:dx\.)?doi\.org\/+/i, ""));
+    if (!raw || /[\s?#&]/.test(raw)) return null;
+    var doi = cleanDoi(raw);
+    return doi && /^10\.\d{4,9}\/.*[^\/]/.test(doi) ? doi : null;
+  }
+
   /* URL の形が PDF のファイルか: パスかクエリが ".pdf" で終わる（直後が ? # 末尾）。保存の工程の着地（content script を入れられないページ）はこれだけを見る */
   function hasPdfExtension(u) {
     return /\.pdf([?#]|$)/i.test(String(u || ""));
@@ -341,11 +358,17 @@
   // 中断として扱う（以後の保存が断られ続けないように）。値の根拠は job.js の JOB_LIMIT の説明
   var JOB_LIMIT_MS = 15 * 60 * 1000;
   // ページが宣言した「この論文の PDF」の所在（content.js の pdfSource）。link = ページ上の .pdf リンク拾いは含めない。
-  // atypon・thieme = 論文ページの URL の DOI から出版社の規則で組み立てた所在
+  // atypon・thieme = 論文ページの URL の DOI から出版社の規則で組み立てた所在。
+  // embed = ページに埋め込まれた PDF も含めない（着地ページの埋め込みは補足資料でもありうる。利用者のタブだけは userDeclaredPdf）
   var DECLARED = ["meta", "self", "atypon", "sciencedirect", "thieme"];
-  /* ページが宣言した PDF の URL があるか（page = 解析の結果）。確認の窓・プロキシ経由で開く先・PDF タブで開き直す条件が使う */
+  /* ページが宣言した PDF の URL があるか（page = 解析の結果）。工程が背景タブで開いた着地ページの PDF を受けるかは、これだけで決める */
   function declaredPdf(page) {
     return !!page.pdfUrl && DECLARED.indexOf(page.pdfSource) >= 0;
+  }
+  /* 利用者のタブで、本体の PDF として扱う所在か: ページの宣言（declaredPdf）か、ページに埋め込まれた PDF（embed）。embed を受けるのは、
+     利用者がその PDF を画面で見て保存を押したページだけ。確認の窓・プロキシ経由で開く先・PDF タブで開き直す条件が使う */
+  function userDeclaredPdf(page) {
+    return declaredPdf(page) || (!!page.pdfUrl && page.pdfSource === "embed");
   }
   // 確認の窓を出せる失敗の分類（popup のボタンの条件と、保存の工程が材料を残す条件が同じ 1 つ）
   var RETRY_CLASSES = ["challenge", "stuck", "login"];
@@ -512,14 +535,14 @@
   }
 
   /* PDF の中身から識別子を取る経路（/capture/pdf）に回すべきか。
-     識別子が無く、かつ ①タブ自体が PDF ②citation_pdf_url がある（ページ自身が論文本体の PDF を宣言）
-     ③content script を注入できなかった（chrome:// 等・PDF ビューアに入れられない Chrome。URL が .pdf で終わらない出版社 PDF も
-     ここで拾う。中身が PDF かどうかは fetch したバイト列で判定し、違えば題名のみの保存へ落ちる）のいずれか。
+     識別子が無く、かつ ①タブ自体が PDF ②citation_pdf_url がある（ページ自身が論文本体の PDF を宣言）か、ページが 1 種類の PDF を
+     埋め込んで見せている（"embed"）③content script を注入できなかった（chrome:// 等・PDF ビューアに入れられない Chrome。URL が .pdf で
+     終わらない出版社 PDF もここで拾う。中身が PDF かどうかは fetch したバイト列で判定し、違えば題名のみの保存へ落ちる）のいずれか。
      ページ上のリンク拾い（pdfSource "link"）と URL から組み立てた所在（"atypon" / "thieme"）は検索結果ページで無関係な論文を登録し得るので回さない */
   function shouldIngestPdf(page, contentScriptOk) {
     if (page.pmid || page.doi) return false;
     if (isPdfTab(page)) return true;
-    if (page.pdfSource === "meta") return true;
+    if (page.pdfSource === "meta" || page.pdfSource === "embed") return true;
     return !contentScriptOk;
   }
 
@@ -539,13 +562,13 @@
 
   var shared = {
     metaRefreshUrl: metaRefreshUrl, metaRefreshUrlInDoc: metaRefreshUrlInDoc, safeDecode: safeDecode,
-    cleanDoi: cleanDoi, urlIds: urlIds, hasPdfExtension: hasPdfExtension, looksLikePdfUrl: looksLikePdfUrl, samePage: samePage,
+    cleanDoi: cleanDoi, urlIds: urlIds, pathDoi: pathDoi, hasPdfExtension: hasPdfExtension, looksLikePdfUrl: looksLikePdfUrl, samePage: samePage,
     pmcLinkFor: pmcLinkFor, jstageArticleUrl: jstageArticleUrl, proxied: proxied, deproxifyHost: deproxifyHost,
     proxyCheck: parseProxy, // 設定のページ用: {text, host}（送り先のホスト）か {error: 理由}
     BASE: BASE, ALL_SITES: ALL_SITES, DECLINED_KEY: DECLINED_KEY, PROXY_KEY: PROXY_KEY, JOB_KEY: JOB_KEY,
     JOB_LIMIT_MS: JOB_LIMIT_MS, DECLARED: DECLARED,
     usableProxy: usableProxy, plainUrl: plainUrl, isLoginUrl: isLoginUrl, isPdfTab: isPdfTab, shouldIngestPdf: shouldIngestPdf,
-    doiUrl: doiUrl, withTimeout: withTimeout, isPdfBytes: isPdfBytes, bytesToB64: bytesToB64, declaredPdf: declaredPdf,
+    doiUrl: doiUrl, withTimeout: withTimeout, isPdfBytes: isPdfBytes, bytesToB64: bytesToB64, declaredPdf: declaredPdf, userDeclaredPdf: userDeclaredPdf,
     challengeHeaders: challengeHeaders, readBody: readBody, FETCH_PORT: FETCH_PORT,
     MAX_PDF_BYTES: MAX_PDF_BYTES, HTML_PEEK_BYTES: HTML_PEEK_BYTES, PORT_CHUNK_BYTES: PORT_CHUNK_BYTES, tooLargeError: tooLargeError,
     wileyPdfUrl: wileyPdfUrl, thiemePdfUrl: thiemePdfUrl, isThiemeEntryUrl: isThiemeEntryUrl, elsevierPii: elsevierPii, sciencedirectUrl: sciencedirectUrl, isChallengeUrl: isChallengeUrl,

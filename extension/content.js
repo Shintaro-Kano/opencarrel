@@ -62,6 +62,27 @@
     }
   }
 
+  /* 文書に埋め込まれた PDF（embed・object・iframe）の URL。**異なる URL がちょうど 1 種類**のときだけ（samePage = 断片 #view=FitH 等の
+     違いは同じ PDF と数える）、0 か 2 種類以上なら null（どれが本体か決められない）。PDF と見るのは、パスが .pdf で終わる物と、
+     embed・object で type が PDF の物。iframe の type は見ない（iframe に type の決まりは無い）・クエリの中の .pdf も見ない
+     （/viewer.html?file=a.pdf は PDF を包む HTML のページ = 取っても PDF ではない）。ページ自身を指す値は採らない
+     （ここへ来るのは HTML のページだけ。タブ自体が PDF なら所在は先に決まっている） */
+  var PDF_TYPES = ["application/pdf", "application/x-pdf"];
+  function embeddedPdfUrl() {
+    var found = null;
+    var els = document.querySelectorAll("embed[src], object[data], iframe[src]");
+    for (var i = 0; i < els.length; i++) {
+      var tag = els[i].tagName.toLowerCase();
+      var u = sameHostHttps(httpUrl(els[i].getAttribute(tag === "object" ? "data" : "src")));
+      if (!u || samePage(u, location.href)) continue;
+      var type = tag === "iframe" ? "" : (els[i].getAttribute("type") || "").split(";")[0].trim().toLowerCase();
+      if (PDF_TYPES.indexOf(type) < 0 && !/\.pdf$/i.test(new URL(u).pathname)) continue;
+      if (!found) found = u;
+      else if (!samePage(found, u)) return null;
+    }
+    return found;
+  }
+
   /* 候補（未整形の DOI の列）の中に異なる DOI がちょうど 1 つならそれ（最初に出た表記）、0 か 2 つ以上なら null */
   function onlyDoi(list) {
     var seen = {};
@@ -162,27 +183,12 @@
     var ids = OpenRefShared.urlIds(location.href, proxy);
     if (!pmid) pmid = ids.pmid;
     if (!doi) doi = ids.doi;
-    // 以下の 2 つ（doi.org リンク・本文冒頭）は確度が低い: 目次・参考文献欄の DOI でもありうる。
-    // ページ中の**異なる DOI がちょうど 1 つ**（cleanDoi の後・大小無視）のときだけ採り、2 つ以上なら採らない
-    // （目次・参考文献欄の DOI を自分の DOI と取り違えない = 迷ったら識別子なし。識別子なしの扱いは保存の工程 job.js の既存の経路）
-    // doi.org リンク
-    if (!doi) {
-      var doiLinks = Array.prototype.slice.call(document.querySelectorAll('a[href*="doi.org/10."]'));
-      doi = onlyDoi(doiLinks.map(function (a) {
-        var ma = a.href.match(/doi\.org\/(10\.[^\s?#]+)/);
-        return ma ? OpenRefShared.safeDecode(ma[1]) : null;
-      }));
-    }
-    // 最終手段: 本文冒頭から DOI
-    if (!doi && !pmid && document.body) {
-      doi = onlyDoi(document.body.innerText
-        .slice(0, 30000)
-        .match(/\b10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+/g) || []);
-    }
+    // 確度の低い識別子（パスだけの DOI・doi.org リンク・本文冒頭）は、PDF の所在を決めた後に探す（パスの規則が pdfSource を見る。
+    // 所在の規則は doi・pmid を見ない = 順番を入れ替えても所在は変わらない）
 
     var isPdf = document.contentType === "application/pdf";
     // pdfSource = PDF URL の出どころ（保存の工程が「本文から識別子を取る経路」に回すかの判断に使う = pdfbytes.js の shouldIngestPdf:
-    // 識別子の無いページでは meta / self 由来だけを論文本体とみなし、ページ上のリンク拾いは信用しない）
+    // 識別子の無いページでは meta / self / embed 由来だけを論文本体とみなし、ページ上のリンク拾いは信用しない）
     // 相対 URL はページを基準に解決する。http(s) にならない値は宣言として採らず、後段（タブ自体・Atypon・リンク）へ落とす
     var pdfUrl = httpUrl(meta("citation_pdf_url"));
     // https のページが同じホスト名の http の URL を宣言していたら https に上げる（https のページからの http の fetch は mixed content で
@@ -236,6 +242,11 @@
         }
       }
     }
+    // ページに埋め込まれた PDF（embed・object・iframe）が 1 種類だけなら、それがこのページの見せている PDF
+    if (!pdfUrl) {
+      pdfUrl = embeddedPdfUrl();
+      if (pdfUrl) pdfSource = "embed";
+    }
     // 明示的な PDF リンク（ページ上の先頭 1 件。検索結果ページでは無関係な論文になり得る）
     if (!pdfUrl) {
       var links = Array.prototype.slice.call(document.querySelectorAll("a[href]"));
@@ -247,6 +258,27 @@
         pdfUrl = hit.href;
         pdfSource = "link";
       }
+    }
+
+    // 埋め込みの PDF を見せるページで、URL のパス全体が DOI（/<DOI>・/https://doi.org/<DOI>）ならそれ（pdfbytes.js の pathDoi）。
+    // メタと URL の規則に識別子が無いときだけ・ほかの種類のページのパスは見ない（転送や確認の途中のページを論文と取り違えない）
+    if (!doi && !pmid && pdfSource === "embed") doi = OpenRefShared.pathDoi(location.href);
+    // 以下の 2 つ（doi.org リンク・本文冒頭）は確度が低い: 目次・参考文献欄の DOI でもありうる。
+    // ページ中の**異なる DOI がちょうど 1 つ**（cleanDoi の後・大小無視）のときだけ採り、2 つ以上なら採らない
+    // （目次・参考文献欄の DOI を自分の DOI と取り違えない = 迷ったら識別子なし。識別子なしの扱いは保存の工程 job.js の既存の経路）
+    // doi.org リンク
+    if (!doi) {
+      var doiLinks = Array.prototype.slice.call(document.querySelectorAll('a[href*="doi.org/10."]'));
+      doi = onlyDoi(doiLinks.map(function (a) {
+        var ma = a.href.match(/doi\.org\/(10\.[^\s?#]+)/);
+        return ma ? OpenRefShared.safeDecode(ma[1]) : null;
+      }));
+    }
+    // 最終手段: 本文冒頭から DOI
+    if (!doi && !pmid && document.body) {
+      doi = onlyDoi(document.body.innerText
+        .slice(0, 30000)
+        .match(/\b10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+/g) || []);
     }
 
     // 参考文献欄の PMC リンクは使わず、当該 PMID の full-text links だけを使う。

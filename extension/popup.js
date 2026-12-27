@@ -372,11 +372,12 @@ async function init() {
 }
 
 /* 分類が login / stuck で前置きの設定があるときだけ「プロキシ経由で開く」を出す（自動では開き直さない）。
-   開くのは、ページが宣言した PDF の URL（ページ上のリンク拾い = link は本体とは限らないので使わない）→ DOI ページ → ページの URL の順。
+   開くのは、ページが宣言した（か、埋め込んで見せている）PDF の URL（ページ上のリンク拾い = link は本体とは限らないので使わない）→
+   DOI ページ → ページの URL の順。
    新しいタブ（前面）で開き、user がそこでログインしてから、そのタブで Capture する。
    ページ自体がプロキシの中なら、行き先は出版社の URL に戻してから前置きを付ける（前置きを二重に付けない） */
 function proxyTarget() {
-  if (OpenRefShared.declaredPdf(page)) return page.pdfUrl;
+  if (OpenRefShared.userDeclaredPdf(page)) return page.pdfUrl;
   const doi = savedDoi || page.doi;
   return doi ? OpenRefShared.doiUrl(doi) : page.url;
 }
